@@ -8,7 +8,7 @@ for the following core records, including the fields and enums they use.
 
 - `LogAEntry`, `DecisionMutex`, `WitnessHead`, `WitnessRecord`
 - `ApprovalEnvelope`, `ExternalShellLease`, `DeletionReceipt`
-- `SignedEdgeManifest`, `PlayEntitlementResponse`
+- `BundleEnvelope`, `SignedEdgeManifest`, `PlayEntitlementResponse`
 - `PrintJob`, `PrintEvent`, `PrintAddress`
 
 **Breaking changes require a new major version.** This includes rejecting
@@ -25,7 +25,12 @@ explicitly promotes them. The legacy `VercelAliasRequestSchema` stays on
 ## Core validation
 
 Use UTC timestamps ending in Z. Only print event occurrence and delivery
-deadline also accept offsets. Send HTTPS URLs and uppercase country codes.
+deadline also accept offsets. Send uppercase country codes and HTTPS URLs
+without raw whitespace or control characters. Use nonempty payload keys at
+every depth. Each manifest key must match the entry's `edition_id`.
+A denied entitlement carries neither a bundle URL nor a media token.
+A supplied token must contain a non-whitespace character.
+
 Use safe integer counters and SHA-256 hex hashes. Restricting entries carry
 inline payloads. Proposals reference hashed blobs. Both decisions require a
 mutex hash on Log A. Reference an earlier proposal, or an intent instead
@@ -33,11 +38,10 @@ for a pre-proposal abort. Final receipts require a finalization time and no
 outstanding external copies. Provisional receipts require at least one
 outstanding copy and no finalization time.
 
-New approvals must include `issued_at`, a distinct approver and an expiry
-within four hours of issuance. The existing coordinator also accepts legacy
-approvals without `issued_at`. In that case parsing limits remaining lifetime
-to four hours from ingestion. Original lifetime cannot be established.
-The coordinator checks expiration at use time.
+Every approval requires `issued_at`, `expires_at` and a distinct approver.
+Expiry must follow issuance by at most four hours, inclusive. The parser
+checks the interval from the two timestamps alone. The coordinator uses
+its injected clock to check expiration at use time.
 
 ## Storage
 
@@ -60,9 +64,11 @@ zero. Schema validation alone cannot prove continuity or durability.
 Parse the [Vercel project](https://vercel.com/docs/rest-api/projects/find-a-project-by-id-or-name)
 with `VercelProjectSchema` after requesting `rollbackInfo=true`. Both rollback
 keys must be present and can be null. Both keys also appeared without the
-query parameter. Their presence cannot verify that it was sent. Ignore the
-legacy mirror for settlement. A first promotion can have a null source.
-A null production target cannot establish success. Unknown fields are discarded. An alias request needs a numeric timestamp,
+query parameter. Their presence cannot verify that it was sent. The parser
+requires the legacy `lastRollbackTarget` key and replaces its value with
+`null`. A first promotion can have a null source. A null production target
+cannot establish success. Unknown fields are discarded.
+An alias request needs a numeric timestamp,
 operation, source and destination deployments and job status. The older
 `VercelAliasRequestSchema` remains permissive for persisted lease baselines.
 
@@ -79,14 +85,24 @@ events. **Prodigi callbacks carry no signature.** Authenticate the callback
 token and reconcile the order with the provider before trusting a transition.
 The existing adapter's HMAC assumption is outside this contract.
 
-Keep the order ID on `CreatedWithIssues` to avoid billing twice. Preserve it on `AlreadyExists`. Read action availability
-as strings. Require `Cancelled` in both the outcome and stage for confirmed
-cancellation. Preserve decimal money strings, check currency before conversion
-and inspect issues even on HTTP 200. A quote with the US sales-tax warning is
-usable only if a quote is present. Require a single expected currency.
-Use `prodigiMinorUnits(amount, exponent)` for exact bigint conversion. It
-rejects fractional minor units instead of rounding. Classify the 404 JSON body or mark the observed 500 as
-`nonJson: true` without logging the raw body.
+The [Prodigi v4 reference](https://www.prodigi.com/print-api/docs/v4/)
+uses lower camel case in its outcome tables and PascalCase in its examples.
+The provisional schemas accept both spellings and preserve the supplied case.
+The [order lifecycle capture](../probes/prodigi-sandbox-order-lifecycle.json)
+and [quote and error capture](../probes/vercel-prodigi-stripe-readonly.json)
+show which forms the sandbox actually returned.
+
+| Operation | Reference and sandbox evidence | Consumer rule |
+| --- | --- | --- |
+| Create or retrieve | The create table lists `onHold`. The pause section says a held order returns only its ID. The adapter in PR #6 also handles `OnHold`. The sandbox returned `Created`, `AlreadyExists` and `Ok`. | Permit missing status only on held orders. Keep the ID on hold, replay or warning. A paused order can return 404 until it enters fulfillment. |
+| Quote | The reference's `Created` example includes only items and shipping in the summary. Its `Ok` example and the sandbox's `CreatedWithIssues` include branding, tax and total. | Accept absent branding, total tax and total cost. Validate a single currency across all supplied costs. Missing totals do not establish zero tax. |
+| Cancel | The table uses `cancelled`, `failedToCancel` and `actionNotAvailable`. The reference example and sandbox show `Cancelled` in outcome and stage. | Require both cancellation fields to agree before treating cancellation as complete. Check current order state when ambiguous. |
+| Errors | The general table distinguishes `entityNotFound` and `endpointDoesNotExist` on 404. The sandbox returned `EntityNotFound`. The adapter in PR #6 also distinguishes `EndpointDoesNotExist`. | Only the entity outcome indicates a missing order. Treat an unknown endpoint as an integration error. |
+
+Inspect issues even on HTTP 200. A quote with a tax warning needs at least
+one usable option before purchase. Use `prodigiMinorUnits(amount, exponent)`
+for exact bigint conversion. It rejects fractional minor units. Mark the
+observed non-JSON 500 as `nonJson: true` without logging its raw body.
 
 ## Stripe snapshot webhooks
 
@@ -116,12 +132,14 @@ and these [event types](https://docs.stripe.com/api/events/types?api-version=202
 - B2 per-sequence protocol, fork detection, recovery and deletion protection.
   The probe identity could delete versions. Repeat R2 conditional DELETE
   checks because the observed behavior lacks a documented guarantee.
-- Prodigi order `CreatedWithIssues`, merchant reference type, populated order
-  lists, null or populated issues, details beyond `NotStarted`, unavailable
-  actions, unsuccessful cancellation outcomes, plain `Created` quotes,
-  empty quote lists, null branding, currency variants, HTTP 400/401/403/429
-  and JSON 5xx errors, unsigned callback delivery and reconciliation, shipment,
-  deletion and production fulfillment. See [capture limits](../probes/README.md).
+- Prodigi held orders, order `CreatedWithIssues`, lower camel case outcomes,
+  merchant reference type, populated order lists, null or populated issues,
+  details beyond `NotStarted`, unavailable
+  actions, unsuccessful cancellation outcomes, `Created` and `Ok` quotes,
+  empty quote lists, null or omitted branding, omitted totals, currency variants,
+  endpoint 404s, HTTP 400/401/403/405/409/415/429 and JSON 5xx errors,
+  unsigned callback delivery and reconciliation, shipment, deletion and
+  production fulfillment. See [capture limits](../probes/README.md).
 
 ## Release consumption
 

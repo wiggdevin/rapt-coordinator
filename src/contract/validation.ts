@@ -22,7 +22,7 @@ function validPayload(value: unknown, depth: number): boolean {
   const proto = Object.getPrototypeOf(value);
   const keys = Object.keys(value);
   return (proto === Object.prototype || proto === null) && keys.length <= 10000 &&
-    keys.every(key => key.length <= 512 && !reserved.has(key) &&
+    keys.every(key => key.length > 0 && key.length <= 512 && !reserved.has(key) &&
       validPayload((value as Record<string, unknown>)[key], depth + 1));
 }
 

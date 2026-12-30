@@ -15,7 +15,7 @@ export type VercelSettlementRequest = z.infer<typeof VercelSettlementRequestSche
 /** unverified-live (provisional) — require the legacy key without trusting its value. */
 export const VercelProjectSchema = z.object({
   lastAliasRequest: VercelSettlementRequestSchema.nullable(),
-  lastRollbackTarget: z.unknown().refine(value => value !== undefined, "Missing legacy key"),
+  lastRollbackTarget: z.unknown().refine(value => value !== undefined, "Missing legacy key").transform(() => null),
   targets: z.object({
     production: z.object({
       id: NonEmptyString,

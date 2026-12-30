@@ -8,7 +8,7 @@ import { boundedRecord, Payload } from "./validation.js";
 
 /** 1.0.0 (2026-12-30) — stable core contracts and a separate provisional provider subpath. */
 export const CONTRACT_VERSION = "1.0.0";
-const HttpsUrl = z.string().max(8192).url().regex(/^https:\/\//i);
+const HttpsUrl = z.string().max(8192).url().regex(/^https:\/\/[^\s\p{Cc}]+$/iu);
 const Timestamp = z.string().max(40).datetime();
 const ExternalTimestamp = z.string().max(40).datetime({ offset: true });
 
@@ -51,7 +51,8 @@ export const SignedEdgeManifestSchema = z.object({
   tombstoned_bundles: z.array(Sha256Hex).max(100000),
   signature_kid: NonEmptyString,
   signature_hex: z.string().max(1024).regex(/^(?:[a-f0-9]{2}){16,}$/i),
-});
+}).refine(manifest => Object.entries(manifest.editions).every(([key, entry]) => key === entry.edition_id),
+  "Edition key must match edition_id");
 export type SignedEdgeManifest = z.infer<typeof SignedEdgeManifestSchema>;
 
 export const PlayEntitlementResponseSchema = z.object({
@@ -59,9 +60,11 @@ export const PlayEntitlementResponseSchema = z.object({
   reason: z.enum(["active", "withdrawn_edition", "withdrawn_copy", "expired_personalization", "unavailable"]),
   edition_id: NonEmptyString.optional(),
   bundle_url: HttpsUrl.optional(),
-  personalized_media_token: z.string().max(8192).optional(),
+  personalized_media_token: z.string().max(8192).regex(/\S/).optional(),
   lease_expires_at: Timestamp.optional(),
-}).refine(value => value.allowed === (value.reason === "active"), "Inconsistent entitlement");
+}).refine(value => value.allowed === (value.reason === "active"), "Inconsistent entitlement")
+  .refine(value => value.allowed || (value.bundle_url === undefined && value.personalized_media_token === undefined),
+    "Denied playback cannot include access credentials");
 export type PlayEntitlementResponse = z.infer<typeof PlayEntitlementResponseSchema>;
 
 /** Asymmetric Two-Phase WAL (Log A + Witness B + Atomic Decision Mutex). */
@@ -211,14 +214,13 @@ export const ApprovalEnvelopeSchema = z.object({
   approver_id: NonEmptyString,
   pre_signed_rollback_targets: z.array(NonEmptyString).max(256),
   nonce: NonEmptyString,
-  issued_at: Timestamp.optional(),
+  issued_at: Timestamp,
   expires_at: Timestamp,
   signature: z.string().max(8192).regex(/\S/),
 }).refine(a => a.proposer_id.trim() !== a.approver_id.trim(), "Self-approval forbidden")
   .refine(a => {
-    // Legacy coordinator inputs omit issued_at. Bound their remaining lifetime at ingestion.
-    const duration = Date.parse(a.expires_at) - (a.issued_at ? Date.parse(a.issued_at) : Date.now());
-    return (!a.issued_at || duration > 0) && duration <= 4 * 60 * 60 * 1000;
+    const duration = Date.parse(a.expires_at) - Date.parse(a.issued_at);
+    return duration > 0 && duration <= 4 * 60 * 60 * 1000;
   }, "Approval lifetime cannot exceed four hours");
 export type ApprovalEnvelope = z.infer<typeof ApprovalEnvelopeSchema>;
 

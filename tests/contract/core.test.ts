@@ -38,7 +38,22 @@ it("binds operation classes, encrypted blobs, decision hashes and earlier sequen
   for (const value of [restriction, proposal, commit, abort]) {
     expect(core.LogAEntrySchema.parse(value)).toEqual(value);
   }
+  for (const value of [restriction, proposal]) {
+    for (const fields of [{ ref_seq: 1 }, { ref_intent_id: "intent" }, { decision_hash: hash }]) {
+      expect(core.LogAEntrySchema.safeParse({ ...value, ...fields }).success).toBe(false);
+    }
+  }
+  for (const value of [restriction, commit, abort]) {
+    for (const fields of [{ payload_sha256: hash }, { payload_blob_key: "blob" }]) {
+      expect(core.LogAEntrySchema.safeParse({ ...value, ...fields }).success).toBe(false);
+    }
+  }
+  for (const value of [commit, abort]) {
+    expect(core.LogAEntrySchema.safeParse({ ...value, op_type: "BATCH_MINTED" }).success).toBe(false);
+    expect(core.LogAEntrySchema.safeParse({ ...value, payload: {} }).success).toBe(false);
+  }
   for (const value of [
+    { ...proposal, payload_sha256: undefined },
     { ...restriction, seq: unsafe }, { ...restriction, epoch: unsafe }, { ...restriction, prev_hash: "bad" },
     { ...restriction, op_type: proposal.op_type }, { ...restriction, payload: undefined }, { ...restriction, payload: {} },
     { ...proposal, op_type: restriction.op_type }, { ...proposal, payload_blob_key: undefined },
@@ -66,11 +81,17 @@ it("enforces the four-hour approval window and distinct signers", () => {
     rights_rev: 1, receipt_id: "receipt", proposer_id: "proposer", approver_id: "approver",
     pre_signed_rollback_targets: [], nonce: "nonce", issued_at: now, expires_at: later, signature: "signature",
   };
+  // Exactly four hours, regardless of the host clock.
   expect(core.ApprovalEnvelopeSchema.parse(approval)).toEqual(approval);
+  const { issued_at: omitted, ...missing } = approval;
+  expect(core.ApprovalEnvelopeSchema.safeParse(missing).success).toBe(false);
   for (const fields of [
     { approver_id: "proposer" }, { git_sha: "invalid" }, { signature: " " }, { nonce: "\t" },
-    { expires_at: now }, { expires_at: "2026-12-30T04:00:01Z" },
-    { issued_at: undefined, expires_at: new Date(Date.now() + 5 * 3600000).toISOString() },
+    { approver_id: " proposer " }, { proposer_id: " approver " },
+    { pre_signed_rollback_targets: Array(257).fill("target") },
+    { expires_at: now }, { expires_at: "2026-12-29T23:59:59.999Z" },
+    { expires_at: "2026-12-30T04:00:00.001Z" },
+    { issued_at: undefined, expires_at: "2020-01-01T00:00:00Z" },
   ]) expect(core.ApprovalEnvelopeSchema.safeParse({ ...approval, ...fields }).success).toBe(false);
 });
 
@@ -82,6 +103,11 @@ it("ties deletion finalization to every external copy", () => {
   };
   expect(core.DeletionReceiptSchema.parse(receipt)).toEqual(receipt);
   expect(core.DeletionReceiptSchema.safeParse({ ...receipt, finalized_at: undefined }).success).toBe(false);
+  for (const fields of [
+    { internal_prefix_empty_verified_at: later },
+    { issued_at: later, finalized_at: now },
+    { status: "PROVISIONAL", finalized_at: undefined },
+  ]) expect(core.DeletionReceiptSchema.safeParse({ ...receipt, ...fields }).success).toBe(false);
   for (const key of Object.keys(receipt.external_copies)) {
     const pending = { ...receipt, external_copies: { ...receipt.external_copies, [key]: "outstanding" } };
     expect(core.DeletionReceiptSchema.safeParse(pending).success).toBe(false);
@@ -122,4 +148,68 @@ it("accepts offsets only at print boundaries and requires HTTPS and uppercase co
     expect(core.PrintEventSchema.safeParse({ ...event, tracking_url: bad }).success).toBe(false);
     expect(core.PlayEntitlementResponseSchema.safeParse({ allowed: true, reason: "active", bundle_url: bad }).success).toBe(false);
   }
+});
+
+it("rejects whitespace and controls in raw HTTPS URLs", () => {
+  const url = "https://example.invalid/";
+  const accepts = (suffix: string) => core.EditionPointerSchema.shape.bundle_url.safeParse(url + suffix).success;
+  expect(accepts("a%20b")).toBe(true);
+  for (const suffix of ["\r\nX-Injected: 1", "a\tb", "a b", "a\n", "\u00a0", "\0", "\x7f", "\u0085"]) {
+    expect(accepts(suffix)).toBe(false);
+  }
+});
+
+it("bounds URLs, identifiers and tombstone lists", () => {
+  const url = "https://example.invalid/";
+  expect(core.EditionPointerSchema.shape.bundle_url.safeParse(url.padEnd(8193, "a")).success).toBe(false);
+  expect(core.NonEmptyString.safeParse("a".repeat(513)).success).toBe(false);
+  for (const fields of [
+    { tombstoned_editions: Array(100001).fill("edition") },
+    { tombstoned_bundles: Array(100001).fill(hash) },
+  ]) expect(core.SignedEdgeManifestSchema.safeParse({ ...manifest, ...fields }).success).toBe(false);
+});
+
+it("bounds nested payload depth, strings, numbers, arrays and objects", () => {
+  const accepts = (extra: unknown) => core.LogAEntrySchema.safeParse({
+    ...restriction, payload: { ...restriction.payload, extra },
+  }).success;
+  let nested: unknown = null;
+  for (let i = 0; i < 31; i++) nested = [nested];
+  expect(accepts(nested)).toBe(true);
+  for (const value of [
+    [nested], "x".repeat(65537), unsafe, -unsafe, Array(10001).fill(0),
+    Object.fromEntries(Array.from({ length: 10001 }, (_, i) => [i, 0])),
+    { ["x".repeat(513)]: 1 },
+  ]) expect(accepts(value)).toBe(false);
+});
+
+it("rejects empty keys at every payload depth", () => {
+  for (const extra of [{ "": true }, { nested: [{ "": true }] }]) {
+    const payload = { ...restriction.payload, ...extra };
+    expect(core.LogAEntrySchema.safeParse({ ...restriction, payload }).success).toBe(false);
+  }
+});
+
+it("binds every manifest key to the edition it describes", () => {
+  const pointer = {
+    edition_id: "edition", design_id: "design", bundle_sha256: hash, bundle_url: "https://example.invalid/",
+    min_shell_version: "1", generic_public: true, status: "active", publication_rev: 1, release_epoch: 1, updated_at: now,
+  };
+  const accepts = (key: string) => core.SignedEdgeManifestSchema.safeParse({
+    ...manifest, editions: { [key]: pointer },
+  }).success;
+  expect(accepts(pointer.edition_id)).toBe(true);
+  expect(accepts("other")).toBe(false);
+});
+
+it("withholds playback URLs and tokens on denial and rejects blank tokens", () => {
+  const denied = { allowed: false, reason: "withdrawn_edition" };
+  const active = { allowed: true, reason: "active" };
+  const access = { bundle_url: "https://example.invalid/", personalized_media_token: "media" };
+  const accepts = (value: object) => core.PlayEntitlementResponseSchema.safeParse(value).success;
+  expect(accepts(denied)).toBe(true);
+  expect(accepts({ ...active, ...access })).toBe(true);
+  expect(accepts({ ...denied, bundle_url: access.bundle_url })).toBe(false);
+  expect(accepts({ ...denied, personalized_media_token: access.personalized_media_token })).toBe(false);
+  for (const token of ["", " "]) expect(accepts({ ...active, personalized_media_token: token })).toBe(false);
 });

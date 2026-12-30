@@ -51,6 +51,15 @@ describe("Vercel rollbackInfo projection", () => {
     }
   });
 
+  it("discards the legacy rollback value even with an own __proto__ key", () => {
+    const mirror = JSON.parse('{"__proto__":{"untrusted":true}}');
+    expect(Object.hasOwn(mirror, "__proto__")).toBe(true);
+    const parsed = VercelProjectSchema.parse({ ...project, lastRollbackTarget: mirror });
+    expect(parsed.lastRollbackTarget).toBeNull();
+    const { lastRollbackTarget: omitted, ...missing } = project;
+    expect(VercelProjectSchema.safeParse(missing).success).toBe(false);
+  });
+
   it("accepts extra fields but requires every correlation and status field on wire requests", () => {
     const parse = (fields: object) => VercelProjectSchema.safeParse({ ...project, lastAliasRequest: fields });
     expect(parse({ ...request, extra: true }).success).toBe(true);
@@ -109,11 +118,72 @@ describe("Prodigi v4.0", () => {
       expect(ProdigiErrorSchema.parse({ status, body: { outcome: "error", diagnostic: "ignored" } }))
         .toEqual({ status, body: { outcome: "error" } });
     }
-    expect(ProdigiErrorSchema.safeParse({ status: 400, body: { outcome: "ValidationFailed" } }).success).toBe(true);
+    for (const [status, outcome] of [
+      [400, "ValidationFailed"], [400, "validationFailed"], [405, "methodNotAllowed"],
+      [409, "InProgress"], [415, "invalidContentType"],
+    ]) {
+      const error = { status, body: { outcome } };
+      expect(ProdigiErrorSchema.parse(error)).toEqual(error);
+      expect(ProdigiErrorSchema.safeParse({ ...error, nonJson: true }).success).toBe(false);
+    }
     expect(ProdigiErrorSchema.safeParse({ status: 200 }).success).toBe(false);
     expect(ProdigiOrdersListSchema.safeParse({ outcome: "Ok", orders: [{}] }).success).toBe(false);
     const status = { stage: "InProgress", details: { constructor: "bad" } };
     expect(ProdigiOrderResponseSchema.safeParse({ outcome: "Ok", order: { ...order, status } }).success).toBe(false);
+  });
+
+  it("bounds status detail record counts and key lengths", () => {
+    const accepts = (details: object) => ProdigiOrderResponseSchema.safeParse(withOrder({
+      outcome: "Ok", order: { status: { stage: "InProgress", details } },
+    })).success;
+    expect(accepts({ shipping: "NotStarted" })).toBe(true);
+    expect(accepts(Object.fromEntries(Array.from({ length: 129 }, (_, i) => [i, "value"])))).toBe(false);
+    expect(accepts({ ["x".repeat(513)]: "value" })).toBe(false);
+  });
+
+  it("rejects empty successful quotes, missing warnings and conflicting error bodies", () => {
+    expect(ProdigiQuoteResponseSchema.safeParse({ outcome: "Created", quotes: [] }).success).toBe(false);
+    expect(ProdigiQuoteResponseSchema.safeParse({ ...readOnly.prodigi_quote.shape, issues: [] }).success).toBe(false);
+    expect(ProdigiErrorSchema.safeParse({ status: 500, body: { outcome: "timedOut" }, nonJson: true }).success).toBe(false);
+  });
+
+  it("accepts paused orders with only an ID while requiring status otherwise", () => {
+    for (const outcome of ["onHold", "OnHold"]) {
+      expect(ProdigiOrderResponseSchema.parse(withOrder({ outcome, order: {} })).outcome).toBe(outcome);
+      expect(ProdigiOrderResponseSchema.safeParse(withOrder({ ...prodigi.create, outcome })).success).toBe(true);
+      expect(ProdigiOrderResponseSchema.safeParse({ outcome, order: {} }).success).toBe(false);
+    }
+    expect(ProdigiOrderResponseSchema.safeParse(withOrder({ outcome: "Created", order: {} })).success).toBe(false);
+  });
+
+  it("accepts the documented short quote and keeps every supplied cost in one currency", () => {
+    const { items, shipping } = readOnly.prodigi_quote.shape.quotes[0]!.costSummary;
+    const costSummary = { items, shipping };
+    for (const outcome of ["Created", "created", "Ok", "ok"]) {
+      const quote = { outcome, quotes: [{ shipmentMethod: "Budget", costSummary }] };
+      expect(ProdigiQuoteResponseSchema.parse(quote)).toEqual(quote);
+    }
+    const warnings = { ...readOnly.prodigi_quote.shape, quotes: [{ costSummary }] };
+    expect(ProdigiQuoteResponseSchema.safeParse(warnings).success).toBe(true);
+    expect(ProdigiQuoteResponseSchema.safeParse({ ...warnings, outcome: "createdWithIssues" }).success).toBe(true);
+  });
+
+  it("accepts both documented and captured cancellation casing without confirming failures", () => {
+    for (const outcome of ["cancelled", "Cancelled"]) {
+      const order = { status: { stage: outcome } };
+      expect(ProdigiCancelResponseSchema.parse(withOrder({ outcome, order })).outcome).toBe(outcome);
+    }
+    for (const outcome of ["failedToCancel", "actionNotAvailable", "FailedToCancel", "ActionNotAvailable"]) {
+      expect(ProdigiCancelResponseSchema.parse({ outcome, order: null }).outcome).toBe(outcome);
+    }
+  });
+
+  it("distinguishes missing entities from missing endpoints in both casings", () => {
+    for (const outcome of ["entityNotFound", "EntityNotFound", "endpointDoesNotExist", "EndpointDoesNotExist"]) {
+      const error = { status: 404, body: { outcome } };
+      expect(ProdigiErrorSchema.parse(error)).toEqual(error);
+    }
+    expect(ProdigiErrorSchema.safeParse({ status: 404, body: { outcome: "unknown" } }).success).toBe(false);
   });
 
   it("reads action flags as strings and distinguishes the two observed failure forms", () => {
