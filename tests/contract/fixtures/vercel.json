@@ -1,0 +1,14 @@
+{
+  "lastAliasRequest": null,
+  "lastRollbackTarget": null,
+  "targets": {
+    "production": {
+      "readyState": "READY",
+      "readySubstate": "PROMOTED",
+      "target": "production",
+      "alias": [],
+      "aliasAssigned": 1,
+      "aliasError": null
+    }
+  }
+}

@@ -5,6 +5,11 @@ import { z } from "zod";
  * Consumed by rapt-coordinator, rapt-private, site/ (raptcards.com), and chaos tests.
  */
 
+/** 1.0.0 (2026-12-30) — first stable provider, witness and shared application contracts. */
+export const CONTRACT_VERSION = "1.0.0";
+export * from "./prodigi.js";
+export * from "./stripe.js";
+
 export const NonEmptyString = z.string().min(1);
 export const Sha256Hex = z.string().regex(/^[a-f0-9]{64}$/i, "Must be 64-char hex sha256");
 
@@ -108,6 +113,7 @@ export const LogAEntrySchema = z.object({
 });
 export type LogAEntry = z.infer<typeof LogAEntrySchema>;
 
+/** Derived from a contiguous, fork-free prefix. Retain the legacy empty/genesis representation. */
 export const WitnessHeadSchema = z.object({
   epoch: z.number().int().nonnegative(),
   seq: z.number().int().nonnegative(),
@@ -115,6 +121,13 @@ export const WitnessHeadSchema = z.object({
   updated_at: z.string().datetime(),
 });
 export type WitnessHead = z.infer<typeof WitnessHeadSchema>;
+
+/** Each positive sequence has its own B2 key. Compare epoch/seq/hash across ALL versions. */
+export const WitnessRecordSchema = WitnessHeadSchema.extend({
+  seq: z.number().int().safe().positive(),
+  head_hash: Sha256Hex, // Log A entry_hash at this sequence
+});
+export type WitnessRecord = z.infer<typeof WitnessRecordSchema>;
 
 /** Serialized Vercel Promotion Coordinator contracts. */
 export const VercelAliasRequestSchema = z.object({
@@ -125,6 +138,39 @@ export const VercelAliasRequestSchema = z.object({
   type: z.enum(["promote", "rollback"]),
 });
 export type VercelAliasRequest = z.infer<typeof VercelAliasRequestSchema>;
+
+/** Strict wire projection for GET /v9/projects/{id}?rollbackInfo=true.
+ * Keep the historical lease schema above readable even for incomplete baselines.
+ * Non-null requests are unverified-live. Unknown provider fields are stripped.
+ */
+export const VercelSettlementRequestSchema = VercelAliasRequestSchema.extend({
+  fromDeploymentId: NonEmptyString,
+  toDeploymentId: NonEmptyString,
+  jobStatus: VercelAliasRequestSchema.shape.jobStatus.unwrap(),
+  requestedAt: z.number().int().safe().nonnegative(),
+});
+
+export const VercelProjectSchema = z.object({
+  lastAliasRequest: VercelSettlementRequestSchema.nullable(),
+  lastRollbackTarget: VercelSettlementRequestSchema.omit({ type: true }).partial().nullable(),
+  targets: z.object({
+    production: z.object({
+      id: NonEmptyString,
+      readyState: NonEmptyString,
+      readySubstate: NonEmptyString.nullable(),
+      target: z.literal("production"),
+      alias: z.array(NonEmptyString),
+      aliasAssigned: z.union([z.number(), z.boolean()]).nullable(),
+      aliasError: z.object({ code: NonEmptyString.optional() }).nullable(),
+    }),
+  }),
+});
+export type VercelProject = z.infer<typeof VercelProjectSchema>;
+
+export const VercelInvalidTokenSchema = z.object({
+  status: z.literal(403),
+  error: z.object({ code: z.literal("forbidden"), invalidToken: z.literal(true) }),
+});
 
 export const ShellMutationIntentSchema = z.object({
   intent_id: NonEmptyString,
@@ -169,7 +215,7 @@ export const ApprovalEnvelopeSchema = z.object({
 });
 export type ApprovalEnvelope = z.infer<typeof ApprovalEnvelopeSchema>;
 
-/** Print & Fulfillment contracts (Prodigi v5 primary + TrueSense/Cardly fallback). */
+/** Print & Fulfillment contracts (Prodigi v4.0 primary + TrueSense/Cardly fallback). */
 export const PrintFulfillmentModeSchema = z.enum(["ship_to_buyer_blank_envelope", "direct_gift_mail"]);
 
 export const PrintAddressSchema = z.object({
