@@ -1,0 +1,130 @@
+name: Staging drills
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        description: Staging suite to run
+        required: true
+        options: [live, chaos, load, all]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-drills
+  cancel-in-progress: false
+
+jobs:
+  drills:
+    if: github.ref == 'refs/heads/main'
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: drills
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d drills"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - name: Select requested suites
+        env:
+          SUITE: ${{ inputs.suite }}
+        run: |
+          case "$SUITE" in
+            all) echo "SUITES=live chaos load" >> "$GITHUB_ENV" ;;
+            live|chaos|load) echo "SUITES=$SUITE" >> "$GITHUB_ENV" ;;
+            *) exit 1 ;;
+          esac
+      - name: Run staging suites privately
+        id: run
+        env:
+          RAPT_LIVE_STAGING: '1'
+          RAPT_STORE_PREFIX: drills/${{ github.run_id }}-${{ github.run_attempt }}/
+          PGHOST: 127.0.0.1
+          PGPORT: '5432'
+          PGDATABASE: drills
+          PGUSER: postgres
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          WITNESS_B_ACCESS_KEY_ID: ${{ secrets.WITNESS_B_ACCESS_KEY_ID }}
+          WITNESS_B_SECRET_ACCESS_KEY: ${{ secrets.WITNESS_B_SECRET_ACCESS_KEY }}
+          WAL_AES_GCM_KEY_HEX: ${{ secrets.WAL_AES_GCM_KEY_HEX }}
+          EDGE_MANIFEST_SIGNING_KEY: ${{ secrets.EDGE_MANIFEST_SIGNING_KEY }}
+          PRODIGI_API_KEY: ${{ secrets.PRODIGI_API_KEY }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_DIRECT_URL: ${{ secrets.DATABASE_DIRECT_URL }}
+          PRINT_CALLBACK_TOKEN_SECRET: ${{ secrets.PRINT_CALLBACK_TOKEN_SECRET }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET_WAL: ${{ vars.R2_BUCKET_WAL }}
+          R2_BUCKET_EDGE: ${{ vars.R2_BUCKET_EDGE }}
+          R2_BUCKET_MEDIA: ${{ vars.R2_BUCKET_MEDIA }}
+          WITNESS_B_ENDPOINT: ${{ vars.WITNESS_B_ENDPOINT }}
+          WITNESS_B_BUCKET: ${{ vars.WITNESS_B_BUCKET }}
+          WITNESS_B_REGION: ${{ vars.WITNESS_B_REGION }}
+          PRODIGI_BASE_URL: ${{ vars.PRODIGI_BASE_URL }}
+          PRODIGI_DEFAULT_SKU: ${{ vars.PRODIGI_DEFAULT_SKU }}
+          RESEND_FROM_DOMAIN: ${{ vars.RESEND_FROM_DOMAIN }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_TEAM_ID: ${{ vars.VERCEL_TEAM_ID }}
+          PRINT_CALLBACK_BASE_URL: ${{ vars.PRINT_CALLBACK_BASE_URL }}
+        run: |
+          failed=0
+          for suite in $SUITES; do
+            npm run "test:$suite" -- --reporter=json --outputFile="$RUNNER_TEMP/$suite.json" \
+              >/dev/null 2>&1 || failed=1
+          done
+          exit "$failed"
+      - name: Require executed tests and retain only JSON reporter counts
+        if: always() && steps.run.outcome != 'skipped'
+        run: |
+          node --input-type=module <<'JS'
+          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+          const dir = process.env.RUNNER_TEMP;
+          mkdirSync(dir + '/results');
+          for (const suite of process.env.SUITES.split(' ')) {
+            try {
+              const raw = JSON.parse(readFileSync(dir + '/' + suite + '.json', 'utf8'));
+              const counts = {};
+              for (const key of ['numTotalTests', 'numPassedTests', 'numFailedTests', 'numPendingTests', 'numTodoTests']) {
+                if (!Number.isSafeInteger(raw[key]) || raw[key] < 0) throw new Error();
+                counts[key] = raw[key];
+              }
+              const executed = counts.numPassedTests + counts.numFailedTests;
+              counts.success = raw.success === true && executed > 0 && counts.numFailedTests === 0;
+              writeFileSync(dir + '/results/' + suite + '.json', JSON.stringify(counts, null, 2));
+              if (executed === 0) {
+                console.error('::error::' + suite + ': no tests found (or all skipped)');
+                process.exitCode = 1;
+              } else if (!counts.success) {
+                console.error('::error::' + suite + ': suite failed');
+                process.exitCode = 1;
+              }
+            } catch {
+              console.error('::error::' + suite + ': missing or invalid report');
+              process.exitCode = 1;
+            }
+          }
+          JS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always() && steps.run.outcome != 'skipped'
+        with:
+          name: staging-drills-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/results/*.json
+          if-no-files-found: error
+          retention-days: 14
