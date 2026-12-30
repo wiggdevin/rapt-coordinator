@@ -212,9 +212,11 @@ export class TwoPhaseLedger {
       if (partial.kind === "PROPOSE" && entries.some((e) => e.op_id === partial.op_id && e.kind === "ABORT")) {
         throw new PreconditionFailedError("Operation already aborted");
       }
-      const prior = entries.find((e) => e.op_id === partial.op_id && e.kind === partial.kind);
+      const isDecision = partial.kind === "COMMIT" || partial.kind === "ABORT";
+      const prior = entries.find((e) => e.op_id === partial.op_id && (e.kind === partial.kind ||
+        (isDecision && (e.kind === "COMMIT" || e.kind === "ABORT"))));
       if (prior) {
-        const matches = prior.op_type === partial.op_type && prior.decision_hash === partial.decision_hash &&
+        const matches = prior.kind === partial.kind && prior.op_type === partial.op_type && prior.decision_hash === partial.decision_hash &&
           prior.ref_seq === partial.ref_seq && prior.ref_intent_id === partial.ref_intent_id &&
           (prior.decision_hash || prior.epoch === partial.epoch) &&
           canonicalJson(prior.payload) === canonicalJson(partial.payload);
@@ -249,13 +251,10 @@ export class TwoPhaseLedger {
       return history[entry.seq - 1]!;
     }
     // A delayed writer may have been overtaken. Verify each missing predecessor.
-    for (let i = history.length; i < entry.seq; i++) {
-      const next = entries[i]!;
-      if (i + 1 < entry.seq) {
-        if (next.kind === "PROPOSE") await this.payload(next);
-        if (next.kind === "COMMIT" || next.kind === "ABORT") {
-          this.checkDecision(next, await this.getDecision(next.op_id));
-        }
+    for (const next of entries.slice(history.length, entry.seq - 1)) {
+      if (next.kind === "PROPOSE") await this.payload(next);
+      if (next.kind === "COMMIT" || next.kind === "ABORT") {
+        this.checkDecision(next, await this.getDecision(next.op_id));
       }
     }
     const pending = entries.slice(history.length, entry.seq);
@@ -278,7 +277,12 @@ export class TwoPhaseLedger {
   }
 
   async witnessEntry(entry: LogAEntry): Promise<WitnessHead> {
-    return this.cover(entry, await this.reader.read());
+    const prefix = await this.reader.read();
+    const stored = prefix.entries[entry.seq - 1];
+    if (!stored || canonicalJson(stored) !== canonicalJson(entry)) throw new RecoveryFailClosedError("Witness target mismatch");
+    if (stored.kind === "PROPOSE") await this.payload(stored);
+    if (stored.kind === "COMMIT" || stored.kind === "ABORT") this.checkDecision(stored, await this.getDecision(stored.op_id));
+    return this.cover(stored, prefix);
   }
 
   private async confirm({ entry, prefix }: { entry: LogAEntry; prefix: Prefix }) {

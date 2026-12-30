@@ -118,3 +118,23 @@ describe("S3 response boundaries", () => {
     ]) expect(() => createStoresFromEnv({ ...testEnv(), ...override })).toThrow(RecoveryFailClosedError);
   });
 });
+
+it("recognizes an in-flight create after a transient missing read-back and a retry 412", async () => {
+  const fake = new FakeS3();
+  let first = true;
+  let hide = true;
+  const store = new R2ObjectStore(cfg().r2, { fetch: async (req) => {
+    if (req.method === "PUT" && first) {
+      first = false;
+      await fake.fetch(req);
+      throw new Error("response lost");
+    }
+    if (req.method === "GET" && hide) {
+      hide = false;
+      return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+    }
+    return fake.fetch(req);
+  } });
+  expect(await store.putIfAbsent("key", "body")).toEqual(await store.get("key"));
+  expect(fake.requests.filter((r) => r.method === "PUT")).toHaveLength(2);
+});

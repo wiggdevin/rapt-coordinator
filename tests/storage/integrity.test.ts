@@ -106,3 +106,17 @@ it("requires a cipher, copies and hides key material, binds context and supports
   await expect(new TwoPhaseLedger(log, witness, { cipher: new AesGcmPayloadCipher(randomBytes(32)) })
     .reconcilePendingDecisions(1)).rejects.toBeInstanceOf(PayloadDecryptionError);
 });
+
+it("recovers a lost unwitnessed COMMIT without allowing it to lift a later withdrawal", async () => {
+  const { ledger, log, witness } = shared();
+  await ledger.proposeGrant(grant);
+  const commit = witness.commitHead.bind(witness);
+  witness.commitHead = async () => { throw new StorageUnavailableError(); };
+  expect((await ledger.commitGrant({ op_id: grant.op_id, ref_seq: 1, epoch: 1 })).witnessed).toBe(false);
+  witness.commitHead = commit;
+  log._chaosDelete(entryKey(2));
+  expect((await ledger.reconstruct()).orphanedDecisions.size).toBe(1);
+  await ledger.recordRestriction(restrict);
+  await ledger.reconcilePendingDecisions(1);
+  expect((await ledger.reconstruct()).withdrawnCopies.has("c")).toBe(true);
+});

@@ -3,6 +3,7 @@ export class RecoveryFailClosedError extends Error {
 }
 export class StorageUnavailableError extends RecoveryFailClosedError {
   override name = "StorageUnavailableError";
+  constructor(message?: string, readonly retryAfterMs = 0) { super(message); }
 }
 export class PayloadDecryptionError extends RecoveryFailClosedError {
   override name = "PayloadDecryptionError";

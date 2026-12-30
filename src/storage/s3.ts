@@ -72,6 +72,11 @@ export class S3Client {
     }
   }
 
+  async backoff(attempt: number, retryAfter: number) {
+    const ms = Math.floor((this.runtime.random ?? Math.random)() * 100 * 2 ** (attempt - 1));
+    await (this.runtime.sleep ?? delay)(Math.max(retryAfter, ms));
+  }
+
   async request(method: "GET" | "PUT" | "DELETE", key: string | null, options: Options = {}) {
     const fullKey = this.#prefix + (key ?? "");
     validatePath(fullKey);
@@ -80,8 +85,7 @@ export class S3Client {
     let retryAfter = 0;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt) {
-        const ms = Math.floor((this.runtime.random ?? Math.random)() * 100 * 2 ** (attempt - 1));
-        await (this.runtime.sleep ?? delay)(Math.max(retryAfter, ms));
+        await this.backoff(attempt, retryAfter);
         retryAfter = 0;
       }
       let request: Request;
@@ -129,7 +133,7 @@ export class S3Client {
         throw new RecoveryFailClosedError("Invalid S3 object encoding");
       }
     }
-    throw new StorageUnavailableError("S3 unavailable");
+    throw new StorageUnavailableError("S3 unavailable", retryAfter);
   }
 
   async list(prefix: string, versions: boolean, startAfter?: string): Promise<ListedObject[]> {

@@ -1,57 +1,58 @@
-# Witness B and Log A
+# Log A and Witness B
 
-## What staging established
+## Evidence and scope
 
-The staging probes on 2026-12-30 used the S3 APIs. These observations apply to the tested configuration.
+The 2026-12-30 staging probes exercised the S3 APIs. R2 accepted a fresh conditional create and returned 412 for a duplicate. Twelve concurrent creators saw one 200 and eleven 412s. Replacing with the current ETag returned 200 and a stale ETag returned 412. A separate DELETE probe returned 412 for a stale ETag (the object survived), 204 for the current ETag and 404 for a missing object. DELETE remains a staging canary. Lease correctness depends only on conditional PUT.
 
-- R2 accepted a fresh `If-None-Match: *` PUT and returned 412 on a duplicate. Twelve concurrent creates produced one 200 and eleven 412s. Replacement with the current ETag returned 200 and the stale ETag returned 412. The probes did **not** establish conditional DELETE behavior. The staging test checks stale and current DELETE separately. Verify this before relying on lease release in production.
-- B2 returned 501 and wrote nothing for both conditional PUT forms. Plain PUT returned 200 and an opaque version ID. ListObjectVersions returned newest first and missed none of eight immediate reads. GET selected the newest version unless pinned by version ID.
-- Twelve concurrent plain writes produced twelve retained versions with nine distinct millisecond timestamps. IDs did not sort by time. The staging principal could delete all 22 probe versions.
+Both conditional PUT forms on B2 returned 501 without writing anything. Plain PUT returned 200 and an opaque version ID. The list was newest-first with zero misses on eight immediate lists. GET without a version selected the newest body and pinned GET returned the named version. Twelve concurrent writers produced twelve versions with nine distinct millisecond timestamps. Version IDs did not sort by time. The staging principal could delete every probe version.
 
-## Protocol
+## Ordering and retries
 
-Log A owns mutual exclusion. Use conditional creation for `decisions/<op_id>.json` and new leases. Replace or release `locks/shell-mutation.json` with its exact quoted ETag. Writers must give each lease incarnation distinct content because a repeated body may reproduce an ETag. R2 requests use path-style SigV4 with region `auto`.
+- R2 path-style SigV4 requests use region `auto`. A decision is an immutable conditional create at `decisions/<op_id>.json`. Matching decision and reference resume the same operation. An opposite decision or conflicting reference fails with 412. An intent-based ABORT remains authoritative if a delayed proposal lands before the ABORT entry.
+- The conditional create at sequence N serializes independent writers. Before each attempt read B then A, verify the witness against the hash chain and look for the same operation and phase. Reuse an identical prior entry. After losing the create, repeat the check against the refreshed prefix before trying N+1. Concurrent randomized proposals may leave unreferenced encrypted blobs. They cannot both occupy sequences.
+- Each conditional PUT carries a fresh write ID in metadata. A transport failure or unusable response ETag triggers a read-back. Accept only the same ID and bytes with a strong ETag. Absence does not resolve an uncertain write. Retry the logical operation with its original identity. Lease writes also have a nonce in the body.
+- A shell lease is acquired with conditional creation or by replacing a released marker with the exact previous ETag and a higher generation. Reads hide markers. Release writes a fresh `released` marker with If-Match, including the generation and nonce. Stale holders cannot release a later incarnation. Shell takeover still requires the coordinator's settlement rules.
+- The reconciliation lock contains a unique holder, generation and five-minute expiry. Only a conditional replacement can take over an expired lock. Live contention throws `ReconcileBusyError`. Release errors propagate. Sequencing CAS and the immutable mutex remain effective even when an expired process resumes. Repair verifies the ledger, sequences orphaned decisions and covers the tail in order.
 
-B2 detects divergence independently. No B2 request carries a conditional header. Each sequence has one logical key, `witness/<20 decimal digits>.json`, under the configured prefix. Its canonical UTF-8 JSON contains `seq`, `epoch`, `head_hash` and `updated_at`. The last field is the immutable Log A entry timestamp. A later retry and an independent writer of that entry produce the same bytes.
+## Witness and recovery
 
-1. Scan every page of ListObjectVersions under `witness/`. Follow both key and version markers. Reject delete markers, malformed records, missing IDs, invalid pagination and unexpected keys.
-2. GET every version by ID and check the response ID. Re-list after reading the bodies to catch changes behind the cursor. A changed inventory fails closed. Compare SHA-256 of the original bytes for each sequence before parsing. Different digests indicate a fork, even if a later duplicate covers it. Validate the schema, canonical encoding and key-to-body sequence.
-3. Derive the head from the verified contiguous sequence starting at 1. Empty history has a null head. The current baseline is genesis at 0. Checkpoints accelerate state replay only. They do not authorize pruning. There is no head cache.
-4. A commit first verifies history. At the current sequence an identical retry returns the existing record and different content fails. A lower sequence is a regression. Only the next sequence can append. After a plain PUT, repeat verification and require the exact returned version ID and body. On a lost response, scan for forks and report the uncertain outcome. Retry the same entry, never invent a new timestamp.
-5. Reconstruction compares every witness record with the validated Log A chain. It rejects either side being shorter, checks decisions and verifies proposal blobs before exposing state. During an outage a restriction can stay pending and block playback. Public reconstruction cannot report a final withdrawal or grant from an unwitnessed tail. Under the reconciliation lock, the internal repair path validates the chain, decisions and payloads, sequences orphaned decisions and witnesses the contiguous tail in order, including RESTRICT and PROPOSE. It cannot bridge an interior B2 gap.
+One logical key per sequence, `witness/<20 decimal digits>.json`. Canonical UTF-8 JSON contains `seq`, `epoch`, `head_hash` and `updated_at`. Use the original entry timestamp so retries generate identical bytes. No conditional header goes to B2.
 
-## Integration
+1. List all versions from genesis, following both key and version markers. Reject deletion markers, malformed records, missing IDs and gaps. Read new versions by ID with a 16-read concurrency bound, check the echoed ID and re-list after fetching. Compare inventories independent of order and absorb concurrent additions with bounded retries.
+2. Compare SHA-256 of the original bytes across all versions at each sequence. A different digest is a fork regardless of order or age. Validate canonical form, schema and key correspondence. The contiguous prefix determines the head. Empty history has no head.
+3. A standalone commit checks history. The ledger can reuse its single-use verified prefix from the append check. After each plain PUT verify **all versions of the written key**, including the receipt ID and exact bytes. A batch extends that proof one adjacent sequence at a time. A dropped response can produce identical versions. If retries exhaust, a verified matching record resolves the outcome.
+4. Reconstruction reads B before A. It rejects a witness beyond A, a gap, fork, regression of epochs, missing required object, altered digest, mismatched decision reference or unavailable dependency. A longer A is legitimate. Replay its verified restrictions immediately and leave its unwitnessed granting commits pending. Catch up missing witness records in sequence. A late writer succeeds if its exact record is already covered. A witness outage during preflight blocks append because the tail cannot be checked. After durable append only an availability error can return `witnessed: false` for a restriction or COMMIT. Primary-hook errors are separate.
+5. B2 and memory stores verify the entire witness history. A legacy head-only store can authenticate only the Log A hash chain through its head. It provides no independent per-version fork detection. Use the B2 adapter for deployed recovery.
 
-Use `createStoresFromEnv` from `src/config/index.ts` and pass its cipher explicitly to the ledger. The default ledger cipher is for tests.
+## Cost and checkpoints
 
-```ts
-const { logA, witnessB, cipher } = createStoresFromEnv();
-const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
-```
+R2 inventory carries ETags. Reuse bytes only for matching key and ETag. For an incremental append, re-list from the last cached sequence inclusive and check continuity before writing. Full recovery inventories all required keys. B2 always inventories versions and reuses immutable bodies by key and version ID. Stores without ETag inventories fall back to reading objects. A full listing still costs one request per page and full validation still costs linear CPU. A universal constant request count is incompatible with detecting a new conflicting version anywhere in history.
 
-The reader requires `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `WITNESS_B_ACCESS_KEY_ID`, `WITNESS_B_SECRET_ACCESS_KEY`, `WAL_AES_GCM_KEY_HEX` (64 hex digits), `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_WAL`, `WITNESS_B_ENDPOINT` (HTTPS origin), `WITNESS_B_BUCKET` and `WITNESS_B_REGION`. The optional `RAPT_STORE_PREFIX` defaults to empty and is prepended literally. Include a trailing slash for a directory boundary. Never log the environment or the returned configuration.
+Only create a baseline from a fully witnessed state. A witnessed checkpoint COMMIT enables the encrypted state snapshot. Replay the suffix after the snapshot's covered sequence, retaining original withdrawal positions and outstanding proposals. A separate encrypted cache bundle under `checkpoints/` binds the checkpoint sequence and commit hash as associated data. It contains immutable R2 objects and verified B2 version bodies, never earlier cache bundles. On cold recovery, decrypt the newest bundle, match current inventories, validate the referenced witnessed checkpoint and recheck chain, payloads and decisions before exposing state. Missing historical objects and newly added forks remain fatal. A missing cache falls back to full reads. Oversized bundles above 16 MiB are skipped. No pruning is authorized.
 
-`WitnessStore.getHistory()` now returns verified records in ascending sequence order. In-memory and B2 implementations share the same validation. `ConditionalObjectStore` is unchanged. The storage barrel exports the adapters, error types and injected transport options.
+## Integration and failures
 
-## Caller outcomes
+Use `createStoresFromEnv` from the config barrel and pass `{ cipher }` explicitly to `new TwoPhaseLedger(logA, witnessB, { cipher })`. The cipher is mandatory. AES-256-GCM authenticates the operation ID, operation type, epoch and key label. Envelopes require a 12-byte IV and 16-byte tag. To rotate keys supply a map of labels to 32-byte buffers and the active label to `AesGcmPayloadCipher`. Retain historical keys for replay. Key buffers are copied into private fields. Plaintext is for explicit test fixtures only.
 
-| Condition | Outcome |
+Required names are `RAPT_ENVIRONMENT`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `WITNESS_B_ACCESS_KEY_ID`, `WITNESS_B_SECRET_ACCESS_KEY`, `WAL_AES_GCM_KEY_HEX` (64 hexadecimal digits), `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_WAL`, `WITNESS_B_ENDPOINT` (HTTPS origin), `WITNESS_B_BUCKET` and `WITNESS_B_REGION`. Both bucket names must include the declared environment (`staging` or `production`) as a distinct component separated by dots, underscores or hyphens. The optional literal `RAPT_STORE_PREFIX` defaults to empty. Use a trailing slash for a directory boundary. Whitespace, leading slashes, repeated separators and relative path segments are rejected. Never log credentials or configuration.
+
+| Condition | Caller outcome |
 | --- | --- |
-| Missing configuration | Initialization throws with the variable name only |
-| R2 GET missing object | `null` at the adapter boundary. A required missing ledger object fails recovery |
-| 412 or witness regression | `PreconditionFailedError`. Re-read ownership before acting |
-| 401 or 403 | `StorageAuthError`, without retry |
-| 501 on a conditional operation | `UnsupportedConditionalError`. Never fall back to an unconditional operation |
-| Network failure, timeout, 429 or 5xx | `StorageUnavailableError`. GET and list have at most three attempts with jitter. Writes have one transport attempt |
-| Gap, fork, delete marker, inaccessible pinned version, missing payload, invalid chain or incomplete inventory | `RecoveryFailClosedError`. No reconstructed state |
-| Witness confirmation fails during a restriction or COMMIT | `witnessed: false`. Keep the primary gate closed. PROPOSE and ABORT propagate errors |
+| Missing or invalid configuration | Initialization fails with a variable name only |
+| R2 GET 404 with NoSuchKey | Null. Any other 404 fails closed |
+| 412 or ObjectLockedByBucketPolicy conflict | PreconditionFailedError. Exempt mutable lease keys from retention rules |
+| 401 or 403 | StorageAuthError |
+| Conditional operation rejected with 501 | UnsupportedConditionalError |
+| Invalid ETag or oversized response | InvalidEtagError or StorageResponseError |
+| Network, 408, 429 or 5xx | StorageUnavailableError after bounded attempts |
+| Primary restriction hook failed | PrimaryHookError. A finalization failure can follow a successful witness |
+| Payload authentication failed | PayloadDecryptionError |
+| Invalid history or required data missing | RecoveryFailClosedError, no reconstructed state |
 
-Storage authentication, unsupported operation and availability errors subclass `RecoveryFailClosedError`. Error messages omit provider response bodies, request URLs and credentials.
+GET and plain B2 PUT have three attempts with jitter and Retry-After capped at five seconds. Conditional PUT gets one additional attempt with identical bytes, condition and write ID only after an ambiguous outcome and missing read-back. DELETE is never retried. Requests default to a 15-second deadline and responses to a 16 MiB limit. Pagination defaults to 1,000 keys and a 10,000-page cap. Repeated or incomplete cursors fail closed.
 
-## Limits and follow-ups for the Lead
+## Limits and staging
 
-A complete listing is an observation. Concurrent writers can race after the final scan, and pagination has no atomic snapshot across providers. A later conflict poisons subsequent verification. R2 must serialize legitimate decisions. Neither version IDs nor timestamps can elect a winner. Scanning and fetching the entire retained history is linear per verification and can be costly on long ledgers.
+There is no atomic snapshot across the two providers. Later writes can invalidate it. The next full scan detects newly visible forks. Deletion authority can permanently hide a fork. Erasing a suffix can make it resemble a pending tail. Coordinated rollback of both stores may be undetectable. Stop repair on suspected erasure and compare with an independently retained checkpoint. Use an append-only runtime key with read/list access and no deletion capability, disable lifecycle expiry and evaluate Object Lock under separate control.
 
-**Deletion authority defeats independent evidence.** Removing a conflicting version can hide a fork. A deleted suffix looks like a pending append to the repair path. Erasing corresponding suffixes in both stores can look like an older valid ledger. No algorithm over these two remaining histories can detect that rollback. If erasure is suspected, stop writers and reconciliation and compare against an independently retained checkpoint before recovery. Give the runtime an append-only B2 key with list/read capabilities and no deletion capability, disable lifecycle expiry, and evaluate Object Lock retention with a separately controlled policy. Keep the delete-capable drill principal separate.
-
-The opt-in tests require `RAPT_LIVE_STAGING=1` and all required variables in the protected staging environment. They use unique run prefixes, clean up in finally blocks and check that no R2 objects or B2 versions remain. They never run by default.
+Live tests require `RAPT_LIVE_STAGING=1`, the staging declaration and every required variable. They force two-key pages, use unique run prefixes, keep a conditional DELETE canary, and clean up every R2 object and B2 version in finally blocks. Keep staging cleanup authority separate from runtime credentials.

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { type ConditionalObjectStore, RecoveryFailClosedError, StorageUnavailableError } from "../ledger/wal.js";
+import { type ConditionalObjectStore, PreconditionFailedError, RecoveryFailClosedError, StorageUnavailableError } from "../ledger/wal.js";
 import { S3Client, type S3Options, type StorageRuntime } from "./s3.js";
 
 export class InvalidEtagError extends RecoveryFailClosedError { override name = "InvalidEtagError"; }
@@ -33,18 +33,23 @@ export class R2ObjectStore implements ConditionalObjectStore {
 
   private async put(key: string, body: string, headers: Record<string, string>) {
     const id = randomUUID();
-    try {
-      const res = await this.client.request("PUT", key, {
-        body, headers: { ...headers, "x-amz-meta-write-id": id },
-      });
-      return { body, etag: etag(res.headers.get("etag")) };
-    } catch (error) {
-      if (!(error instanceof StorageUnavailableError || error instanceof InvalidEtagError)) throw error;
-      const check = await this.client.request("GET", key, { allowMissing: true });
-      // A missing object does not rule out a still-in-flight write.
-      if (check.headers.get("x-amz-meta-write-id") !== id || check.body !== body) throw error;
-      return { body, etag: etag(check.headers.get("etag")) };
+    const request = { body, headers: { ...headers, "x-amz-meta-write-id": id } };
+    let uncertain: StorageUnavailableError | InvalidEtagError | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) await this.client.backoff(attempt, uncertain instanceof StorageUnavailableError ? uncertain.retryAfterMs : 0);
+      try {
+        const res = await this.client.request("PUT", key, request);
+        return { body, etag: etag(res.headers.get("etag")) };
+      } catch (error) {
+        if (error instanceof StorageUnavailableError || error instanceof InvalidEtagError) uncertain = error;
+        else if (!uncertain || !(error instanceof PreconditionFailedError)) throw error;
+        const check = await this.client.request("GET", key, { allowMissing: true });
+        if (check.status === 404) continue; // Race an in-flight request with the same condition and ID.
+        if (check.headers.get("x-amz-meta-write-id") !== id || check.body !== body) throw error;
+        return { body, etag: etag(check.headers.get("etag")) };
+      }
     }
+    throw uncertain!;
   }
 
   async putIfAbsent(key: string, body: string) {

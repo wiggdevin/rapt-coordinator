@@ -66,7 +66,8 @@ export class LogReader {
       if (error instanceof RecoveryFailClosedError) throw error;
       throw new RecoveryFailClosedError("Witness B unreachable");
     }
-    const prior = incremental ? this.prefix : [];
+    const cached = this.prefix;
+    const prior = incremental ? cached : [];
     const skip = Math.max(0, prior.length - 1);
     const startAfter = this.log.listObjects && skip ? entryKey(skip) : undefined;
     const listing = await this.cache.inventory("log/seq-", startAfter);
@@ -97,7 +98,10 @@ export class LogReader {
       checkWitness(entries[head.seq - 1], head);
       history.push(...entries.slice(0, head.seq).map(toWitness));
     }
-    this.remember(entries);
+    // A full read may discover that an unwitnessed COMMIT was lost. Drop
+    // its cached slot only after checking B, without racing a fresher reader.
+    if (!incremental && this.prefix === cached) this.prefix = entries;
+    else this.remember(entries);
     return { entries, history };
   }
 }
