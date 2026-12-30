@@ -70,7 +70,7 @@ export class HttpVercelApiClient implements VercelApiClient {
     }
     if (status === 403) {
       const lower = body.toLowerCase();
-      if (lower.includes("invalidtoken") || lower.includes("invalid_token") || lower.includes("not authorized")) {
+      if (lower.includes("invalidtoken") || lower.includes("invalid_token")) {
         throw new RevokedTokenError(403, `Vercel invalidToken (403): ${body.slice(0, 200)}`);
       }
       throw new Error(`Vercel forbidden (403): ${body.slice(0, 200)}`);
@@ -119,7 +119,7 @@ export class HttpVercelApiClient implements VercelApiClient {
   }
 }
 
-/** Semver comparator supporting prerelease identifiers (1.0.0-alpha < 1.0.0). */
+/** Semver 2.0 comparator supporting numeric prerelease identifiers (rc.2 < rc.10 < release). */
 export function compareSemver(a: string, b: string): number {
   const [aCore = "", aPre = ""] = a.split("-", 2);
   const [bCore = "", bPre = ""] = b.split("-", 2);
@@ -132,7 +132,26 @@ export function compareSemver(a: string, b: string): number {
   if (!aPre && !bPre) return 0;
   if (!aPre && bPre) return 1;
   if (aPre && !bPre) return -1;
-  return aPre.localeCompare(bPre);
+  const ap = aPre.split(".");
+  const bp = bPre.split(".");
+  for (let i = 0; i < Math.max(ap.length, bp.length); i++) {
+    const ai = ap[i];
+    const bi = bp[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const diff = Number(ai) - Number(bi);
+      if (diff !== 0) return diff;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else {
+      const cmp = ai.localeCompare(bi);
+      if (cmp !== 0) return cmp;
+    }
+  }
+  return 0;
 }
 
 export interface SettlementResult {
@@ -393,7 +412,7 @@ export class SerializedShellCoordinator {
       throw new PublicationRejectedError(`Concurrent invalidation after shell settle: ${postShellCheck.reason}`);
     }
 
-    // Step 3: Two-phase WAL PROPOSE -> atomic COMMIT -> Witness B
+    // Step 3: Two-phase WAL PROPOSE -> re-check withdrawal before COMMIT -> atomic COMMIT -> Witness B
     const prop = await this.ledger.proposeGrant({
       epoch: approval.release_epoch,
       op_id: params.opId,
@@ -407,6 +426,44 @@ export class SerializedShellCoordinator {
         approval_id: approval.approval_id,
       },
     });
+    const preCommitState = await this.ledger.reconstruct();
+    const preCommitCheck = await params.primary.validatePreconditions(approval);
+    if (!preCommitCheck.ok || preCommitState.withdrawnEditions.has(approval.edition_id)) {
+      await this.ledger.abortGrant({
+        epoch: approval.release_epoch,
+        op_id: params.opId,
+        ref_seq: prop.entry.seq,
+      });
+      const preRb = await this.vercel.getSettlementInfo(this.projectId, params.token);
+      const rbIntent: ShellMutationIntent = {
+        intent_id: `rb-postprop-${params.intentId}`,
+        op_id: `rb-postprop-${params.opId}`,
+        publication_rev: params.publicationRev,
+        expected_epoch: approval.release_epoch,
+        action: "ROLLBACK",
+        prev_deployment_id: approval.deployment_id,
+        target_deployment_id: intent.prev_deployment_id,
+        prev_last_alias_request: preRb.lastAliasRequest,
+        started_at: this.now().toISOString(),
+      };
+      await this.executeProviderMutationWith409Backoff({
+        action: "ROLLBACK",
+        targetDeploymentId: intent.prev_deployment_id,
+        token: params.token,
+        retryBackoffMs: params.retryBackoffMs,
+      });
+      const rbSettled = await this.waitForPositiveSettlement({
+        intent: rbIntent,
+        token: params.token,
+        pollIntervalMs: params.pollIntervalMs,
+      });
+      if (rbSettled.outcome !== "succeeded" || rbSettled.productionDeploymentId !== intent.prev_deployment_id) {
+        throw new SettlementFreezeError(`Post-PROPOSE reversion rollback failed (${rbSettled.outcome}). Lease retained.`);
+      }
+      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      throw new PublicationRejectedError(`Withdrawal occurred during WAL PROPOSE for ${approval.edition_id}`);
+    }
+
     const commit = await this.ledger.commitGrant({
       epoch: approval.release_epoch,
       op_id: params.opId,
@@ -416,6 +473,13 @@ export class SerializedShellCoordinator {
       throw new SettlementFreezeError(
         `COMMIT ${params.opId} reached Log A but Witness B lagged; lease retained for forward witnessing.`,
       );
+    }
+
+    // Re-check ledger withdrawal precedence AFTER witnessed COMMIT before reporting LIVE_VERIFIED!
+    const postCommitState = await this.ledger.reconstruct();
+    if (postCommitState.withdrawnEditions.has(approval.edition_id)) {
+      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      throw new PublicationRejectedError(`Edition ${approval.edition_id} withdrawn concurrently during COMMIT; never LIVE_VERIFIED.`);
     }
 
     // Step 4: Idempotent primary DB activation & approval consumption
@@ -476,8 +540,20 @@ export class SerializedShellCoordinator {
     // Step 3: MANDATORY §2.2 Global Gate — inspect atomic decision mutex for intent.op_id
     const decObj = await this.ledger.getDecision(intent.op_id);
     if (decObj && decObj.record.decision === "COMMIT") {
-      // NEVER roll back or release lease until Witness B confirmed AND primary activated pointer + approval!
-      if (!params.primaryDbRecovered || !params.primaryPointerActivatedAndApprovalConsumed) {
+      let verifiedActivated = false;
+      if (params.primaryDbRecovered) {
+        if (params.primary) {
+          const propPayload = await this.ledger.getProposalPayload(intent.op_id);
+          const committedApprovalId =
+            typeof propPayload?.approval_id === "string" ? propPayload.approval_id : undefined;
+          verifiedActivated = committedApprovalId
+            ? await params.primary.isPointerActivatedAndApprovalConsumed(committedApprovalId)
+            : false;
+        } else {
+          verifiedActivated = Boolean(params.primaryPointerActivatedAndApprovalConsumed);
+        }
+      }
+      if (!verifiedActivated) {
         const updated: ExternalShellLease = {
           ...lease,
           lease_generation: lease.lease_generation + 1,
@@ -491,7 +567,6 @@ export class SerializedShellCoordinator {
           drivenCommits: reconciled.drivenCommits,
         };
       }
-      // Even after primary activation, rollback of an already-committed release requires a fresh epoch + pointer-first rollback!
     }
 
     // Step 4: Verify shell compatibility envelope (rollback target MUST satisfy every active edition)

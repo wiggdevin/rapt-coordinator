@@ -319,4 +319,167 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
       }),
     ).rejects.toBeInstanceOf(IncompatibleShellError);
   });
+
+  it("aborts post-PROPOSE and rolls back shell if withdrawal occurs between PROPOSE and COMMIT", async () => {
+    const store = new InMemoryObjectStore();
+    const witness = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(store, witness);
+    const vercel = new FakeVercelApiClient();
+    const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
+
+    let checkCount = 0;
+    const primary: PrimaryPublicationAdapter = {
+      async validatePreconditions() {
+        checkCount += 1;
+        // 1 = pre-check, 2 = post-shell check, 3 = post-PROPOSE pre-COMMIT check!
+        if (checkCount === 3) {
+          await ledger.recordRestriction({
+            epoch: 1,
+            op_id: "op-wd-during-propose",
+            op_type: "WITHDRAW_EDITION",
+            payload: { edition_id: "date-book-v1" },
+          });
+          return { ok: false, reason: "withdrawn_after_propose" };
+        }
+        return { ok: true };
+      },
+      async activatePointerAndConsumeApproval() {
+        throw new Error("MUST NOT activate withdrawn edition!");
+      },
+      async isPointerActivatedAndApprovalConsumed() {
+        return false;
+      },
+      async revertEditionPointersBeforeShellRollback() {},
+    };
+
+    await expect(
+      coord.executeForwardPublication({
+        holderId: "ci-pub",
+        tokenId: "tok-new",
+        token: "tok-new",
+        opId: "op-fwd-postprop",
+        intentId: "int-fwd-postprop",
+        minShellVersion: "1.0.0",
+        publicationRev: 2,
+        pollIntervalMs: 0,
+        retryBackoffMs: 0,
+        primary,
+        approval: {
+          approval_id: "appr-postprop",
+          edition_id: "date-book-v1",
+          release_epoch: 1,
+          git_sha: "def5678",
+          deployment_id: "dpl-B",
+          env_config_digest: sha256Hex("env"),
+          bundle_sha256: sha256Hex("bundle"),
+          release_rev: 2,
+          rights_rev: 1,
+          receipt_id: "rcpt-2",
+          proposer_id: "ci-bot",
+          approver_id: "devin-passkey",
+          pre_signed_rollback_targets: ["dpl-A"],
+          nonce: "n2",
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          signature: "sig-ok",
+        },
+      }),
+    ).rejects.toBeInstanceOf(PublicationRejectedError);
+
+    expect(vercel.productionDeploymentId).toBe("dpl-A"); // Shell rolled back cleanly!
+    expect(await coord.readLease()).toBeNull();
+    const dec = await ledger.getDecision("op-fwd-postprop");
+    expect(dec?.record.decision).toBe("ABORT");
+    expect(dec?.record.ref_seq).toBeDefined();
+  });
+
+  it("orders numeric SemVer prereleases accurately (rc.2 < rc.10) and checks primary adapter directly for the exact op approval", async () => {
+    expect(compareSemver("1.0.0-rc.2", "1.0.0-rc.10")).toBeLessThan(0);
+    expect(compareSemver("1.0.0-rc.10", "1.0.0-rc.2")).toBeGreaterThan(0);
+    expect(compareSemver("1.0.0-1", "1.0.0-alpha")).toBeLessThan(0);
+
+    const store = new InMemoryObjectStore();
+    const witness = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(store, witness);
+    const vercel = new FakeVercelApiClient();
+    const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
+
+    // Earlier committed edition with a DIFFERENT approvalId
+    const pEarlier = await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-earlier-ed",
+      op_type: "EDITION_POINTER_SET",
+      payload: {
+        edition_id: "earlier-ed",
+        bundle_sha256: sha256Hex("b-earlier"),
+        min_shell_version: "1.0.0",
+        publication_rev: 1,
+        release_epoch: 1,
+        approval_id: "appr-earlier",
+      },
+    });
+    await ledger.commitGrant({ epoch: 1, op_id: "op-earlier-ed", ref_seq: pEarlier.entry.seq });
+
+    const baseline = await vercel.getSettlementInfo("prj_rapt", "tok-old");
+    await coord.acquireLease({
+      holderId: "ci-4",
+      tokenId: "tok-old",
+      intent: {
+        intent_id: "int-400",
+        op_id: "op-target-400",
+        publication_rev: 2,
+        expected_epoch: 1,
+        action: "PROMOTE",
+        prev_deployment_id: "dpl-A",
+        target_deployment_id: "dpl-B",
+        prev_last_alias_request: baseline.lastAliasRequest,
+        started_at: new Date().toISOString(),
+      },
+    });
+    await vercel.promote("prj_rapt", "dpl-B", "tok-old");
+
+    const pTarget = await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-target-400",
+      op_type: "EDITION_POINTER_SET",
+      payload: {
+        edition_id: "target-ed",
+        bundle_sha256: sha256Hex("b-target"),
+        min_shell_version: "1.0.0",
+        publication_rev: 2,
+        release_epoch: 1,
+        approval_id: "appr-target-400",
+      },
+    });
+    await ledger.commitGrant({ epoch: 1, op_id: "op-target-400", ref_seq: pTarget.entry.seq });
+
+    const queriedApprovals: string[] = [];
+    const primary: PrimaryPublicationAdapter = {
+      async validatePreconditions() {
+        return { ok: true };
+      },
+      async activatePointerAndConsumeApproval() {},
+      async isPointerActivatedAndApprovalConsumed(id) {
+        queriedApprovals.push(id);
+        return id === "appr-earlier"; // Earlier is active, target is NOT!
+      },
+      async revertEditionPointersBeforeShellRollback() {},
+    };
+
+    const res = await coord.recoverOrEmergencyRollback({
+      newHolderId: "emergency-owner",
+      newTokenId: "tok-new",
+      newToken: "tok-new",
+      rollbackTargetDeploymentId: "dpl-A",
+      rollbackTargetShellVersion: "1.0.0",
+      primaryDbRecovered: true,
+      primaryPointerActivatedAndApprovalConsumed: true, // Caller lied — primary adapter MUST override!
+      primary,
+      activeEditionMinShellVersions: ["1.0.0"],
+      pollIntervalMs: 0,
+      retryBackoffMs: 0,
+    });
+
+    expect(queriedApprovals).toEqual(["appr-target-400"]);
+    expect(res.status).toBe("blocked_pending_primary_activation");
+  });
 });

@@ -193,4 +193,81 @@ describe("TwoPhaseLedger — Hardened Astra 6.3 Proofs", () => {
     logA._chaosDelete("log/seq-000000000002.json");
     await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
   });
+
+  it("prevents concurrent reconcilers from appending duplicate COMMITs and rejects duplicate sequenced decisions", async () => {
+    const logA = new InMemoryObjectStore();
+    const witnessB = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(logA, witnessB);
+
+    const prop = await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-concurrent-recon",
+      op_type: "EDITION_POINTER_SET",
+      payload: {
+        edition_id: "date-book-v1",
+        bundle_sha256: sha256Hex("bundle-conc"),
+        min_shell_version: "1.0.0",
+        publication_rev: 1,
+        release_epoch: 1,
+        approval_id: "appr-conc",
+      },
+    });
+    await ledger.writeAtomicDecision({
+      op_id: "op-concurrent-recon",
+      decision: "COMMIT",
+      ref_seq: prop.entry.seq,
+    });
+
+    // Fire two concurrent reconciliations — mutex ensures only ONE appends the sequenced COMMIT
+    const [r1, r2] = await Promise.all([
+      ledger.reconcilePendingDecisions(1),
+      ledger.reconcilePendingDecisions(1),
+    ]);
+    const totalDriven = r1.drivenCommits.length + r2.drivenCommits.length;
+    expect(totalDriven).toBe(1);
+
+    const state = await ledger.reconstruct();
+    expect(state.editions.get("date-book-v1")?.approval_id).toBe("appr-conc");
+    expect(state.logASeq).toBe(2); // 1 PROPOSE + 1 COMMIT (no duplicate!)
+  });
+
+  it("prevents a stale REINSTATE_EDITION proposed before a newer withdrawal from undoing that withdrawal", async () => {
+    const logA = new InMemoryObjectStore();
+    const witnessB = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(logA, witnessB);
+
+    // seq 1: initial withdrawal
+    await ledger.recordRestriction({
+      epoch: 1,
+      op_id: "op-wd-initial",
+      op_type: "WITHDRAW_EDITION",
+      payload: { edition_id: "date-book-v1" },
+    });
+
+    // seq 2: PROPOSE reinstate (proposed at seq 2)
+    const staleReinstate = await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-stale-reinstate",
+      op_type: "REINSTATE_EDITION",
+      payload: { edition_id: "date-book-v1" },
+    });
+
+    // seq 3: NEWER withdrawal arrives AFTER the reinstate was proposed!
+    await ledger.recordRestriction({
+      epoch: 1,
+      op_id: "op-wd-newer",
+      op_type: "WITHDRAW_EDITION",
+      payload: { edition_id: "date-book-v1" },
+    });
+
+    // seq 4: Delayed COMMIT of the stale seq-2 reinstate proposal lands AFTER seq-3 withdrawal
+    await ledger.commitGrant({
+      epoch: 1,
+      op_id: "op-stale-reinstate",
+      ref_seq: staleReinstate.entry.seq,
+    });
+
+    const state = await ledger.reconstruct();
+    expect(state.withdrawnEditions.has("date-book-v1")).toBe(true); // Newer withdrawal MUST win!
+  });
 });

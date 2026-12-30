@@ -344,6 +344,20 @@ export class TwoPhaseLedger {
     return null;
   }
 
+  /** Decrypts and verifies the replayable payload blob for a given PROPOSE op_id. */
+  async getProposalPayload(opId: string): Promise<Record<string, unknown> | null> {
+    const prop = await this.findProposalForOp(opId);
+    if (!prop || !prop.payload_blob_key || !prop.payload_sha256) return null;
+    const blob = await this.logA.get(prop.payload_blob_key);
+    if (!blob) {
+      throw new RecoveryFailClosedError(`Missing replayable payload blob: ${prop.payload_blob_key}`);
+    }
+    if (sha256Hex(blob.body) !== prop.payload_sha256) {
+      throw new RecoveryFailClosedError(`Corrupt payload blob digest for ${opId}`);
+    }
+    return JSON.parse(this.cipher().decrypt(blob.body)) as Record<string, unknown>;
+  }
+
   async findSequencedDecisionForOp(opId: string): Promise<LogAEntry | null> {
     const keys = await this.logA.list("log/seq-");
     for (const k of keys) {
@@ -542,42 +556,64 @@ export class TwoPhaseLedger {
     const drivenAborts: string[] = [];
 
     // 1. Repair orphaned atomic decisions in decisions/*.json missing a sequenced entry in Log A
-    const decKeys = await this.logA.list("decisions/");
-    for (const dk of decKeys) {
-      const obj = await this.logA.get(dk);
-      if (!obj) continue;
-      const dec = DecisionMutexSchema.parse(JSON.parse(obj.body));
-      const decHash = sha256Hex(obj.body);
-      const existingSeq = await this.findSequencedDecisionForOp(dec.op_id);
-      if (!existingSeq) {
-        const latest = await this.getLatestLogAEntry();
-        const epoch = Math.max(currentEpoch, latest?.epoch ?? 0);
-        const appended = await this.appendLogA({
-          epoch,
-          kind: dec.decision,
-          op_id: dec.op_id,
-          ref_seq: dec.ref_seq,
-          ref_intent_id: dec.ref_intent_id,
-          decision_hash: decHash,
-        });
-        await this.witnessEntry(appended);
-        if (dec.decision === "COMMIT") drivenCommits.push(dec.op_id);
-        else drivenAborts.push(dec.op_id);
+    // Acquire conditional reconciliation lock to prevent concurrent reconcilers from appending duplicate COMMITs!
+    const reconLockKey = "locks/wal-reconcile.json";
+    let reconLockEtag: string | null = null;
+    try {
+      const locked = await this.logA.putIfAbsent(
+        reconLockKey,
+        JSON.stringify({ acquired_at: this.now().toISOString() }),
+      );
+      reconLockEtag = locked.etag;
+    } catch (err) {
+      if (err instanceof PreconditionFailedError) {
+        return { drivenCommits, drivenAborts }; // Another reconciler holds the lock
       }
+      throw err;
     }
 
-    // 2. Drive any sequenced COMMIT or ABORT beyond Witness B head forward to Witness B
-    const witness = await this.witnessB.getHead();
-    const witnessedSeq = witness?.seq ?? 0;
-    const logKeys = await this.logA.list("log/seq-");
-    for (const lk of logKeys) {
-      const obj = await this.logA.get(lk);
-      if (!obj) continue;
-      const entry = LogAEntrySchema.parse(JSON.parse(obj.body));
-      if (entry.seq > witnessedSeq && (entry.kind === "COMMIT" || entry.kind === "ABORT")) {
-        await this.witnessEntry(entry);
-        if (entry.kind === "COMMIT" && !drivenCommits.includes(entry.op_id)) drivenCommits.push(entry.op_id);
-        if (entry.kind === "ABORT" && !drivenAborts.includes(entry.op_id)) drivenAborts.push(entry.op_id);
+    try {
+      const decKeys = await this.logA.list("decisions/");
+      for (const dk of decKeys) {
+        const obj = await this.logA.get(dk);
+        if (!obj) continue;
+        const dec = DecisionMutexSchema.parse(JSON.parse(obj.body));
+        const decHash = sha256Hex(obj.body);
+        const existingSeq = await this.findSequencedDecisionForOp(dec.op_id);
+        if (!existingSeq) {
+          const latest = await this.getLatestLogAEntry();
+          const epoch = Math.max(currentEpoch, latest?.epoch ?? 0);
+          const appended = await this.appendLogA({
+            epoch,
+            kind: dec.decision,
+            op_id: dec.op_id,
+            ref_seq: dec.ref_seq,
+            ref_intent_id: dec.ref_intent_id,
+            decision_hash: decHash,
+          });
+          await this.witnessEntry(appended);
+          if (dec.decision === "COMMIT") drivenCommits.push(dec.op_id);
+          else drivenAborts.push(dec.op_id);
+        }
+      }
+
+      // 2. Drive any sequenced COMMIT or ABORT beyond Witness B head forward to Witness B
+      const witness = await this.witnessB.getHead();
+      const witnessedSeq = witness?.seq ?? 0;
+      const logKeys = await this.logA.list("log/seq-");
+      for (const lk of logKeys) {
+        const obj = await this.logA.get(lk);
+        if (!obj) continue;
+        const entry = LogAEntrySchema.parse(JSON.parse(obj.body));
+        if (entry.seq > witnessedSeq && (entry.kind === "COMMIT" || entry.kind === "ABORT")) {
+          await this.witnessEntry(entry);
+          if (entry.kind === "COMMIT" && !drivenCommits.includes(entry.op_id)) drivenCommits.push(entry.op_id);
+          if (entry.kind === "ABORT" && !drivenAborts.includes(entry.op_id)) drivenAborts.push(entry.op_id);
+        }
+      }
+    } finally {
+      if (reconLockEtag) {
+        await this.logA.deleteIfMatch(reconLockKey, reconLockEtag).catch(() => undefined);
       }
     }
 
@@ -677,6 +713,9 @@ export class TwoPhaseLedger {
           payload: JSON.parse(plaintext) as Record<string, unknown>,
         });
       } else if (e.kind === "COMMIT" || e.kind === "ABORT") {
+        if (sequencedDecisions.has(e.op_id)) {
+          throw new RecoveryFailClosedError(`Duplicate sequenced decision for op_id ${e.op_id} at seq ${e.seq}`);
+        }
         sequencedDecisions.add(e.op_id);
         const mutex = decisionMap.get(e.op_id);
         if (!mutex || mutex.record.decision !== e.kind || (e.decision_hash && mutex.hash !== e.decision_hash)) {
@@ -748,6 +787,26 @@ export class TwoPhaseLedger {
       }
     }
 
+    const withdrawnEditionAtSeq = new Map<string, number>();
+    const withdrawnCopyAtSeq = new Map<string, number>();
+
+    // Seed exact withdrawal sequence numbers from entries before startIndex (with checkpoint_seq fallback if pruned)
+    for (let i = 0; i < startIndex && i < entries.length; i++) {
+      const e = entries[i]!;
+      if (e.kind === "RESTRICT") {
+        const p = e.payload ?? {};
+        const opType = RestrictingOpTypeSchema.parse(e.op_type);
+        if (opType === "WITHDRAW_EDITION") withdrawnEditionAtSeq.set(String(p.edition_id), e.seq);
+        else if (opType === "WITHDRAW_COPY") withdrawnCopyAtSeq.set(String(p.copy_id), e.seq);
+      }
+    }
+    for (const edId of state.withdrawnEditions) {
+      if (!withdrawnEditionAtSeq.has(edId)) withdrawnEditionAtSeq.set(edId, startIndex);
+    }
+    for (const cpId of state.withdrawnCopies) {
+      if (!withdrawnCopyAtSeq.has(cpId)) withdrawnCopyAtSeq.set(cpId, startIndex);
+    }
+
     for (let i = startIndex; i < entries.length; i++) {
       const e = entries[i]!;
       if (e.epoch > state.epoch) state.epoch = e.epoch;
@@ -756,9 +815,15 @@ export class TwoPhaseLedger {
         const p = e.payload ?? {};
         const opType = RestrictingOpTypeSchema.parse(e.op_type);
         RestrictPayloadSchemas[opType].parse(p);
-        if (opType === "WITHDRAW_EDITION") state.withdrawnEditions.add(String(p.edition_id));
-        else if (opType === "WITHDRAW_COPY") state.withdrawnCopies.add(String(p.copy_id));
-        else if (opType === "DELETE_ORDER") state.deletedOrders.add(String(p.order_id));
+        if (opType === "WITHDRAW_EDITION") {
+          const edId = String(p.edition_id);
+          state.withdrawnEditions.add(edId);
+          withdrawnEditionAtSeq.set(edId, e.seq);
+        } else if (opType === "WITHDRAW_COPY") {
+          const cpId = String(p.copy_id);
+          state.withdrawnCopies.add(cpId);
+          withdrawnCopyAtSeq.set(cpId, e.seq);
+        } else if (opType === "DELETE_ORDER") state.deletedOrders.add(String(p.order_id));
         else if (opType === "EPOCH_INCREMENT") state.epoch = Math.max(state.epoch, Number(p.new_epoch));
         continue;
       }
@@ -769,19 +834,32 @@ export class TwoPhaseLedger {
         const p = prop.payload;
         if (prop.entry.op_type === "EDITION_POINTER_SET") {
           const editionId = String(p.edition_id);
-          state.editions.set(editionId, {
-            edition_id: editionId,
-            bundle_sha256: String(p.bundle_sha256),
-            min_shell_version: String(p.min_shell_version),
-            publication_rev: Number(p.publication_rev),
-            release_epoch: Number(p.release_epoch),
-            approval_id: typeof p.approval_id === "string" ? p.approval_id : undefined,
-          });
+          const wdSeq = withdrawnEditionAtSeq.get(editionId) ?? 0;
+          // Withdrawal precedence: a pointer proposed BEFORE a withdrawal CANNOT revive or override it!
+          if (prop.entry.seq > wdSeq) {
+            state.editions.set(editionId, {
+              edition_id: editionId,
+              bundle_sha256: String(p.bundle_sha256),
+              min_shell_version: String(p.min_shell_version),
+              publication_rev: Number(p.publication_rev),
+              release_epoch: Number(p.release_epoch),
+              approval_id: typeof p.approval_id === "string" ? p.approval_id : undefined,
+            });
+          }
           if (typeof p.approval_id === "string") state.consumedApprovals.add(p.approval_id);
         } else if (prop.entry.op_type === "REINSTATE_EDITION") {
-          state.withdrawnEditions.delete(String(p.edition_id));
+          const edId = String(p.edition_id);
+          const wdSeq = withdrawnEditionAtSeq.get(edId) ?? 0;
+          // Stale reinstatement proposed BEFORE a newer withdrawal MUST NOT reverse the newer withdrawal!
+          if (prop.entry.seq > wdSeq) {
+            state.withdrawnEditions.delete(edId);
+          }
         } else if (prop.entry.op_type === "REINSTATE_COPY") {
-          state.withdrawnCopies.delete(String(p.copy_id));
+          const cpId = String(p.copy_id);
+          const wdSeq = withdrawnCopyAtSeq.get(cpId) ?? 0;
+          if (prop.entry.seq > wdSeq) {
+            state.withdrawnCopies.delete(cpId);
+          }
         } else if (prop.entry.op_type === "BATCH_MINTED") {
           state.batches.set(String(p.batch_id), p);
         } else if (prop.entry.op_type === "CREDENTIAL_MAPPED") {
