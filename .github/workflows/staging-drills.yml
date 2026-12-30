@@ -21,9 +21,16 @@ jobs:
     environment: staging
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      RAPT_LIVE_STAGING: '1'
+      RAPT_STORE_PREFIX: drills/${{ github.run_id }}-${{ github.run_attempt }}/
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGDATABASE: drills
+      PGUSER: postgres
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
         env:
           POSTGRES_DB: drills
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -38,27 +45,14 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 22
+          node-version: 22.18.0
           package-manager-cache: false
       - run: npm ci --ignore-scripts
-      - name: Select requested suites
-        env:
-          SUITE: ${{ inputs.suite }}
-        run: |
-          case "$SUITE" in
-            all) echo "SUITES=live chaos load" >> "$GITHUB_ENV" ;;
-            live|chaos|load) echo "SUITES=$SUITE" >> "$GITHUB_ENV" ;;
-            *) exit 1 ;;
-          esac
-      - name: Run staging suites privately
-        id: run
-        env:
-          RAPT_LIVE_STAGING: '1'
-          RAPT_STORE_PREFIX: drills/${{ github.run_id }}-${{ github.run_attempt }}/
-          PGHOST: 127.0.0.1
-          PGPORT: '5432'
-          PGDATABASE: drills
-          PGUSER: postgres
+      - name: Check settings and staging targets
+        id: guard
+        env: &settings
+          RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}
+          VERCEL_PRODUCTION_PROJECT_ID: ${{ secrets.VERCEL_PRODUCTION_PROJECT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           WITNESS_B_ACCESS_KEY_ID: ${{ secrets.WITNESS_B_ACCESS_KEY_ID }}
@@ -70,59 +64,72 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_DIRECT_URL: ${{ secrets.DATABASE_DIRECT_URL }}
           PRINT_CALLBACK_TOKEN_SECRET: ${{ secrets.PRINT_CALLBACK_TOKEN_SECRET }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          R2_BUCKET_WAL: ${{ vars.R2_BUCKET_WAL }}
-          R2_BUCKET_EDGE: ${{ vars.R2_BUCKET_EDGE }}
-          R2_BUCKET_MEDIA: ${{ vars.R2_BUCKET_MEDIA }}
-          WITNESS_B_ENDPOINT: ${{ vars.WITNESS_B_ENDPOINT }}
-          WITNESS_B_BUCKET: ${{ vars.WITNESS_B_BUCKET }}
-          WITNESS_B_REGION: ${{ vars.WITNESS_B_REGION }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET_WAL: ${{ secrets.R2_BUCKET_WAL }}
+          R2_BUCKET_EDGE: ${{ secrets.R2_BUCKET_EDGE }}
+          R2_BUCKET_MEDIA: ${{ secrets.R2_BUCKET_MEDIA }}
+          WITNESS_B_ENDPOINT: ${{ secrets.WITNESS_B_ENDPOINT }}
+          WITNESS_B_BUCKET: ${{ secrets.WITNESS_B_BUCKET }}
+          WITNESS_B_REGION: ${{ secrets.WITNESS_B_REGION }}
           PRODIGI_BASE_URL: ${{ vars.PRODIGI_BASE_URL }}
           PRODIGI_DEFAULT_SKU: ${{ vars.PRODIGI_DEFAULT_SKU }}
           RESEND_FROM_DOMAIN: ${{ vars.RESEND_FROM_DOMAIN }}
-          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
-          VERCEL_TEAM_ID: ${{ vars.VERCEL_TEAM_ID }}
-          PRINT_CALLBACK_BASE_URL: ${{ vars.PRINT_CALLBACK_BASE_URL }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
+          PRINT_CALLBACK_BASE_URL: ${{ secrets.PRINT_CALLBACK_BASE_URL }}
+        run: node docs/ops/staging-guard.mjs preflight
+
+      - name: Live storage
+        id: live
+        if: inputs.suite == 'live' || inputs.suite == 'all'
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          WITNESS_B_ACCESS_KEY_ID: ${{ secrets.WITNESS_B_ACCESS_KEY_ID }}
+          WITNESS_B_SECRET_ACCESS_KEY: ${{ secrets.WITNESS_B_SECRET_ACCESS_KEY }}
+          WAL_AES_GCM_KEY_HEX: ${{ secrets.WAL_AES_GCM_KEY_HEX }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET_WAL: ${{ secrets.R2_BUCKET_WAL }}
+          WITNESS_B_ENDPOINT: ${{ secrets.WITNESS_B_ENDPOINT }}
+          WITNESS_B_BUCKET: ${{ secrets.WITNESS_B_BUCKET }}
+          WITNESS_B_REGION: ${{ secrets.WITNESS_B_REGION }}
         run: |
-          failed=0
-          for suite in $SUITES; do
-            npm run "test:$suite" -- --reporter=json --outputFile="$RUNNER_TEMP/$suite.json" \
-              >/dev/null 2>&1 || failed=1
-          done
-          exit "$failed"
-      - name: Require executed tests and retain only JSON reporter counts
-        if: always() && steps.run.outcome != 'skipped'
+          npm run test:live -- --expect.requireAssertions --reporter=json --outputFile="$RUNNER_TEMP/live.json" >/dev/null 2>&1
+
+      # The current chaos and load harnesses use simulated providers. Neither needs cloud credentials.
+      - name: Ten chaos drills
+        id: chaos
+        if: "!cancelled() && steps.guard.outcome == 'success' && (inputs.suite == 'chaos' || inputs.suite == 'all')"
+        env:
+          CHAOS_EVIDENCE_DIR: ${{ runner.temp }}/evidence
         run: |
-          node --input-type=module <<'JS'
-          import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-          const dir = process.env.RUNNER_TEMP;
-          mkdirSync(dir + '/results');
-          for (const suite of process.env.SUITES.split(' ')) {
-            try {
-              const raw = JSON.parse(readFileSync(dir + '/' + suite + '.json', 'utf8'));
-              const counts = {};
-              for (const key of ['numTotalTests', 'numPassedTests', 'numFailedTests', 'numPendingTests', 'numTodoTests']) {
-                if (!Number.isSafeInteger(raw[key]) || raw[key] < 0) throw new Error();
-                counts[key] = raw[key];
-              }
-              const executed = counts.numPassedTests + counts.numFailedTests;
-              counts.success = raw.success === true && executed > 0 && counts.numFailedTests === 0;
-              writeFileSync(dir + '/results/' + suite + '.json', JSON.stringify(counts, null, 2));
-              if (executed === 0) {
-                console.error('::error::' + suite + ': no tests found (or all skipped)');
-                process.exitCode = 1;
-              } else if (!counts.success) {
-                console.error('::error::' + suite + ': suite failed');
-                process.exitCode = 1;
-              }
-            } catch {
-              console.error('::error::' + suite + ': missing or invalid report');
-              process.exitCode = 1;
-            }
-          }
-          JS
+          npm run test:chaos -- --expect.requireAssertions --reporter=json --outputFile="$RUNNER_TEMP/chaos.json" >/dev/null 2>&1
+
+      - name: Customer day
+        id: load
+        if: "!cancelled() && steps.guard.outcome == 'success' && (inputs.suite == 'load' || inputs.suite == 'all')"
+        env:
+          CHAOS_EVIDENCE_DIR: ${{ runner.temp }}/load-reports
+          RAPT_LOAD_METRICS_FILE: ${{ runner.temp }}/load-metrics.json
+        run: |
+          npm run test:load -- --expect.requireAssertions --reporter=json --outputFile="$RUNNER_TEMP/load.json" >/dev/null 2>&1
+
+      - name: Require coverage, evidence and load budgets
+        id: gate
+        if: "!cancelled() && steps.guard.outcome == 'success'"
+        env:
+          SUITE: ${{ inputs.suite }}
+          LIVE_OUTCOME: ${{ steps.live.outcome }}
+          CHAOS_OUTCOME: ${{ steps.chaos.outcome }}
+          LOAD_OUTCOME: ${{ steps.load.outcome }}
+        run: node docs/ops/drill-gate.mjs
+      - name: Check artifacts for sensitive values
+        id: scan
+        if: "!cancelled() && steps.guard.outcome == 'success'"
+        env: *settings
+        run: node docs/ops/staging-guard.mjs scan >/dev/null 2>&1
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        if: always() && steps.run.outcome != 'skipped'
+        if: "!cancelled() && steps.scan.outcome == 'success'"
         with:
           name: staging-drills-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/results/*.json
