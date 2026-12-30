@@ -6,16 +6,17 @@
   "license": "MIT",
   "exports": {
     ".": "./dist/index.js",
-    "./contract": "./dist/contract/jan-v1-contract.js"
+    "./contract": "./dist/contract/jan-v1-contract.js",
+    "./contract/provisional": "./dist/contract/provisional.js"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:live": "vitest run tests/storage/live --passWithNoTests",
-    "test:chaos": "vitest run tests/chaos --passWithNoTests",
-    "test:load": "vitest run tests/load --passWithNoTests"
+    "test:live": "vitest run tests/storage/live/ --passWithNoTests",
+    "test:chaos": "vitest run tests/chaos/ --passWithNoTests",
+    "test:load": "vitest run tests/load/ --passWithNoTests"
   },
   "dependencies": {
     "zod": "^3.24.2"
@@ -27,5 +28,8 @@
   },
   "files": [
     "dist"
-  ]
+  ],
+  "engines": {
+    "node": ">=22.12"
+  }
 }

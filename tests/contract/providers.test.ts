@@ -1,16 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
-  CONTRACT_VERSION, VercelAliasRequestSchema, VercelProjectSchema, VercelInvalidTokenSchema,
+  VercelProjectSchema, VercelSettlementRequestSchema, VercelInvalidTokenSchema, prodigiMinorUnits,
   ProdigiOrderResponseSchema, ProdigiOrdersListSchema, ProdigiCancelResponseSchema,
   ProdigiActionsSchema, ProdigiErrorSchema, ProdigiQuoteResponseSchema, ProdigiMoneySchema,
-  WitnessRecordSchema, WitnessHeadSchema,
+} from "../../src/contract/provisional.js";
+import {
+  CONTRACT_VERSION, VercelAliasRequestSchema, WitnessRecordSchema, WitnessHeadSchema,
 } from "../../src/contract/jan-v1-contract.js";
 import pkg from "../../package.json";
 import readOnly from "../../docs/probes/vercel-prodigi-stripe-readonly.json";
 import lifecycle from "../../docs/probes/prodigi-sandbox-order-lifecycle.json";
 import conditional from "../../docs/probes/s3-conditional-writes.json";
 import versions from "../../docs/probes/b2-version-semantics.json";
-import vercel from "./fixtures/vercel.json";
+import deletion from "../../docs/probes/r2-conditional-delete.json";
 import prodigi from "./fixtures/prodigi.json";
 import witness from "./fixtures/witness.json";
 
@@ -20,19 +22,30 @@ it("publishes the locked version", () => {
 });
 
 describe("Vercel rollbackInfo projection", () => {
-  const production = { ...vercel.targets.production, id: "<target>" };
-  const project = { ...vercel, targets: { production } };
+  const capture = readOnly.vercel_with_rollbackInfo;
+  const production = {
+    id: "<target>", readyState: capture["targets.production.readyState"],
+    readySubstate: capture["targets.production.readySubstate"], target: capture["targets.production.target"],
+  };
+  const project = {
+    lastAliasRequest: capture.lastAliasRequest, lastRollbackTarget: capture.lastRollbackTarget, targets: { production },
+  };
   const request = {
     type: "promote", requestedAt: 1, fromDeploymentId: "<previous>",
     toDeploymentId: production.id, jobStatus: "succeeded",
   };
 
-  it("requires both nullable keys and a production deployment even before the first promote", () => {
-    const capture = readOnly.vercel_with_rollbackInfo;
+  it("requires both nullable keys and validates production when present", () => {
     expect(capture["targets.production.id_present"]).toBe(true);
     expect(VercelProjectSchema.parse({ ...project, extra: true })).toEqual(project);
-    expect(production.readySubstate).toBe(capture["targets.production.readySubstate"]);
-    expect(VercelProjectSchema.safeParse(vercel).success).toBe(false);
+    const parse = (fields: object) => VercelProjectSchema.safeParse({
+      ...project, targets: { production: { ...production, ...fields } },
+    }).success;
+    expect(parse({ id: undefined })).toBe(false);
+    expect(parse({ aliasAssigned: -1.5 })).toBe(false);
+    expect(parse({ alias: Array(10000).fill("alias") })).toBe(false);
+    expect(VercelProjectSchema.safeParse({ ...project, targets: { production: null } }).success).toBe(true);
+    expect(VercelProjectSchema.safeParse({ ...project, lastRollbackTarget: { jobStatus: "unknown" } }).success).toBe(true);
     for (const key of ["lastAliasRequest", "lastRollbackTarget"]) {
       expect(VercelProjectSchema.safeParse({ ...project, [key]: undefined }).success).toBe(false);
     }
@@ -45,15 +58,18 @@ describe("Vercel rollbackInfo projection", () => {
       expect(parse({ ...request, [key]: undefined }).success).toBe(false);
     }
     expect(parse({ ...request, jobStatus: "unknown" }).success).toBe(false);
-    expect(parse({ ...request, fromDeploymentId: null }).success).toBe(false);
+    expect(parse({ ...request, fromDeploymentId: null }).success).toBe(true);
+    expect(VercelSettlementRequestSchema.safeParse({ ...request, type: "rollback", fromDeploymentId: null }).success).toBe(false);
+    expect(VercelAliasRequestSchema.safeParse({ ...request, requestedAt: -1 }).success).toBe(false);
     expect(parse({ ...request, requestedAt: "1" }).success).toBe(false);
     expect(VercelAliasRequestSchema.safeParse({ type: "rollback", requestedAt: 0 }).success).toBe(true);
   });
 
   it("distinguishes invalid credentials from other forbidden responses", () => {
+    expect(VercelInvalidTokenSchema.safeParse({ status: 401, error: { code: "unauthorized" } }).success).toBe(true);
     const probe = readOnly.vercel_invalid_token;
     const error = { code: probe["error.code"], invalidToken: probe["error.invalidToken"] };
-    expect(VercelInvalidTokenSchema.parse({ status: probe.status, error }).error.invalidToken).toBe(true);
+    expect(VercelInvalidTokenSchema.parse({ status: probe.status, error }).error?.invalidToken).toBe(true);
     expect(VercelInvalidTokenSchema.safeParse({ status: 403, error: { code: "forbidden" } }).success).toBe(false);
   });
 });
@@ -64,8 +80,11 @@ describe("Prodigi v4.0", () => {
   }
 
   it("accepts the same order on replay and requires a cancelled stage on cancellation", () => {
-    const orders = [prodigi.create, prodigi.replay, prodigi.get].map(body =>
+    const create = { outcome: lifecycle.create.outcome, order: { status: lifecycle.create["order.status"], merchantReference: "<reference>" } };
+    const get = { outcome: lifecycle.get.outcome, order: { status: lifecycle.get["order.status"] } };
+    const orders = [create, prodigi.replay, get].map(body =>
       ProdigiOrderResponseSchema.parse(withOrder(body)));
+    expect(orders[0]?.order.status).toEqual(lifecycle.create["order.status"]);
     expect(orders.map(o => o.outcome)).toEqual([
       lifecycle.create.outcome, lifecycle.idempotent_replay.outcome, lifecycle.get.outcome,
     ]);
@@ -74,6 +93,27 @@ describe("Prodigi v4.0", () => {
     expect(ProdigiOrdersListSchema.parse(prodigi.list).orders).toHaveLength(readOnly.prodigi_orders_list.count);
     expect(ProdigiCancelResponseSchema.parse(withOrder(prodigi.cancel)).outcome).toBe(lifecycle.cancel.outcome);
     expect(ProdigiCancelResponseSchema.safeParse(withOrder({ ...prodigi.cancel, order: prodigi.get.order })).success).toBe(false);
+  });
+
+  it("distinguishes warnings, unavailable cancellation and classified errors", () => {
+    const order = withOrder(prodigi.create).order;
+    for (const issues of [null, [{ errorCode: "warning" }]]) {
+      expect(ProdigiOrderResponseSchema.safeParse({
+        outcome: "CreatedWithIssues", order: { ...order, status: { stage: "InProgress", issues } },
+      }).success).toBe(true);
+    }
+    for (const outcome of ["NotCancellable", "FailedToCancel", "ActionNotAvailable"]) {
+      expect(ProdigiCancelResponseSchema.parse({ outcome, order }).outcome).toBe(outcome);
+    }
+    for (const status of [401, 403, 429, 500, 503]) {
+      expect(ProdigiErrorSchema.parse({ status, body: { outcome: "error", diagnostic: "ignored" } }))
+        .toEqual({ status, body: { outcome: "error" } });
+    }
+    expect(ProdigiErrorSchema.safeParse({ status: 400, body: { outcome: "ValidationFailed" } }).success).toBe(true);
+    expect(ProdigiErrorSchema.safeParse({ status: 200 }).success).toBe(false);
+    expect(ProdigiOrdersListSchema.safeParse({ outcome: "Ok", orders: [{}] }).success).toBe(false);
+    const status = { stage: "InProgress", details: { constructor: "bad" } };
+    expect(ProdigiOrderResponseSchema.safeParse({ outcome: "Ok", order: { ...order, status } }).success).toBe(false);
   });
 
   it("reads action flags as strings and distinguishes the two observed failure forms", () => {
@@ -90,7 +130,16 @@ describe("Prodigi v4.0", () => {
       { errorCode: "destinationCountryCode.UsSalesTaxWarning" },
     ] });
     expect(quote.quotes[0]?.costSummary.shipping.amount).toBe("5.00");
-    for (const amount of [2.25, "2.25x", "1e2", ""]) {
+    expect(prodigiMinorUnits("0", 0)).toBe(0n);
+    expect(prodigiMinorUnits("9007199254740993.1000", 2)).toBe(900719925474099310n);
+    expect(() => prodigiMinorUnits("0.001", 2)).toThrow();
+    const summary = quote.quotes[0]!.costSummary;
+    summary.branding = null;
+    expect(ProdigiQuoteResponseSchema.safeParse(quote).success).toBe(true);
+    summary.shipping.currency = "GBP";
+    expect(ProdigiQuoteResponseSchema.safeParse(quote).success).toBe(false);
+    expect(ProdigiQuoteResponseSchema.safeParse({ ...quote, quotes: [] }).success).toBe(true);
+    for (const amount of [2.25, "2.25x", "1e2", "", "1".repeat(200000)]) {
       expect(ProdigiMoneySchema.safeParse({ amount, currency: "USD" }).success).toBe(false);
     }
   });
@@ -98,6 +147,7 @@ describe("Prodigi v4.0", () => {
 
 describe("storage evidence", () => {
   it("reserves conditional decisions for R2 and checks B2 versions instead", () => {
+    expect(deletion.steps.slice(3, 7).map(s => s.status)).toEqual([412, 200, 204, 404]);
     const [r2, b2] = conditional.results;
     expect(r2?.steps.find(s => s.tally)?.tally).toEqual({ "200": 1, "412:PreconditionFailed": 11 });
     expect(b2?.steps.find(s => s.tally)?.tally).toEqual({ "501:NotImplemented": 12 });
