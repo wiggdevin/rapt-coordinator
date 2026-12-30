@@ -157,7 +157,7 @@ describe("recovery", () => {
   });
 
   it("replays unwitnessed restrictions, then reconciles a validated tail in order", async () => {
-    const { logA, witnessB, fake, outage } = fakeStores();
+    const { logA, witnessB, fake } = fakeStores();
     let clock = 0;
     const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher(), now: () => new Date(clock++) });
     fake.failWrites = true;

@@ -23,7 +23,7 @@ export class AesGcmPayloadCipher implements PayloadCipher {
   constructor(keys: Buffer | ReadonlyMap<string, Buffer>, active = "default") {
     this.#active = active;
     for (const [kid, key] of Buffer.isBuffer(keys) ? new Map([[active, keys]]) : keys) {
-      if (!kid || key.length !== 32) throw new Error("Invalid payload key ring");
+      if (!kid || key.length !== 32) throw new Error("Payload cipher requires a 32-byte key and key label");
       this.#keys.set(kid, Buffer.from(key));
     }
     if (!this.#keys.has(active)) throw new Error("Missing active payload key");
@@ -61,5 +61,8 @@ export class AesGcmPayloadCipher implements PayloadCipher {
 
 export class PlaintextTestCipher implements PayloadCipher {
   encrypt(plaintext: string) { return plaintext; }
-  decrypt(ciphertext: string) { return ciphertext; }
+  decrypt(ciphertext: string) {
+    if (JSON.parse(ciphertext)?.alg === "aes-256-gcm") throw new PayloadDecryptionError();
+    return ciphertext;
+  }
 }

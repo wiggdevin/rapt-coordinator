@@ -17,7 +17,7 @@ export function toWitness(entry: LogAEntry): WitnessHead {
 export function checkWitness(entry: LogAEntry | undefined, record: WitnessHead) {
   if (!entry || entry.seq !== record.seq || entry.epoch !== record.epoch ||
       entry.entry_hash !== record.head_hash || entry.ts !== record.updated_at) {
-    throw new RecoveryFailClosedError(`Witness B mismatch at seq ${record.seq}`);
+    throw new RecoveryFailClosedError(`Witness B head_hash mismatch at seq ${record.seq}`);
   }
 }
 
@@ -25,9 +25,10 @@ function decode(body: string) {
   try {
     const entry = LogAEntrySchema.parse(JSON.parse(body));
     const { entry_hash, ...rest } = entry;
-    if (sha256Hex(canonicalJson(rest)) !== entry_hash) throw new Error();
+    if (sha256Hex(canonicalJson(rest)) !== entry_hash) throw new RecoveryFailClosedError("Corrupt entry_hash");
     return entry;
-  } catch {
+  } catch (error) {
+    if (error instanceof RecoveryFailClosedError) throw error;
     throw new RecoveryFailClosedError("Invalid Log A entry or digest");
   }
 }
@@ -56,8 +57,15 @@ export class LogReader {
 
   async read(incremental = false): Promise<Prefix> {
     // Legacy head-only witnesses authenticate the full previous-hash chain.
-    const history = this.witness.getHistory ? await this.witness.getHistory() : [];
-    const head = this.witness.getHistory ? history.at(-1) : await this.witness.getHead();
+    let history: WitnessHead[];
+    let head: WitnessHead | null | undefined;
+    try {
+      history = this.witness.getHistory ? await this.witness.getHistory() : [];
+      head = this.witness.getHistory ? history.at(-1) : await this.witness.getHead();
+    } catch (error) {
+      if (error instanceof RecoveryFailClosedError) throw error;
+      throw new RecoveryFailClosedError("Witness B unreachable");
+    }
     const prior = incremental ? this.prefix : [];
     const skip = Math.max(0, prior.length - 1);
     const startAfter = this.log.listObjects && skip ? entryKey(skip) : undefined;
@@ -73,15 +81,18 @@ export class LogReader {
     const decoded = await mapReads(tail, async (item) => decode((await this.cache.read(item)).body));
     for (const [i, entry] of decoded.entries()) {
       const prev = entries.at(-1);
-      if (entry.seq !== entries.length + 1 || tail[i]!.key !== entryKey(entry.seq) ||
-          entry.prev_hash !== (prev?.entry_hash ?? GENESIS_HASH) || entry.epoch < (prev?.epoch ?? 0)) {
-        throw new RecoveryFailClosedError("Log A sequence gap, hash-chain fork or epoch regression");
+      if (entry.seq !== entries.length + 1 || tail[i]!.key !== entryKey(entry.seq)) {
+        throw new RecoveryFailClosedError("Sequence gap in Log A");
       }
+      if (entry.prev_hash !== (prev?.entry_hash ?? GENESIS_HASH)) {
+        throw new RecoveryFailClosedError(`Hash-chain fork at seq ${entry.seq}`);
+      }
+      if (entry.epoch < (prev?.epoch ?? 0)) throw new RecoveryFailClosedError(`Epoch regression at seq ${entry.seq}`);
       entries.push(entry);
     }
     if (head && head.seq > entries.length) throw new RecoveryFailClosedError("Log A truncated behind Witness B");
     if (this.witness.getHistory) {
-      for (const record of history) checkWitness(entries[record.seq - 1], record);
+      for (const [index, record] of history.entries()) checkWitness(entries[index], record);
     } else if (head) {
       checkWitness(entries[head.seq - 1], head);
       history.push(...entries.slice(0, head.seq).map(toWitness));

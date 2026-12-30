@@ -2,8 +2,8 @@ import { AwsClient } from "aws4fetch";
 import { setTimeout as delay } from "node:timers/promises";
 import { PreconditionFailedError, RecoveryFailClosedError, sha256Hex } from "../ledger/wal.js";
 import { StorageUnavailableError } from "../ledger/errors.js";
-export { StorageUnavailableError };
 import { errorCode, parsePage, type ListedObject } from "./listing.js";
+export { StorageUnavailableError };
 
 export interface S3Options {
   endpoint: string;
@@ -21,6 +21,7 @@ export interface StorageRuntime {
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
+  timeoutMs?: number;
 }
 
 export class StorageAuthError extends RecoveryFailClosedError {
@@ -90,7 +91,7 @@ export class S3Client {
         for (const [k, v] of Object.entries(options.query ?? {})) url.searchParams.set(k, v);
         const datetime = (this.runtime.now?.() ?? new Date()).toISOString().replace(/[:-]|\.\d{3}/g, "");
         request = await this.#client.sign(url, {
-          method, body: options.body, aws: { datetime }, redirect: "error", signal: AbortSignal.timeout(15_000),
+          method, body: options.body, aws: { datetime }, redirect: "error", signal: AbortSignal.timeout(this.runtime.timeoutMs ?? 15_000),
           headers: { ...options.headers, "x-amz-content-sha256": sha256Hex(options.body ?? "") },
         });
       } catch {
@@ -156,13 +157,17 @@ export class S3Client {
 }
 
 async function boundedBody(response: Response): Promise<Uint8Array> {
+  const limit = 16 * 1024 * 1024;
+  if (Number(response.headers.get("content-length")) > limit) {
+    void response.body?.cancel().catch(() => {});
+    throw new StorageResponseError("S3 response exceeds size limit");
+  }
   const reader = response.body?.getReader();
   if (!reader) return new Uint8Array();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  const limit = 16 * 1024 * 1024;
   for (;;) {
-    if (size > limit || Number(response.headers.get("content-length")) > limit) {
+    if (size > limit) {
       void reader.cancel().catch(() => {});
       throw new StorageResponseError("S3 response exceeds size limit");
     }

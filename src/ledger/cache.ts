@@ -1,3 +1,4 @@
+import type { LogAEntry, WitnessHead } from "../contract/jan-v1-contract.js";
 import type { ConditionalObjectStore, StoredObject, WitnessStore } from "./wal.js";
 import type { PayloadCipher } from "./cipher.js";
 import { RecoveryFailClosedError } from "./errors.js";
@@ -10,6 +11,18 @@ type Bundle = { objects: [string, StoredObject][]; versions: [string, string][] 
 export class LedgerCache {
   readonly #objects = new Map<string, StoredObject>();
   #primed = false;
+  #anchor?: { seq: number; hash: string };
+
+  verifyAnchor(entries: LogAEntry[], history: WitnessHead[]) {
+    if (!this.#anchor) return;
+    const { seq, hash } = this.#anchor;
+    const commit = entries[seq - 1];
+    const proposal = entries[(commit?.ref_seq ?? 0) - 1];
+    if (commit?.kind !== "COMMIT" || commit.entry_hash !== hash || history[seq - 1]?.head_hash !== hash ||
+        proposal?.op_type !== "BASELINE_CHECKPOINT" || proposal.op_id !== commit.op_id) {
+      throw new RecoveryFailClosedError("Unwitnessed checkpoint cache");
+    }
+  }
 
   constructor(private readonly store: ConditionalObjectStore, private readonly witness: WitnessStore) {}
 
@@ -58,6 +71,7 @@ export class LedgerCache {
       const bundle: Bundle = JSON.parse(cipher.decrypt(obj.body, { op_id: hash, op_type: "CACHE", epoch: seq }));
       for (const [k, v] of bundle.objects) this.remember(k, v);
       this.witness.primeVersions(bundle.versions);
+      this.#anchor = { seq, hash };
     }
     this.#primed = true;
   }

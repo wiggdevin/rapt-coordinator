@@ -1,7 +1,9 @@
-import { fakeStores } from "./storage/fakes.js";
+import { createStoresFromEnv } from "../src/config/index.js";
+import { releaseLease } from "../src/ledger/lease.js";
+import { fakeStores, runtime } from "./storage/fakes.js";
 import { describe, expect, it } from "vitest";
 import {
-  IncompatibleShellError,
+  IncompatibleShellError, SHELL_LEASE_KEY,
   PrimaryPublicationAdapter,
   PublicationRejectedError,
   RevokedTokenError,
@@ -12,7 +14,7 @@ import {
   compareSemver,
 } from "../src/coordinator/vercel.js";
 import {
-  InMemoryObjectStore, PlaintextTestCipher,
+  InMemoryObjectStore, PlaintextTestCipher, PreconditionFailedError,
   InMemoryWitnessStore,
   TwoPhaseLedger,
   sha256Hex,
@@ -480,4 +482,31 @@ describe.each([
     expect(queriedApprovals).toEqual(["appr-target-400"]);
     expect(res.status).toBe("blocked_pending_primary_activation");
   });
+});
+
+it("recovers a lost lease ACK and fences a stale release without DELETE", async () => {
+  const { fake, env } = fakeStores();
+  const { logA, witnessB, cipher } = createStoresFromEnv(env, {
+    ...runtime, fetch: async (req) => {
+      const result = await fake.fetch(req);
+      if (req.method === "PUT" && result.ok) throw new Error("lost ACK");
+      return result;
+    },
+  });
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  const coord = new SerializedShellCoordinator("fixture", new FakeVercelApiClient(), logA, ledger, runtime.now);
+  const args = { holderId: "holder", tokenId: "fixture", intent: {
+    intent_id: "attempt", op_id: "op", publication_rev: 1, expected_epoch: 1,
+    action: "PROMOTE" as const, prev_deployment_id: "a", target_deployment_id: "b",
+    prev_last_alias_request: null, started_at: runtime.now().toISOString(),
+  } };
+  const first = await coord.acquireLease(args);
+  await expect(coord.acquireLease({ ...args, holderId: "other" })).rejects.toBeInstanceOf(PreconditionFailedError);
+  await releaseLease(logA, SHELL_LEASE_KEY, 1, first.etag);
+  expect(await coord.readLease()).toBeNull();
+  const second = await coord.acquireLease(args);
+  expect(second.lease.lease_generation).toBe(2);
+  await expect(releaseLease(logA, SHELL_LEASE_KEY, 1, first.etag)).rejects.toBeInstanceOf(PreconditionFailedError);
+  expect(await coord.readLease()).toEqual(second);
+  expect(fake.requests.some((r) => r.method === "DELETE")).toBe(false);
 });
