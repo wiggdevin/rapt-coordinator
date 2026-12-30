@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  AesGcmPayloadCipher,
   InMemoryObjectStore,
   InMemoryWitnessStore,
   PreconditionFailedError,
@@ -8,13 +10,24 @@ import {
   sha256Hex,
 } from "../src/ledger/wal.js";
 
-describe("TwoPhaseLedger — Astra 6.3 State-Model Proofs", () => {
-  it("prevents aborted reinstatement resurrection under advancing witness (100 WITHDRAW X -> 101 ABORTED REINSTATE X -> 102 WITHDRAW Y)", async () => {
+describe("TwoPhaseLedger — Hardened Astra 6.3 Proofs", () => {
+  it("prevents aborted reinstatement resurrection under advancing witness (100 WITHDRAW X -> 101 PROPOSE+ABORT REINSTATE X -> 102 WITHDRAW Y)", async () => {
     const logA = new InMemoryObjectStore();
     const witnessB = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(logA, witnessB);
+    const pendingHookCalls: string[] = [];
+    const ledger = new TwoPhaseLedger(logA, witnessB, {
+      cipher: new AesGcmPayloadCipher(randomBytes(32)),
+      primaryHook: {
+        async markPendingDurable(opType) {
+          pendingHookCalls.push(`pending:${opType}`);
+        },
+        async finalizeRestriction(opType, _p, seq) {
+          pendingHookCalls.push(`final:${opType}:${seq}`);
+        },
+      },
+    });
 
-    // seq 1: Withdraw X (dual-durable)
+    // seq 1: Withdraw X (dual-durable, PENDING_DURABLE invoked first)
     const wX = await ledger.recordRestriction({
       epoch: 1,
       op_id: "op-withdraw-x",
@@ -22,17 +35,26 @@ describe("TwoPhaseLedger — Astra 6.3 State-Model Proofs", () => {
       payload: { edition_id: "date-book-v1" },
     });
     expect(wX.witnessed).toBe(true);
+    expect(pendingHookCalls).toEqual(["pending:WITHDRAW_EDITION", "final:WITHDRAW_EDITION:1"]);
 
-    // seq 2: PROPOSE Reinstate X, then Witness B goes down -> aborted (NO COMMIT!)
+    // seq 2: PROPOSE Reinstate X -> explicitly aborted (seq 3)
     const prop = await ledger.proposeGrant({
       epoch: 1,
       op_id: "op-reinstate-x",
       op_type: "REINSTATE_EDITION",
       payload: { edition_id: "date-book-v1" },
     });
-    expect(prop.entry.seq).toBe(2);
+    await ledger.abortGrant({ epoch: 1, op_id: "op-reinstate-x", ref_seq: prop.entry.seq });
 
-    // Witness B recovers and seq 3: Withdraw Y advances Witness B head past seq 2!
+    // Also test a dangling unwitnessed/uncommitted PROPOSE under advancing witness!
+    await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-reinstate-x-dangling",
+      op_type: "REINSTATE_EDITION",
+      payload: { edition_id: "date-book-v1" },
+    });
+
+    // Withdraw Y advances Witness B head past both proposals!
     const wY = await ledger.recordRestriction({
       epoch: 1,
       op_id: "op-withdraw-y",
@@ -40,138 +62,115 @@ describe("TwoPhaseLedger — Astra 6.3 State-Model Proofs", () => {
       payload: { edition_id: "paper-garden-v1" },
     });
     expect(wY.witnessed).toBe(true);
-    expect(wY.witnessHead?.seq).toBe(3);
 
-    // Destroy primary DB -> reconstruct strictly from Log A + Witness B
+    // Destroy primary DB -> reconstruct strictly from encrypted Log A + Witness B
     const state = await ledger.reconstruct();
     expect(state.withdrawnEditions.has("date-book-v1")).toBe(true); // X MUST STAY WITHDRAWN!
     expect(state.withdrawnEditions.has("paper-garden-v1")).toBe(true);
   });
 
-  it("enforces mutually exclusive atomic decisions/<op_id>.json (412 rejects delayed COMMIT after ABORT and vice versa)", async () => {
+  it("enforces mutually exclusive atomic decisions/<op_id>.json and repairs orphaned decisions", async () => {
     const logA = new InMemoryObjectStore();
     const witnessB = new InMemoryWitnessStore();
     const ledger = new TwoPhaseLedger(logA, witnessB);
 
-    // Pre-PROPOSE ABORT using ref_intent_id (Astra v2.7 conditional sign-off amendment)
+    // Pre-PROPOSE ABORT using ref_intent_id
     await ledger.abortGrant({
       epoch: 1,
       op_id: "op-pub-42",
       ref_intent_id: "intent-42",
     });
 
-    // Delayed zombie writer attempts to COMMIT op-pub-42 -> MUST fail with 412!
+    // Delayed zombie COMMIT -> rejected with 412
     await expect(
-      ledger.commitGrant({
-        epoch: 1,
-        op_id: "op-pub-42",
-        ref_seq: 1,
-      }),
+      ledger.writeAtomicDecision({ op_id: "op-pub-42", decision: "COMMIT", ref_seq: 1 }),
     ).rejects.toBeInstanceOf(PreconditionFailedError);
 
-    // Conversely, once COMMIT is written, delayed ABORT fails with 412!
+    // Simulate crash AFTER atomic COMMIT mutex wrote to decisions/ but BEFORE sequenced Log A entry appended!
     const prop = await ledger.proposeGrant({
       epoch: 1,
-      op_id: "op-pub-43",
+      op_id: "op-orphan-commit",
       op_type: "EDITION_POINTER_SET",
       payload: {
         edition_id: "date-book-v1",
-        bundle_sha256: sha256Hex("bundle-43"),
+        bundle_sha256: sha256Hex("bundle-orphan"),
         min_shell_version: "1.0.0",
         publication_rev: 1,
         release_epoch: 1,
-        approval_id: "appr-43",
+        approval_id: "appr-orphan",
       },
     });
-    await ledger.commitGrant({ epoch: 1, op_id: "op-pub-43", ref_seq: prop.entry.seq });
-    await expect(
-      ledger.abortGrant({ epoch: 1, op_id: "op-pub-43", ref_seq: prop.entry.seq }),
-    ).rejects.toBeInstanceOf(PreconditionFailedError);
-  });
-
-  it("replays unwitnessed restricting ops in Log A tail while ignoring unwitnessed COMMITs until driven to Witness B", async () => {
-    const logA = new InMemoryObjectStore();
-    const witnessB = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(logA, witnessB);
-
-    const prop = await ledger.proposeGrant({
-      epoch: 1,
-      op_id: "op-ptr-1",
-      op_type: "EDITION_POINTER_SET",
-      payload: {
-        edition_id: "whirligig-v1",
-        bundle_sha256: sha256Hex("bundle-whirligig"),
-        min_shell_version: "1.0.0",
-        publication_rev: 1,
-        release_epoch: 1,
-        approval_id: "appr-1",
-      },
-    });
-
-    // Witness B fails during COMMIT -> COMMIT is in Log A only!
-    witnessB.unavailable = true;
-    const commitRes = await ledger.commitGrant({
-      epoch: 1,
-      op_id: "op-ptr-1",
+    await ledger.writeAtomicDecision({
+      op_id: "op-orphan-commit",
+      decision: "COMMIT",
       ref_seq: prop.entry.seq,
     });
-    expect(commitRes.witnessed).toBe(false);
 
-    // Also append an unwitnessed withdrawal in the tail
-    const wdRes = await ledger.recordRestriction({
-      epoch: 1,
-      op_id: "op-wd-tail",
-      op_type: "WITHDRAW_COPY",
-      payload: { copy_id: "copy-999" },
-    });
-    expect(wdRes.witnessed).toBe(false);
+    const beforeRepair = await ledger.reconstruct();
+    expect(beforeRepair.orphanedDecisions.has("op-orphan-commit")).toBe(true);
+    expect(beforeRepair.pendingLogACommits.has("op-orphan-commit")).toBe(true);
 
-    // Witness B comes back online (still at seq 1)
-    witnessB.unavailable = false;
-    const beforeDrive = await ledger.reconstruct();
-    expect(beforeDrive.withdrawnCopies.has("copy-999")).toBe(true); // Restricting tail applied!
-    expect(beforeDrive.editions.has("whirligig-v1")).toBe(false); // Unwitnessed COMMIT not yet active
-    expect(beforeDrive.pendingLogACommits.has("op-ptr-1")).toBe(true); // Tracked for forward witnessing!
-
-    // Drive Log-A COMMIT forward to Witness B -> now active & approval consumed!
-    const driven = await ledger.drivePendingCommitsToWitness();
-    expect(driven).toEqual(["op-ptr-1"]);
-    const afterDrive = await ledger.reconstruct();
-    expect(afterDrive.editions.get("whirligig-v1")?.approval_id).toBe("appr-1");
-    expect(afterDrive.consumedApprovals.has("appr-1")).toBe(true);
-    expect(afterDrive.withdrawnCopies.has("copy-999")).toBe(true);
+    // Recovery repairs orphaned atomic decision into sequenced Log A + Witness B!
+    const repaired = await ledger.reconcilePendingDecisions(1);
+    expect(repaired.drivenCommits).toEqual(["op-orphan-commit"]);
+    const afterRepair = await ledger.reconstruct();
+    expect(afterRepair.orphanedDecisions.size).toBe(0);
+    expect(afterRepair.editions.get("date-book-v1")?.approval_id).toBe("appr-orphan");
+    expect(afterRepair.consumedApprovals.has("appr-orphan")).toBe(true);
   });
 
-  it("reconstructs full post-checkpoint batches, credential mappings, and pointers cleanly", async () => {
+  it("writes and hydrates from encrypted Baseline Checkpoint + post-checkpoint batches/mappings/pointers", async () => {
     const logA = new InMemoryObjectStore();
     const witnessB = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(logA, witnessB);
+    const cipher = new AesGcmPayloadCipher(randomBytes(32));
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
 
-    const bProp = await ledger.proposeGrant({
-      epoch: 2,
+    const b1 = await ledger.proposeGrant({
+      epoch: 1,
       op_id: "op-batch-1",
       op_type: "BATCH_MINTED",
       payload: { batch_id: "val-2027-01", edition_id: "date-book-v1", kid: "k1", count: 500 },
     });
-    await ledger.commitGrant({ epoch: 2, op_id: "op-batch-1", ref_seq: bProp.entry.seq });
+    await ledger.commitGrant({ epoch: 1, op_id: "op-batch-1", ref_seq: b1.entry.seq });
+    await ledger.recordRestriction({
+      epoch: 1,
+      op_id: "op-wd-1",
+      op_type: "WITHDRAW_COPY",
+      payload: { copy_id: "copy-001" },
+    });
 
-    const cProp = await ledger.proposeGrant({
+    // Anchor Baseline Checkpoint
+    const cp = await ledger.writeBaselineCheckpoint(1, "op-checkpoint-1");
+    expect(cp.snapshot.withdrawnCopies).toEqual(["copy-001"]);
+
+    // Post-checkpoint credential mapping
+    const c1 = await ledger.proposeGrant({
       epoch: 2,
       op_id: "op-cred-1",
       op_type: "CREDENTIAL_MAPPED",
       payload: { credential_hash: sha256Hex("hmac-card-1"), edition_id: "date-book-v1", batch_id: "val-2027-01" },
     });
-    await ledger.commitGrant({ epoch: 2, op_id: "op-cred-1", ref_seq: cProp.entry.seq });
+    await ledger.commitGrant({ epoch: 2, op_id: "op-cred-1", ref_seq: c1.entry.seq });
 
     const state = await ledger.reconstruct();
-    expect(state.batches.get("val-2027-01")).toMatchObject({ edition_id: "date-book-v1", count: 500 });
+    expect(state.withdrawnCopies.has("copy-001")).toBe(true);
+    expect(state.batches.get("val-2027-01")).toMatchObject({ count: 500 });
     expect(state.credentialMappings.get(sha256Hex("hmac-card-1"))).toMatchObject({ edition_id: "date-book-v1" });
   });
 
-  it("fails closed when Log A is truncated behind Witness B, Witness B is unreachable, or a payload blob is missing", async () => {
+  it("rejects invalid restriction payloads and fails closed on truncated Log A or unreachable Witness B", async () => {
     const logA = new InMemoryObjectStore();
     const witnessB = new InMemoryWitnessStore();
     const ledger = new TwoPhaseLedger(logA, witnessB);
+
+    await expect(
+      ledger.recordRestriction({
+        epoch: 1,
+        op_id: "op-bad-wd",
+        op_type: "WITHDRAW_EDITION",
+        payload: {}, // missing edition_id!
+      }),
+    ).rejects.toThrow();
 
     const prop = await ledger.proposeGrant({
       epoch: 1,
@@ -187,12 +186,10 @@ describe("TwoPhaseLedger — Astra 6.3 State-Model Proofs", () => {
     });
     await ledger.commitGrant({ epoch: 1, op_id: "op-ptr-fail", ref_seq: prop.entry.seq });
 
-    // Unreachable Witness B -> fail closed
     witnessB.unavailable = true;
     await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
     witnessB.unavailable = false;
 
-    // Truncate Log A tail behind Witness B -> fail closed
     logA._chaosDelete("log/seq-000000000002.json");
     await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
   });

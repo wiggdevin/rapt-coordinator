@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { z } from "zod";
 import {
   DecisionMutex,
   DecisionMutexSchema,
@@ -7,6 +8,7 @@ import {
   LogAEntry,
   LogAEntrySchema,
   RestrictingOpType,
+  RestrictingOpTypeSchema,
   WitnessHead,
   WitnessHeadSchema,
 } from "../contract/jan-v1-contract.js";
@@ -31,10 +33,6 @@ export interface StoredObject {
   etag: string;
 }
 
-/**
- * Minimal S3/R2-compatible conditional object store interface.
- * Supports atomic If-None-Match: * creation and If-Match CAS updates.
- */
 export interface ConditionalObjectStore {
   get(key: string): Promise<StoredObject | null>;
   list(prefix: string): Promise<string[]>;
@@ -43,12 +41,58 @@ export interface ConditionalObjectStore {
   deleteIfMatch(key: string, expectedEtag: string): Promise<void>;
 }
 
-/**
- * Independent Witness B store (separate cloud provider, admin & credentials).
- */
 export interface WitnessStore {
   getHead(): Promise<WitnessHead | null>;
   commitHead(head: WitnessHead): Promise<WitnessHead>;
+}
+
+export interface PayloadCipher {
+  encrypt(plaintext: string): string;
+  decrypt(ciphertext: string): string;
+}
+
+/** Authenticated AES-256-GCM payload cipher for encrypted replayable non-PII Log A blobs. */
+export class AesGcmPayloadCipher implements PayloadCipher {
+  private readonly key: Buffer;
+  constructor(secretKey32Bytes: Buffer) {
+    if (secretKey32Bytes.length !== 32) {
+      throw new Error("AesGcmPayloadCipher requires a 32-byte key");
+    }
+    this.key = secretKey32Bytes;
+  }
+
+  encrypt(plaintext: string): string {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
+    const enc = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return JSON.stringify({
+      alg: "aes-256-gcm",
+      iv: iv.toString("base64"),
+      tag: tag.toString("base64"),
+      ct: enc.toString("base64"),
+    });
+  }
+
+  decrypt(ciphertext: string): string {
+    const parsed = JSON.parse(ciphertext) as { alg?: string; iv?: string; tag?: string; ct?: string };
+    if (parsed.alg !== "aes-256-gcm" || !parsed.iv || !parsed.tag || !parsed.ct) {
+      throw new RecoveryFailClosedError("Invalid encrypted payload envelope");
+    }
+    const decipher = createDecipheriv("aes-256-gcm", this.key, Buffer.from(parsed.iv, "base64"));
+    decipher.setAuthTag(Buffer.from(parsed.tag, "base64"));
+    const dec = Buffer.concat([decipher.update(Buffer.from(parsed.ct, "base64")), decipher.final()]);
+    return dec.toString("utf8");
+  }
+}
+
+export class PlaintextTestCipher implements PayloadCipher {
+  encrypt(plaintext: string): string {
+    return plaintext;
+  }
+  decrypt(ciphertext: string): string {
+    return ciphertext;
+  }
 }
 
 export class InMemoryObjectStore implements ConditionalObjectStore {
@@ -90,7 +134,6 @@ export class InMemoryObjectStore implements ConditionalObjectStore {
     this.store.delete(key);
   }
 
-  /** Chaos testing helper: forcibly remove a key to simulate Log A truncation or missing payload. */
   _chaosDelete(key: string): void {
     this.store.delete(key);
   }
@@ -150,6 +193,20 @@ function payloadKey(opId: string, digest: string): string {
   return `payloads/${opId}-${digest}.json`;
 }
 
+const RestrictPayloadSchemas: Record<RestrictingOpType, z.ZodTypeAny> = {
+  WITHDRAW_EDITION: z.object({ edition_id: z.string().min(1) }).passthrough(),
+  WITHDRAW_COPY: z.object({ copy_id: z.string().min(1) }).passthrough(),
+  DELETE_ORDER: z.object({ order_id: z.string().min(1) }).passthrough(),
+  EPOCH_INCREMENT: z.object({ new_epoch: z.number().int().positive() }).passthrough(),
+};
+
+export interface PrimaryDurableHook {
+  /** Called BEFORE writing a restriction to Log A to immediately block playback as PENDING_DURABLE. */
+  markPendingDurable(opType: RestrictingOpType, payload: Record<string, unknown>): Promise<void>;
+  /** Called AFTER dual-durable Witness B confirmation. */
+  finalizeRestriction(opType: RestrictingOpType, payload: Record<string, unknown>, seq: number): Promise<void>;
+}
+
 export interface ReconstructedEdition {
   edition_id: string;
   bundle_sha256: string;
@@ -157,6 +214,18 @@ export interface ReconstructedEdition {
   publication_rev: number;
   release_epoch: number;
   approval_id?: string;
+}
+
+export interface SerializedBaselineSnapshot {
+  checkpoint_seq: number;
+  epoch: number;
+  withdrawnEditions: string[];
+  withdrawnCopies: string[];
+  deletedOrders: string[];
+  consumedApprovals: string[];
+  editions: ReconstructedEdition[];
+  batches: Array<[string, Record<string, unknown>]>;
+  credentialMappings: Array<[string, Record<string, unknown>]>;
 }
 
 export interface ReconstructedLedgerState {
@@ -171,31 +240,38 @@ export interface ReconstructedLedgerState {
   batches: Map<string, Record<string, unknown>>;
   credentialMappings: Map<string, Record<string, unknown>>;
   pendingLogACommits: Set<string>;
+  orphanedDecisions: Map<string, DecisionMutex>;
 }
 
 const GENESIS_HASH = "0".repeat(64);
 
 /**
  * Asymmetric Two-Phase Write-Ahead Ledger (Target Architecture v2.7 — Astra 6.3 Verified).
- *
- * - Class 1 restricting ops (WITHDRAW_*, DELETE_ORDER, EPOCH_INCREMENT): single-phase,
- *   replayed everywhere (both <= witness_B.seq AND unwitnessed Log A tail > witness_B.seq).
- * - Class 2 granting ops (EDITION_POINTER_SET, BATCH_MINTED, CREDENTIAL_MAPPED, REINSTATE_*):
- *   two-phase PROPOSE + atomic decisions/<op_id>.json (If-None-Match: *) + witnessed COMMIT / ABORT.
- *   Replayed IF AND ONLY IF a matching witnessed COMMIT exists <= witness_B.seq and NO ABORT exists.
  */
 export class TwoPhaseLedger {
   constructor(
     private readonly logA: ConditionalObjectStore,
     private readonly witnessB: WitnessStore,
-    private readonly now: () => Date = () => new Date(),
+    private readonly options: {
+      now?: () => Date;
+      cipher?: PayloadCipher;
+      primaryHook?: PrimaryDurableHook;
+      maxAppendRetries?: number;
+    } = {},
   ) {}
+
+  private now(): Date {
+    return (this.options.now ?? (() => new Date()))();
+  }
+
+  private cipher(): PayloadCipher {
+    return this.options.cipher ?? new PlaintextTestCipher();
+  }
 
   private async getLatestLogAEntry(): Promise<LogAEntry | null> {
     const keys = await this.logA.list("log/seq-");
     if (keys.length === 0) return null;
-    const lastKey = keys[keys.length - 1]!;
-    const obj = await this.logA.get(lastKey);
+    const obj = await this.logA.get(keys[keys.length - 1]!);
     if (!obj) return null;
     return LogAEntrySchema.parse(JSON.parse(obj.body));
   }
@@ -204,24 +280,39 @@ export class TwoPhaseLedger {
     return sha256Hex(canonicalJson(fields));
   }
 
+  /** Appends sequentially with bounded CAS retry on concurrent 412 sequence contention. */
   private async appendLogA(
     partial: Omit<LogAEntry, "seq" | "prev_hash" | "entry_hash" | "ts">,
   ): Promise<LogAEntry> {
-    const prev = await this.getLatestLogAEntry();
-    const seq = prev ? prev.seq + 1 : 1;
-    const prev_hash = prev ? prev.entry_hash : GENESIS_HASH;
-    const base: Omit<LogAEntry, "entry_hash"> = {
-      ...partial,
-      seq,
-      prev_hash,
-      ts: this.now().toISOString(),
-    };
-    const entry: LogAEntry = {
-      ...base,
-      entry_hash: this.computeEntryHash(base),
-    };
-    await this.logA.putIfAbsent(entryKey(seq), JSON.stringify(entry));
-    return entry;
+    const maxRetries = this.options.maxAppendRetries ?? 8;
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      const prev = await this.getLatestLogAEntry();
+      if (prev && partial.epoch < prev.epoch) {
+        throw new PreconditionFailedError(`Stale epoch ${partial.epoch} < current Log A epoch ${prev.epoch}`);
+      }
+      const seq = prev ? prev.seq + 1 : 1;
+      const prev_hash = prev ? prev.entry_hash : GENESIS_HASH;
+      const base: Omit<LogAEntry, "entry_hash"> = {
+        ...partial,
+        seq,
+        prev_hash,
+        ts: this.now().toISOString(),
+      };
+      const entry: LogAEntry = {
+        ...base,
+        entry_hash: this.computeEntryHash(base),
+      };
+      try {
+        await this.logA.putIfAbsent(entryKey(seq), JSON.stringify(entry));
+        return entry;
+      } catch (err) {
+        if (err instanceof PreconditionFailedError && attempt + 1 < maxRetries) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new PreconditionFailedError("Exceeded max concurrent Log A append retries");
   }
 
   async witnessEntry(entry: LogAEntry): Promise<WitnessHead> {
@@ -233,16 +324,39 @@ export class TwoPhaseLedger {
     });
   }
 
-  async getDecision(opId: string): Promise<DecisionMutex | null> {
+  async getDecision(opId: string): Promise<{ record: DecisionMutex; hash: string } | null> {
     const obj = await this.logA.get(decisionKey(opId));
     if (!obj) return null;
-    return DecisionMutexSchema.parse(JSON.parse(obj.body));
+    const record = DecisionMutexSchema.parse(JSON.parse(obj.body));
+    return { record, hash: sha256Hex(obj.body) };
   }
 
-  /**
-   * Atomically creates decisions/<op_id>.json via If-None-Match: *.
-   * Physically rejects (412 PreconditionFailedError) any delayed conflicting COMMIT after ABORT or vice versa.
-   */
+  async findProposalForOp(opId: string): Promise<LogAEntry | null> {
+    const keys = await this.logA.list("log/seq-");
+    for (const k of keys) {
+      const obj = await this.logA.get(k);
+      if (!obj) continue;
+      const entry = LogAEntrySchema.parse(JSON.parse(obj.body));
+      if (entry.kind === "PROPOSE" && entry.op_id === opId) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  async findSequencedDecisionForOp(opId: string): Promise<LogAEntry | null> {
+    const keys = await this.logA.list("log/seq-");
+    for (const k of keys) {
+      const obj = await this.logA.get(k);
+      if (!obj) continue;
+      const entry = LogAEntrySchema.parse(JSON.parse(obj.body));
+      if ((entry.kind === "COMMIT" || entry.kind === "ABORT") && entry.op_id === opId) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
   async writeAtomicDecision(params: {
     op_id: string;
     decision: DecisionValue;
@@ -256,18 +370,24 @@ export class TwoPhaseLedger {
       ref_intent_id: params.ref_intent_id,
       decided_at: this.now().toISOString(),
     });
-    const serialized = JSON.stringify(record);
+    const serialized = canonicalJson(record);
     await this.logA.putIfAbsent(decisionKey(params.op_id), serialized);
     return { record, hash: sha256Hex(serialized) };
   }
 
-  /** Class 1: Single-phase restricting op (WITHDRAW_EDITION, WITHDRAW_COPY, DELETE_ORDER, EPOCH_INCREMENT). */
+  /** Class 1: Single-phase restricting op. Strictly validates payload & invokes PENDING_DURABLE hook first. */
   async recordRestriction(params: {
     epoch: number;
     op_id: string;
     op_type: RestrictingOpType;
     payload: Record<string, unknown>;
   }): Promise<{ entry: LogAEntry; witnessed: boolean; witnessHead?: WitnessHead }> {
+    RestrictPayloadSchemas[params.op_type].parse(params.payload);
+
+    if (this.options.primaryHook) {
+      await this.options.primaryHook.markPendingDurable(params.op_type, params.payload);
+    }
+
     const entry = await this.appendLogA({
       epoch: params.epoch,
       kind: "RESTRICT",
@@ -277,24 +397,30 @@ export class TwoPhaseLedger {
     });
     try {
       const witnessHead = await this.witnessEntry(entry);
+      if (this.options.primaryHook) {
+        await this.options.primaryHook.finalizeRestriction(params.op_type, params.payload, entry.seq);
+      }
       return { entry, witnessed: true, witnessHead };
     } catch {
-      // Restriction is already durable in Log A and immediately blocks playback; stays unacknowledged.
       return { entry, witnessed: false };
     }
   }
 
-  /** Class 2 Phase 1: Propose granting op with complete replayable non-PII payload uploaded & verified first. */
+  /** Class 2 Phase 1: Propose granting op with encrypted replayable non-PII payload uploaded & verified first. */
   async proposeGrant(params: {
     epoch: number;
     op_id: string;
     op_type: GrantingOpType;
     payload: Record<string, unknown>;
   }): Promise<{ entry: LogAEntry; witnessHead: WitnessHead }> {
-    const serializedPayload = JSON.stringify(params.payload);
-    const payload_sha256 = sha256Hex(serializedPayload);
+    const existingProp = await this.findProposalForOp(params.op_id);
+    if (existingProp) {
+      throw new PreconditionFailedError(`Duplicate PROPOSE for op_id ${params.op_id}`);
+    }
+    const encryptedPayload = this.cipher().encrypt(canonicalJson(params.payload));
+    const payload_sha256 = sha256Hex(encryptedPayload);
     const payload_blob_key = payloadKey(params.op_id, payload_sha256);
-    await this.logA.putIfAbsent(payload_blob_key, serializedPayload);
+    await this.logA.putIfAbsent(payload_blob_key, encryptedPayload);
 
     const entry = await this.appendLogA({
       epoch: params.epoch,
@@ -308,12 +434,19 @@ export class TwoPhaseLedger {
     return { entry, witnessHead };
   }
 
-  /** Class 2 Phase 2a: Irrevocably commit a proposed op via atomic decision mutex + sequenced COMMIT + Witness B. */
+  /** Class 2 Phase 2a: Irrevocable COMMIT via atomic decision mutex + sequenced entry + Witness B. */
   async commitGrant(params: {
     epoch: number;
     op_id: string;
     ref_seq: number;
   }): Promise<{ entry: LogAEntry; witnessed: boolean; witnessHead?: WitnessHead }> {
+    const prop = await this.findProposalForOp(params.op_id);
+    if (!prop || prop.seq !== params.ref_seq) {
+      throw new PreconditionFailedError(`PROPOSE mismatch for op_id ${params.op_id} at ref_seq ${params.ref_seq}`);
+    }
+    if (params.epoch < prop.epoch) {
+      throw new PreconditionFailedError(`COMMIT epoch ${params.epoch} < PROPOSE epoch ${prop.epoch}`);
+    }
     const { hash } = await this.writeAtomicDecision({
       op_id: params.op_id,
       decision: "COMMIT",
@@ -330,63 +463,129 @@ export class TwoPhaseLedger {
       const witnessHead = await this.witnessEntry(entry);
       return { entry, witnessed: true, witnessHead };
     } catch {
-      // Globally irrevocable once in Log A: caller MUST retain locks & drive Witness B forward (never revert!).
       return { entry, witnessed: false };
     }
   }
 
-  /**
-   * Class 2 Phase 2b: Permanently abort an uncommitted op via atomic decision mutex + dual-witnessed ABORT.
-   * Supports BOTH post-PROPOSE `ref_seq` AND pre-PROPOSE `ref_intent_id` (Astra v2.7 conditional sign-off amendment).
-   */
+  /** Class 2 Phase 2b: Permanent ABORT via atomic decision mutex + dual-witnessed ABORT (post-PROPOSE or pre-PROPOSE). */
   async abortGrant(params: {
     epoch: number;
     op_id: string;
     ref_seq?: number;
     ref_intent_id?: string;
   }): Promise<{ entry: LogAEntry; witnessHead: WitnessHead }> {
-    if (!params.ref_seq && !params.ref_intent_id) {
-      throw new Error("abortGrant requires either ref_seq (post-PROPOSE) or ref_intent_id (pre-PROPOSE)");
+    const existingProp = await this.findProposalForOp(params.op_id);
+    if (existingProp && params.ref_seq !== existingProp.seq) {
+      throw new PreconditionFailedError(
+        `PROPOSE exists at seq ${existingProp.seq} for ${params.op_id}; ABORT must reference ref_seq=${existingProp.seq}`,
+      );
     }
+    if (!existingProp && !params.ref_intent_id) {
+      throw new Error("Pre-PROPOSE abortGrant requires ref_intent_id");
+    }
+
     const { hash } = await this.writeAtomicDecision({
       op_id: params.op_id,
       decision: "ABORT",
-      ref_seq: params.ref_seq,
-      ref_intent_id: params.ref_intent_id,
+      ref_seq: existingProp ? existingProp.seq : undefined,
+      ref_intent_id: existingProp ? undefined : params.ref_intent_id,
     });
     const entry = await this.appendLogA({
       epoch: params.epoch,
       kind: "ABORT",
       op_id: params.op_id,
-      ref_seq: params.ref_seq,
-      ref_intent_id: params.ref_intent_id,
+      ref_seq: existingProp ? existingProp.seq : undefined,
+      ref_intent_id: existingProp ? undefined : params.ref_intent_id,
       decision_hash: hash,
     });
     const witnessHead = await this.witnessEntry(entry);
     return { entry, witnessHead };
   }
 
-  /** Drive any Log-A-only COMMIT forward to Witness B confirmation (Global §2.2 prerequisite). */
-  async drivePendingCommitsToWitness(): Promise<string[]> {
-    const keys = await this.logA.list("log/seq-");
-    const witness = await this.witnessB.getHead();
-    const witnessedSeq = witness?.seq ?? 0;
-    const driven: string[] = [];
-    for (const k of keys) {
-      const obj = await this.logA.get(k);
-      if (!obj) continue;
-      const entry = LogAEntrySchema.parse(JSON.parse(obj.body));
-      if (entry.seq > witnessedSeq && entry.kind === "COMMIT") {
-        await this.witnessEntry(entry);
-        driven.push(entry.op_id);
-      }
+  /** Writes a full signed/encrypted Baseline Checkpoint anchored via witnessed two-phase COMMIT. */
+  async writeBaselineCheckpoint(epoch: number, opId: string): Promise<{ seq: number; snapshot: SerializedBaselineSnapshot }> {
+    const cur = await this.reconstruct();
+    const snapshot: SerializedBaselineSnapshot = {
+      checkpoint_seq: cur.witnessedSeq,
+      epoch: cur.epoch,
+      withdrawnEditions: [...cur.withdrawnEditions].sort(),
+      withdrawnCopies: [...cur.withdrawnCopies].sort(),
+      deletedOrders: [...cur.deletedOrders].sort(),
+      consumedApprovals: [...cur.consumedApprovals].sort(),
+      editions: [...cur.editions.values()],
+      batches: [...cur.batches.entries()],
+      credentialMappings: [...cur.credentialMappings.entries()],
+    };
+    const prop = await this.proposeGrant({
+      epoch: Math.max(epoch, cur.epoch),
+      op_id: opId,
+      op_type: "BASELINE_CHECKPOINT",
+      payload: snapshot as unknown as Record<string, unknown>,
+    });
+    const committed = await this.commitGrant({
+      epoch: Math.max(epoch, cur.epoch),
+      op_id: opId,
+      ref_seq: prop.entry.seq,
+    });
+    if (!committed.witnessed) {
+      throw new RecoveryFailClosedError(`Baseline checkpoint ${opId} failed to witness`);
     }
-    return driven;
+    return { seq: committed.entry.seq, snapshot };
   }
 
   /**
-   * Fail-closed deterministic ledger reconstruction from Log A + Witness B.
-   * Rejects gaps, forks, hash mismatches, missing payloads, unreachable Witness B, or witness > log A.
+   * Scans BOTH `decisions/*.json` (for orphaned decisions whose sequenced entry never appended)
+   * AND `log/seq-*` (for unwitnessed COMMIT/ABORT entries), driving them forward to Log A + Witness B.
+   */
+  async reconcilePendingDecisions(currentEpoch: number): Promise<{ drivenCommits: string[]; drivenAborts: string[] }> {
+    const drivenCommits: string[] = [];
+    const drivenAborts: string[] = [];
+
+    // 1. Repair orphaned atomic decisions in decisions/*.json missing a sequenced entry in Log A
+    const decKeys = await this.logA.list("decisions/");
+    for (const dk of decKeys) {
+      const obj = await this.logA.get(dk);
+      if (!obj) continue;
+      const dec = DecisionMutexSchema.parse(JSON.parse(obj.body));
+      const decHash = sha256Hex(obj.body);
+      const existingSeq = await this.findSequencedDecisionForOp(dec.op_id);
+      if (!existingSeq) {
+        const latest = await this.getLatestLogAEntry();
+        const epoch = Math.max(currentEpoch, latest?.epoch ?? 0);
+        const appended = await this.appendLogA({
+          epoch,
+          kind: dec.decision,
+          op_id: dec.op_id,
+          ref_seq: dec.ref_seq,
+          ref_intent_id: dec.ref_intent_id,
+          decision_hash: decHash,
+        });
+        await this.witnessEntry(appended);
+        if (dec.decision === "COMMIT") drivenCommits.push(dec.op_id);
+        else drivenAborts.push(dec.op_id);
+      }
+    }
+
+    // 2. Drive any sequenced COMMIT or ABORT beyond Witness B head forward to Witness B
+    const witness = await this.witnessB.getHead();
+    const witnessedSeq = witness?.seq ?? 0;
+    const logKeys = await this.logA.list("log/seq-");
+    for (const lk of logKeys) {
+      const obj = await this.logA.get(lk);
+      if (!obj) continue;
+      const entry = LogAEntrySchema.parse(JSON.parse(obj.body));
+      if (entry.seq > witnessedSeq && (entry.kind === "COMMIT" || entry.kind === "ABORT")) {
+        await this.witnessEntry(entry);
+        if (entry.kind === "COMMIT" && !drivenCommits.includes(entry.op_id)) drivenCommits.push(entry.op_id);
+        if (entry.kind === "ABORT" && !drivenAborts.includes(entry.op_id)) drivenAborts.push(entry.op_id);
+      }
+    }
+
+    return { drivenCommits, drivenAborts };
+  }
+
+  /**
+   * Fail-closed deterministic ledger reconstruction from Baseline Checkpoint + Log A + Witness B + decisions/*.json.
    */
   async reconstruct(): Promise<ReconstructedLedgerState> {
     let witness: WitnessHead | null;
@@ -400,6 +599,7 @@ export class TwoPhaseLedger {
     const entries: LogAEntry[] = [];
     let expectedPrevHash = GENESIS_HASH;
     let expectedSeq = 1;
+    let prevEpoch = 0;
 
     for (const k of keys) {
       const obj = await this.logA.get(k);
@@ -413,14 +613,17 @@ export class TwoPhaseLedger {
       if (entry.prev_hash !== expectedPrevHash) {
         throw new RecoveryFailClosedError(`Hash-chain fork at seq ${entry.seq}`);
       }
+      if (entry.epoch < prevEpoch) {
+        throw new RecoveryFailClosedError(`Epoch regression at seq ${entry.seq}: ${entry.epoch} < ${prevEpoch}`);
+      }
       const { entry_hash, ...rest } = entry;
-      const recomputed = this.computeEntryHash(rest);
-      if (recomputed !== entry_hash) {
+      if (this.computeEntryHash(rest) !== entry_hash) {
         throw new RecoveryFailClosedError(`Corrupt entry_hash at seq ${entry.seq}`);
       }
       entries.push(entry);
       expectedPrevHash = entry_hash;
       expectedSeq += 1;
+      prevEpoch = entry.epoch;
     }
 
     const logASeq = entries.length;
@@ -434,20 +637,30 @@ export class TwoPhaseLedger {
     if (witness && witnessedSeq > 0) {
       const witnessedEntry = entries[witnessedSeq - 1];
       if (!witnessedEntry || witnessedEntry.entry_hash !== witness.head_hash) {
-        throw new RecoveryFailClosedError(
-          `Witness B head_hash mismatch at seq ${witnessedSeq}`,
-        );
+        throw new RecoveryFailClosedError(`Witness B head_hash mismatch at seq ${witnessedSeq}`);
       }
     }
 
-    // Index proposals, witnessed commits, aborts, and unwitnessed Log-A COMMITs
+    // Load all atomic decisions and detect any orphaned decision without a sequenced Log A entry
+    const decisionMap = new Map<string, { record: DecisionMutex; hash: string }>();
+    const decKeys = await this.logA.list("decisions/");
+    for (const dk of decKeys) {
+      const obj = await this.logA.get(dk);
+      if (!obj) continue;
+      const record = DecisionMutexSchema.parse(JSON.parse(obj.body));
+      decisionMap.set(record.op_id, { record, hash: sha256Hex(obj.body) });
+    }
+
     const proposals = new Map<string, { entry: LogAEntry; payload: Record<string, unknown> }>();
-    const witnessedCommits = new Set<string>();
+    const sequencedDecisions = new Set<string>();
     const aborts = new Set<string>();
     const pendingLogACommits = new Set<string>();
 
     for (const e of entries) {
       if (e.kind === "PROPOSE") {
+        if (proposals.has(e.op_id)) {
+          throw new RecoveryFailClosedError(`Duplicate PROPOSE for op_id ${e.op_id} at seq ${e.seq}`);
+        }
         if (!e.payload_blob_key || !e.payload_sha256) {
           throw new RecoveryFailClosedError(`PROPOSE ${e.op_id} missing payload metadata`);
         }
@@ -458,17 +671,41 @@ export class TwoPhaseLedger {
         if (sha256Hex(blob.body) !== e.payload_sha256) {
           throw new RecoveryFailClosedError(`Corrupt payload blob digest for ${e.op_id}`);
         }
+        const plaintext = this.cipher().decrypt(blob.body);
         proposals.set(e.op_id, {
           entry: e,
-          payload: JSON.parse(blob.body) as Record<string, unknown>,
+          payload: JSON.parse(plaintext) as Record<string, unknown>,
         });
-      } else if (e.kind === "ABORT") {
-        aborts.add(e.op_id);
-      } else if (e.kind === "COMMIT") {
-        if (e.seq <= witnessedSeq) {
-          witnessedCommits.add(e.op_id);
+      } else if (e.kind === "COMMIT" || e.kind === "ABORT") {
+        sequencedDecisions.add(e.op_id);
+        const mutex = decisionMap.get(e.op_id);
+        if (!mutex || mutex.record.decision !== e.kind || (e.decision_hash && mutex.hash !== e.decision_hash)) {
+          throw new RecoveryFailClosedError(`Atomic decision mutex mismatch for ${e.op_id} at seq ${e.seq}`);
+        }
+        if (e.kind === "ABORT") {
+          const prop = proposals.get(e.op_id);
+          if (prop && e.ref_seq !== prop.entry.seq) {
+            throw new RecoveryFailClosedError(`ABORT ${e.op_id} ref_seq mismatch: expected ${prop.entry.seq}`);
+          }
+          aborts.add(e.op_id);
         } else {
-          pendingLogACommits.add(e.op_id);
+          const prop = proposals.get(e.op_id);
+          if (!prop || e.ref_seq !== prop.entry.seq || prop.entry.seq >= e.seq || e.epoch < prop.entry.epoch) {
+            throw new RecoveryFailClosedError(`COMMIT ${e.op_id} invalid proposal association at seq ${e.seq}`);
+          }
+          if (e.seq > witnessedSeq) {
+            pendingLogACommits.add(e.op_id);
+          }
+        }
+      }
+    }
+
+    const orphanedDecisions = new Map<string, DecisionMutex>();
+    for (const [opId, { record }] of decisionMap.entries()) {
+      if (!sequencedDecisions.has(opId)) {
+        orphanedDecisions.set(opId, record);
+        if (record.decision === "COMMIT") {
+          pendingLogACommits.add(opId);
         }
       }
     }
@@ -485,35 +722,52 @@ export class TwoPhaseLedger {
       batches: new Map<string, Record<string, unknown>>(),
       credentialMappings: new Map<string, Record<string, unknown>>(),
       pendingLogACommits,
+      orphanedDecisions,
     };
 
-    // Replay in strict sequence order
-    for (const e of entries) {
+    // Find latest witnessed BASELINE_CHECKPOINT (if any) to hydrate state cleanly before incremental replay
+    let startIndex = 0;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i]!;
+      if (e.kind === "COMMIT" && e.seq <= witnessedSeq && !aborts.has(e.op_id)) {
+        const prop = proposals.get(e.op_id);
+        if (prop && prop.entry.op_type === "BASELINE_CHECKPOINT") {
+          const snap = prop.payload as unknown as SerializedBaselineSnapshot;
+          state.epoch = snap.epoch;
+          for (const ed of snap.withdrawnEditions) state.withdrawnEditions.add(ed);
+          for (const cp of snap.withdrawnCopies) state.withdrawnCopies.add(cp);
+          for (const ord of snap.deletedOrders) state.deletedOrders.add(ord);
+          for (const ap of snap.consumedApprovals) state.consumedApprovals.add(ap);
+          for (const ed of snap.editions) state.editions.set(ed.edition_id, ed);
+          for (const [bk, bv] of snap.batches) state.batches.set(bk, bv);
+          for (const [ck, cv] of snap.credentialMappings) state.credentialMappings.set(ck, cv);
+          // Replay strictly after the checkpoint's covered sequence (skipping already-applied ops <= checkpoint_seq)
+          startIndex = snap.checkpoint_seq;
+          break;
+        }
+      }
+    }
+
+    for (let i = startIndex; i < entries.length; i++) {
+      const e = entries[i]!;
       if (e.epoch > state.epoch) state.epoch = e.epoch;
 
-      // 1. Class 1 Restricting ops apply EVERYWHERE (<= witnessedSeq AND unwitnessed tail > witnessedSeq)
       if (e.kind === "RESTRICT") {
         const p = e.payload ?? {};
-        if (e.op_type === "WITHDRAW_EDITION" && typeof p.edition_id === "string") {
-          state.withdrawnEditions.add(p.edition_id);
-        } else if (e.op_type === "WITHDRAW_COPY" && typeof p.copy_id === "string") {
-          state.withdrawnCopies.add(p.copy_id);
-        } else if (e.op_type === "DELETE_ORDER" && typeof p.order_id === "string") {
-          state.deletedOrders.add(p.order_id);
-        } else if (e.op_type === "EPOCH_INCREMENT" && typeof p.new_epoch === "number") {
-          state.epoch = Math.max(state.epoch, p.new_epoch);
-        }
+        const opType = RestrictingOpTypeSchema.parse(e.op_type);
+        RestrictPayloadSchemas[opType].parse(p);
+        if (opType === "WITHDRAW_EDITION") state.withdrawnEditions.add(String(p.edition_id));
+        else if (opType === "WITHDRAW_COPY") state.withdrawnCopies.add(String(p.copy_id));
+        else if (opType === "DELETE_ORDER") state.deletedOrders.add(String(p.order_id));
+        else if (opType === "EPOCH_INCREMENT") state.epoch = Math.max(state.epoch, Number(p.new_epoch));
         continue;
       }
 
-      // 2. Class 2 Granting ops apply ONLY at witnessed COMMIT (<= witnessedSeq) with NO ABORT!
       if (e.kind === "COMMIT" && e.seq <= witnessedSeq && !aborts.has(e.op_id)) {
-        const prop = proposals.get(e.op_id);
-        if (!prop) {
-          throw new RecoveryFailClosedError(`Witnessed COMMIT ${e.op_id} has no matching PROPOSE`);
-        }
-        const { entry: propEntry, payload: p } = prop;
-        if (propEntry.op_type === "EDITION_POINTER_SET") {
+        const prop = proposals.get(e.op_id)!;
+        if (prop.entry.op_type === "BASELINE_CHECKPOINT") continue;
+        const p = prop.payload;
+        if (prop.entry.op_type === "EDITION_POINTER_SET") {
           const editionId = String(p.edition_id);
           state.editions.set(editionId, {
             edition_id: editionId,
@@ -523,17 +777,15 @@ export class TwoPhaseLedger {
             release_epoch: Number(p.release_epoch),
             approval_id: typeof p.approval_id === "string" ? p.approval_id : undefined,
           });
-          if (typeof p.approval_id === "string") {
-            state.consumedApprovals.add(p.approval_id);
-          }
-        } else if (propEntry.op_type === "REINSTATE_EDITION" && typeof p.edition_id === "string") {
-          state.withdrawnEditions.delete(p.edition_id);
-        } else if (propEntry.op_type === "REINSTATE_COPY" && typeof p.copy_id === "string") {
-          state.withdrawnCopies.delete(p.copy_id);
-        } else if (propEntry.op_type === "BATCH_MINTED" && typeof p.batch_id === "string") {
-          state.batches.set(p.batch_id, p);
-        } else if (propEntry.op_type === "CREDENTIAL_MAPPED" && typeof p.credential_hash === "string") {
-          state.credentialMappings.set(p.credential_hash, p);
+          if (typeof p.approval_id === "string") state.consumedApprovals.add(p.approval_id);
+        } else if (prop.entry.op_type === "REINSTATE_EDITION") {
+          state.withdrawnEditions.delete(String(p.edition_id));
+        } else if (prop.entry.op_type === "REINSTATE_COPY") {
+          state.withdrawnCopies.delete(String(p.copy_id));
+        } else if (prop.entry.op_type === "BATCH_MINTED") {
+          state.batches.set(String(p.batch_id), p);
+        } else if (prop.entry.op_type === "CREDENTIAL_MAPPED") {
+          state.credentialMappings.set(String(p.credential_hash), p);
         }
       }
     }

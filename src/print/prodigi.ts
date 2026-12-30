@@ -11,13 +11,23 @@ import {
 /** Primary verified SKU: 324gsm matte Mohawk 5x7 folded card + blank kraft envelope + sleeve (US production). */
 export const PRODIGI_SKU_US_BLANK_ENVELOPE = "GLOBAL-GRE-MOH-7X5-BLA";
 
+export interface ProdigiDeletionDispatch {
+  dispatchDeletionTicket(vendorOrderId: string): Promise<{ ticketId: string; expectedCompletionDays: number }>;
+}
+
 export interface ProdigiAdapterConfig {
   apiKey: string;
   webhookSecret?: string;
   sandbox?: boolean;
   fetchImpl?: typeof fetch;
+  deletionDispatcher?: ProdigiDeletionDispatch;
 }
 
+/**
+ * Prodigi Print API v5 Adapter (per Astra 6.3 Print Decision).
+ * Uses v5.0 endpoints, includes required assets on quotes, divides item total by copies for unit cost,
+ * validates cancel `outcome`, and requires an explicit live deletion dispatcher (no silent stub!).
+ */
 export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   readonly vendor = "prodigi" as const;
   private readonly baseUrl: string;
@@ -25,8 +35,8 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
 
   constructor(private readonly config: ProdigiAdapterConfig) {
     this.baseUrl = config.sandbox
-      ? "https://api.sandbox.prodigi.com/v4.0"
-      : "https://api.prodigi.com/v4.0";
+      ? "https://api.sandbox.prodigi.com/v5.0"
+      : "https://api.prodigi.com/v5.0";
     this.fetchImpl = config.fetchImpl ?? fetch;
   }
 
@@ -50,11 +60,18 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
         shippingMethod: "Standard",
         destinationCountryCode: parsed.recipient.country_code,
         currencyCode: "USD",
-        items: [{ sku: parsed.sku, copies: parsed.copies, attributes: {} }],
+        items: [
+          {
+            sku: parsed.sku,
+            copies: parsed.copies,
+            attributes: {},
+            assets: [{ printArea: "default" }],
+          },
+        ],
       }),
     });
     if (!res.ok) {
-      throw new Error(`Prodigi quote failed (${res.status})`);
+      throw new Error(`Prodigi v5 quote failed (${res.status})`);
     }
     const data = (await res.json()) as {
       quotes?: Array<{
@@ -65,12 +82,15 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
       }>;
     };
     const first = data.quotes?.[0];
-    const itemsCents = Math.round(Number.parseFloat(first?.costSummary?.items?.amount ?? "2.00") * 100);
-    const shipCents = Math.round(Number.parseFloat(first?.costSummary?.shipping?.amount ?? "4.00") * 100);
+    const totalItemsCents = Math.round(Number.parseFloat(first?.costSummary?.items?.amount ?? "0") * 100);
+    const shipCents = Math.round(Number.parseFloat(first?.costSummary?.shipping?.amount ?? "0") * 100);
+    if (totalItemsCents <= 0) {
+      throw new Error("Prodigi v5 quote returned invalid item cost");
+    }
     return {
       vendor: "prodigi",
       sku: parsed.sku,
-      unitCostCents: itemsCents,
+      unitCostCents: Math.round(totalItemsCents / parsed.copies),
       shippingCostCents: shipCents,
       currency: "USD",
       estimatedDispatchDays: 2,
@@ -111,17 +131,17 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
             sku: parsed.sku,
             copies: parsed.copies,
             sizing: "fillPrintArea",
-            assets: [{ printArea: "default", url: parsed.artwork_url, md5Hash: undefined }],
+            assets: [{ printArea: "default", url: parsed.artwork_url }],
           },
         ],
       }),
     });
     if (!res.ok) {
-      throw new Error(`Prodigi submit failed (${res.status})`);
+      throw new Error(`Prodigi v5 submit failed (${res.status})`);
     }
     const data = (await res.json()) as { order?: { id?: string } };
     if (!data.order?.id) {
-      throw new Error("Prodigi response missing order.id");
+      throw new Error("Prodigi v5 response missing order.id");
     }
     return {
       vendor: "prodigi",
@@ -133,16 +153,16 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
 
   async lookup(clientOrderId: string): Promise<PrintOrderResult | null> {
     const res = await this.fetchImpl(
-      `${this.baseUrl}/orders?merchantReference=${encodeURIComponent(clientOrderId)}`,
+      `${this.baseUrl}/orders?merchantReferences=${encodeURIComponent(clientOrderId)}`,
       { method: "GET", headers: this.headers() },
     );
     if (!res.ok) {
-      throw new Error(`Prodigi lookup failed (${res.status})`);
+      throw new Error(`Prodigi v5 lookup failed (${res.status})`);
     }
     const data = (await res.json()) as {
-      orders?: Array<{ id?: string; status?: { stage?: string } }>;
+      orders?: Array<{ id?: string; merchantReference?: string; status?: { stage?: string } }>;
     };
-    const match = data.orders?.[0];
+    const match = (data.orders ?? []).find((o) => o.merchantReference === clientOrderId);
     if (!match?.id) return null;
     const stage = (match.status?.stage ?? "").toLowerCase();
     const status =
@@ -166,25 +186,32 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
       method: "POST",
       headers: this.headers(),
     });
-    if (res.ok) return { cancelled: true };
-    return { cancelled: false, reason: `HTTP ${res.status}` };
+    if (!res.ok) {
+      return { cancelled: false, reason: `HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as { outcome?: string };
+    const outcome = (data.outcome ?? "").toLowerCase();
+    if (outcome === "cancelled" || outcome === "canceled") {
+      return { cancelled: true };
+    }
+    return { cancelled: false, reason: `Prodigi outcome: ${data.outcome ?? "unknown"}` };
   }
 
   async verifyWebhook(rawBody: string, signatureHeader: string | null): Promise<PrintEvent> {
-    if (this.config.webhookSecret) {
-      if (!signatureHeader) {
-        throw new Error("Missing Prodigi webhook signature header");
-      }
-      const expected = createHmac("sha256", this.config.webhookSecret).update(rawBody, "utf8").digest("hex");
-      const a = Buffer.from(expected, "utf8");
-      const b = Buffer.from(signatureHeader, "utf8");
-      if (a.length !== b.length || !timingSafeEqual(a, b)) {
-        throw new Error("Invalid Prodigi webhook signature");
-      }
+    if (!this.config.webhookSecret) {
+      throw new Error("Prodigi webhookSecret is required for webhook verification");
+    }
+    if (!signatureHeader) {
+      throw new Error("Missing Prodigi webhook signature header");
+    }
+    const expected = createHmac("sha256", this.config.webhookSecret).update(rawBody, "utf8").digest("hex");
+    const a = Buffer.from(expected, "utf8");
+    const b = Buffer.from(signatureHeader, "utf8");
+    if (a.length !== b.length || !timingSafeEqual(a, b)) {
+      throw new Error("Invalid Prodigi webhook signature");
     }
     const payload = JSON.parse(rawBody) as {
       id?: string;
-      specversion?: string;
       time?: string;
       data?: {
         order?: {
@@ -224,12 +251,17 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   }
 
   async requestDeletion(vendorOrderId: string): Promise<PrintVendorDeletionResult> {
-    // Per Prodigi DPA: artwork auto-deleted 45 days post-dispatch; earlier deletion within 7 business days on request.
+    if (!this.config.deletionDispatcher) {
+      throw new Error(
+        `Cannot request Prodigi deletion for ${vendorOrderId}: deletionDispatcher not configured (DPA requires tracked deletion ticket).`,
+      );
+    }
+    const ticket = await this.config.deletionDispatcher.dispatchDeletionTicket(vendorOrderId);
     return {
       vendor: "prodigi",
       vendorOrderId,
       status: "outstanding",
-      expectedCompletionDays: 7,
+      expectedCompletionDays: ticket.expectedCompletionDays,
     };
   }
 }
