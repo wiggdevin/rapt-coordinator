@@ -16,6 +16,7 @@ print recipient is the shared fixture. There are no secrets and no personal data
 | `harness.ts` | The engine. `runLoad(config)` returns a plain JSON `LoadReport`. No vitest imports. |
 | `load-1k.test.ts` | The 1,000-customer day, a multi-seed soak, a determinism check, and the opt-in burst. |
 | `findings.test.ts` | Defects in `src/` found by the harness, each a minimal `it.fails` reproduction. |
+| `metrics.ts` | Writes the numbers-only file the staging gate reads. |
 
 ## Run it
 
@@ -33,6 +34,21 @@ print recipient is the shared fixture. There are no secrets and no personal data
 | `LOAD_BURST` | unset | `1` enables the burst runs. This is a scale gate, not a skipped failure. |
 | `LOAD_BURST_CUSTOMERS` | `5000,10000` | Burst sizes, comma separated. |
 | `CHAOS_EVIDENCE_DIR` | unset | When set, reports are written there as `load-1k.json`, `load-soak.json`, `load-burst-<n>.json`. |
+
+| `RAPT_LOAD_METRICS_FILE` | unset | When set, the 1,000-customer day writes the staging gate's numbers there. |
+
+## Staging gate metrics
+
+The keys and limits are defined by the "Harness contract" section of
+`docs/ops/STAGING-DRILLS.md`. Two of them need a definition:
+
+| Key | What is measured |
+|---|---|
+| `peak_orders_per_hour` | Customers completed divided by the run's wall-clock time, reconciles included. The synthetic day has no time-of-day curve, so this is a sustained in-memory rate, not an observed peak and not a provider capacity claim. |
+| `duplicate_vendor_orders` | Violations of `vendorExactlyOnce`: orders that did not end with exactly one vendor print order. |
+
+The harness uses only in-memory fakes, so `RAPT_LIVE_STAGING` and `RAPT_STORE_PREFIX` have
+nothing to act on: it makes no cloud writes.
 
 A run is deterministic from its seed: the same seed and config give the same `fingerprint`.
 Only the millisecond columns vary between runs.
