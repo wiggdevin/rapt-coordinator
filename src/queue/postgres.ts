@@ -92,7 +92,7 @@ export class PostgresPrintQueue implements QueuePort {
         vendor text PRIMARY KEY, available_at timestamptz NOT NULL
       )`);
       await db.executeSql(`ALTER TABLE ${this.schema}.vendor_rate ADD COLUMN IF NOT EXISTS
-        blocked_until timestamptz NOT NULL DEFAULT '-infinity'`);
+        blocked_until timestamptz NOT NULL DEFAULT 'epoch'`);
     });
   }
 
@@ -182,13 +182,13 @@ export class PostgresPrintQueue implements QueuePort {
         WHEN r.blocked_until > clock_timestamp() THEN r.available_at
         ELSE greatest(r.available_at, clock_timestamp()) + $2 * interval '1 ms' END
       RETURNING extract(epoch FROM available_at - clock_timestamp()) * 1000 - $2 AS wait,
-        extract(epoch FROM blocked_until - clock_timestamp()) * 1000 AS blocked`,
+        extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked`,
       [data.vendor, interval]);
     if (rows[0].blocked > 0) throw new Cooldown(Math.ceil(rows[0].blocked));
     const delay = Math.ceil(Number(rows[0].wait));
     if (delay > 0) {
       await sleep(delay, undefined, { signal: waitSignal });
-      const result = await db.executeSql(`SELECT extract(epoch FROM blocked_until - clock_timestamp()) * 1000 AS blocked
+      const result = await db.executeSql(`SELECT extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked
         FROM ${this.schema}.vendor_rate WHERE vendor=$1`, [data.vendor]);
       if (result.rows[0].blocked > 0) throw new Cooldown(Math.ceil(result.rows[0].blocked));
     }

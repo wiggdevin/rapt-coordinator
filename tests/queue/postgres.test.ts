@@ -187,6 +187,10 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     await q.work(async t => { seen.push(t.type); });
     await vi.waitFor(() => expect(seen).toEqual(types), wait);
     expect(await query(`select * from ${schema}.vendor_rate`)).toHaveLength(0);
+    // PostgreSQL 16 cannot subtract an infinite timestamp from a finite one.
+    const [column] = await query(`select column_default from information_schema.columns
+      where table_schema='${schema}' and table_name='vendor_rate' and column_name='blocked_until'`);
+    expect(column.column_default).not.toContain("infinity");
     const allowed = await Promise.all([q.claimCallback("sample"), other.claimCallback("sample")]);
     expect(allowed.filter(Boolean)).toHaveLength(1);
     expect(await other.claimCallback("different")).toBe(true);
