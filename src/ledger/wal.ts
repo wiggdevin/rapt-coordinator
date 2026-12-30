@@ -218,7 +218,9 @@ export class TwoPhaseLedger {
       if (prior) {
         const matches = prior.kind === partial.kind && prior.op_type === partial.op_type && prior.decision_hash === partial.decision_hash &&
           prior.ref_seq === partial.ref_seq && prior.ref_intent_id === partial.ref_intent_id &&
-          (prior.decision_hash || prior.epoch === partial.epoch) &&
+          // A duplicate restriction may resume after takeover advanced the
+          // epoch. Its durable sequence and original epoch must not move.
+          (isDecision || prior.epoch === partial.epoch || (prior.kind === "RESTRICT" && partial.epoch > prior.epoch)) &&
           canonicalJson(prior.payload) === canonicalJson(partial.payload);
         if (!matches || (prior.kind === "PROPOSE" && canonicalJson(await this.payload(prior)) !== proposalBytes)) {
           throw new PreconditionFailedError("Conflicting operation retry");

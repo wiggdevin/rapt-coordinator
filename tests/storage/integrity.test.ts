@@ -120,3 +120,14 @@ it("recovers a lost unwitnessed COMMIT without allowing it to lift a later withd
   await ledger.reconcilePendingDecisions(1);
   expect((await ledger.reconstruct()).withdrawnCopies.has("c")).toBe(true);
 });
+
+it("recognizes a restriction retried across a takeover epoch without moving its sequence", async () => {
+  const { ledger, open } = shared();
+  const first = await ledger.recordRestriction(restrict);
+  await ledger.recordRestriction({ op_id: "bump", epoch: 2, op_type: "EPOCH_INCREMENT", payload: { new_epoch: 2 } });
+  const retry = await open().recordRestriction({ ...restrict, epoch: 2 });
+  expect(retry.entry).toEqual(first.entry);
+  expect((await open().reconstruct()).logASeq).toBe(2);
+  await expect(open().recordRestriction({ ...restrict, epoch: 2, payload: { copy_id: "different" } }))
+    .rejects.toBeInstanceOf(PreconditionFailedError);
+});
