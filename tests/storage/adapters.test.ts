@@ -26,7 +26,7 @@ describe("storage configuration and transport", () => {
       ...runtime,
       fetch: async (req) => {
         const auth = req.headers.get("authorization") ?? "";
-        valid = new URL(req.url).pathname === "/log/nested/abc%20%2B%23" &&
+        valid = new URL(req.url).pathname === "/log-staging/nested/abc%20%2B%23" &&
           req.headers.get("x-amz-date") === "20260101T000000Z" &&
           auth.includes("/auto/s3/aws4_request") && auth.includes("if-none-match") && req.redirect === "error";
         return fake.fetch(req);
@@ -61,7 +61,7 @@ describe("storage configuration and transport", () => {
     await expect(logA.get("key")).rejects.toThrow("S3 unavailable");
     expect(sleeps).toEqual([50, 100]);
     await expect(logA.putIfAbsent("key", "body")).rejects.toBeInstanceOf(StorageUnavailableError);
-    expect(calls).toBe(4);
+    expect(calls).toBe(7);
   });
 
   it("returns 501 for either B2 conditional PUT and leaves no versions behind", async () => {

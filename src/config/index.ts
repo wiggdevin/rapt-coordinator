@@ -3,7 +3,7 @@ import { B2WitnessStore, R2ObjectStore, type S3Options, type StorageRuntime } fr
 import { validatePath } from "../storage/s3.js";
 
 export const requiredStorageVariables = [
-  "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY",
+  "RAPT_ENVIRONMENT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY",
   "WAL_AES_GCM_KEY_HEX", "CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_WAL", "WITNESS_B_ENDPOINT",
   "WITNESS_B_BUCKET", "WITNESS_B_REGION",
 ] as const;
@@ -15,15 +15,25 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
   function required(name: RequiredVariable): string {
     const value = env[name];
     if (!value?.trim()) throw new RecoveryFailClosedError(`Missing ${name}`);
+    if (/\s/.test(value)) throw new RecoveryFailClosedError(`Invalid ${name}`);
     return value;
   }
   for (const name of requiredStorageVariables) required(name);
+  const environment = required("RAPT_ENVIRONMENT");
+  if (environment !== "staging" && environment !== "production") throw new RecoveryFailClosedError("Invalid RAPT_ENVIRONMENT");
+  for (const name of ["R2_BUCKET_WAL", "WITNESS_B_BUCKET"] as const) {
+    const parts = required(name).toLowerCase().split(/[._-]/);
+    if (!parts.includes(environment) || parts.includes(environment === "staging" ? "production" : "staging")) {
+      throw new RecoveryFailClosedError(`Environment mismatch for ${name}`);
+    }
+  }
   const key = required("WAL_AES_GCM_KEY_HEX");
   if (!/^[0-9a-f]{64}$/i.test(key)) throw new RecoveryFailClosedError("Invalid WAL_AES_GCM_KEY_HEX");
   const account = required("CLOUDFLARE_ACCOUNT_ID");
   if (!/^[a-z0-9-]+$/i.test(account)) throw new RecoveryFailClosedError("Invalid CLOUDFLARE_ACCOUNT_ID");
   const prefix = env.RAPT_STORE_PREFIX ?? "";
   try {
+    if (/^\/|\/\/|\s/.test(prefix)) throw new Error();
     validatePath(prefix);
   } catch {
     throw new RecoveryFailClosedError("Invalid RAPT_STORE_PREFIX");

@@ -5,6 +5,7 @@ export interface ListedObject {
   key: string;
   versionId?: string;
   deleted: boolean;
+  etag?: string;
 }
 
 type Fields = Map<string, string>;
@@ -44,13 +45,14 @@ export function parsePage(xml: string, versions: boolean) {
     if (stack.length === 2 && row) {
       items.push({
         key: required(row, "Key"),
+        etag: row.get("ETag"),
         versionId: versions ? required(row, "VersionId") : undefined,
         deleted: local === "DeleteMarker",
       });
       row = undefined;
     } else {
       const fields = stack.length === 2 ? page : stack.length === 3 ? row : undefined;
-      if (fields && ["Key", "VersionId", "IsTruncated", "NextKeyMarker", "NextVersionIdMarker",
+      if (fields && ["Key", "ETag", "VersionId", "IsTruncated", "NextKeyMarker", "NextVersionIdMarker",
         "NextContinuationToken", "KeyCount"].includes(local)) {
         if (fields.has(local)) invalid();
         fields.set(local, value);
@@ -72,4 +74,25 @@ export function parsePage(xml: string, versions: boolean) {
     ? { "key-marker": required(page, "NextKeyMarker"), "version-id-marker": required(page, "NextVersionIdMarker") }
     : { "continuation-token": required(page, "NextContinuationToken") };
   return { items, next };
+}
+
+export function errorCode(xml: string): string | undefined {
+  const parser = new SaxesParser({ xmlns: true });
+  let depth = 0;
+  let code: string | undefined;
+  let reading = false;
+  parser.on("doctype", invalid);
+  parser.on("opentag", ({ local }) => {
+    if (++depth === 1 && local !== "Error") invalid();
+    if (reading) invalid();
+    if (depth === 2 && local === "Code") {
+      if (code !== undefined) invalid();
+      code = "";
+      reading = true;
+    }
+  });
+  parser.on("text", (text) => { if (reading) code += text; });
+  parser.on("closetag", () => { reading = false; depth--; });
+  try { parser.write(xml).close(); } catch { return undefined; }
+  return code;
 }

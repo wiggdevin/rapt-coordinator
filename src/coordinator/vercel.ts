@@ -7,7 +7,8 @@ import {
   VercelAliasRequest,
   VercelAliasRequestSchema,
 } from "../contract/jan-v1-contract.js";
-import { ConditionalObjectStore, TwoPhaseLedger } from "../ledger/wal.js";
+import { writeLease, releaseLease, releasedGeneration } from "../ledger/lease.js";
+import { ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
 
 export const SHELL_LEASE_KEY = "locks/shell-mutation.json";
 export const VERCEL_STALE_JOB_MS = 3 * 60 * 1000;
@@ -196,22 +197,25 @@ export class SerializedShellCoordinator {
     intent: ShellMutationIntent;
     ttlMs?: number;
   }): Promise<{ lease: ExternalShellLease; etag: string }> {
+    const prior = await this.leaseStore.get(SHELL_LEASE_KEY);
+    const generation = prior ? releasedGeneration(prior.body) : 0;
+    if (generation === null) throw new PreconditionFailedError("Shell lease held");
     const acquired = this.now();
     const lease: ExternalShellLease = ExternalShellLeaseSchema.parse({
-      lease_generation: 1,
+      lease_generation: generation + 1,
       holder_id: params.holderId,
       token_id: params.tokenId,
       acquired_at: acquired.toISOString(),
       expires_at: new Date(acquired.getTime() + (params.ttlMs ?? 5 * 60 * 1000)).toISOString(),
       intent: params.intent,
     });
-    const stored = await this.leaseStore.putIfAbsent(SHELL_LEASE_KEY, JSON.stringify(lease));
+    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, lease, prior?.etag);
     return { lease, etag: stored.etag };
   }
 
   async readLease(): Promise<{ lease: ExternalShellLease; etag: string } | null> {
     const stored = await this.leaseStore.get(SHELL_LEASE_KEY);
-    if (!stored) return null;
+    if (!stored || releasedGeneration(stored.body) !== null) return null;
     return {
       lease: ExternalShellLeaseSchema.parse(JSON.parse(stored.body)),
       etag: stored.etag,
@@ -350,7 +354,7 @@ export class SerializedShellCoordinator {
       started_at: this.now().toISOString(),
     };
 
-    const { etag } = await this.acquireLease({
+    const { lease, etag } = await this.acquireLease({
       holderId: params.holderId,
       tokenId: params.tokenId,
       intent,
@@ -369,7 +373,7 @@ export class SerializedShellCoordinator {
       pollIntervalMs: params.pollIntervalMs,
     });
     if (settled.outcome !== "succeeded" || settled.productionDeploymentId !== approval.deployment_id) {
-      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
       throw new PublicationRejectedError(`Vercel promote terminated with outcome=${settled.outcome}`);
     }
 
@@ -408,7 +412,7 @@ export class SerializedShellCoordinator {
       if (rbSettled.outcome !== "succeeded" || rbSettled.productionDeploymentId !== intent.prev_deployment_id) {
         throw new SettlementFreezeError(`Reversion rollback failed (${rbSettled.outcome}). Lease retained.`);
       }
-      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
       throw new PublicationRejectedError(`Concurrent invalidation after shell settle: ${postShellCheck.reason}`);
     }
 
@@ -460,7 +464,7 @@ export class SerializedShellCoordinator {
       if (rbSettled.outcome !== "succeeded" || rbSettled.productionDeploymentId !== intent.prev_deployment_id) {
         throw new SettlementFreezeError(`Post-PROPOSE reversion rollback failed (${rbSettled.outcome}). Lease retained.`);
       }
-      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
       throw new PublicationRejectedError(`Withdrawal occurred during WAL PROPOSE for ${approval.edition_id}`);
     }
 
@@ -478,7 +482,7 @@ export class SerializedShellCoordinator {
     // Re-check ledger withdrawal precedence AFTER witnessed COMMIT before reporting LIVE_VERIFIED!
     const postCommitState = await this.ledger.reconstruct();
     if (postCommitState.withdrawnEditions.has(approval.edition_id)) {
-      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
       throw new PublicationRejectedError(`Edition ${approval.edition_id} withdrawn concurrently during COMMIT; never LIVE_VERIFIED.`);
     }
 
@@ -492,7 +496,7 @@ export class SerializedShellCoordinator {
       approvalId: approval.approval_id,
     });
 
-    await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
     return {
       status: "LIVE_VERIFIED",
       ledgerSeq: commit.entry.seq,
@@ -560,7 +564,7 @@ export class SerializedShellCoordinator {
           holder_id: params.newHolderId,
           token_id: params.newTokenId,
         };
-        await this.leaseStore.putIfMatch(SHELL_LEASE_KEY, JSON.stringify(updated), etag);
+        await writeLease(this.leaseStore, SHELL_LEASE_KEY, updated, etag);
         return {
           status: "blocked_pending_primary_activation",
           opId: intent.op_id,
@@ -613,7 +617,7 @@ export class SerializedShellCoordinator {
       expires_at: new Date(this.now().getTime() + 5 * 60 * 1000).toISOString(),
       intent: rollbackIntent,
     };
-    const updatedStored = await this.leaseStore.putIfMatch(SHELL_LEASE_KEY, JSON.stringify(nextLease), etag);
+    const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, etag);
 
     const epochRes = await this.ledger.recordRestriction({
       epoch: newEpoch,
@@ -651,7 +655,7 @@ export class SerializedShellCoordinator {
     }
 
     // Step 9: Release external lease ONLY after proven positive settlement on target deployment
-    await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, updatedStored.etag);
+    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, nextLease.lease_generation, updatedStored.etag);
     return {
       status: "rolled_back",
       opId: intent.op_id,

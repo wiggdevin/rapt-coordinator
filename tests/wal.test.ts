@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   AesGcmPayloadCipher,
-  InMemoryObjectStore,
+  InMemoryObjectStore, PlaintextTestCipher, ReconcileBusyError,
   InMemoryWitnessStore,
   PreconditionFailedError,
   RecoveryFailClosedError,
@@ -84,7 +84,7 @@ describe.each([
 
   it("enforces mutually exclusive atomic decisions/<op_id>.json and repairs orphaned decisions", async () => {
     const { logA, witnessB } = stores();
-    const ledger = new TwoPhaseLedger(logA, witnessB);
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
 
     // Pre-PROPOSE ABORT using ref_intent_id
     await ledger.abortGrant({
@@ -171,7 +171,7 @@ describe.each([
 
   it("rejects invalid restriction payloads and fails closed on truncated Log A or unreachable Witness B", async () => {
     const { logA, witnessB, outage, remove } = stores();
-    const ledger = new TwoPhaseLedger(logA, witnessB);
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
 
     await expect(
       ledger.recordRestriction({
@@ -206,7 +206,7 @@ describe.each([
 
   it("prevents concurrent reconcilers from appending duplicate COMMITs and rejects duplicate sequenced decisions", async () => {
     const { logA, witnessB } = stores();
-    const ledger = new TwoPhaseLedger(logA, witnessB);
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
 
     const prop = await ledger.proposeGrant({
       epoch: 1,
@@ -228,11 +228,15 @@ describe.each([
     });
 
     // Fire two concurrent reconciliations — mutex ensures only ONE appends the sequenced COMMIT
-    const [r1, r2] = await Promise.all([
+    const results = await Promise.allSettled([
       ledger.reconcilePendingDecisions(1),
       ledger.reconcilePendingDecisions(1),
     ]);
-    const totalDriven = r1.drivenCommits.length + r2.drivenCommits.length;
+    const winners = results.filter((r) => r.status === "fulfilled");
+    const busy = results.filter((r) => r.status === "rejected");
+    expect(busy).toHaveLength(1);
+    expect(busy[0]!.reason).toBeInstanceOf(ReconcileBusyError);
+    const totalDriven = winners[0]!.value.drivenCommits.length;
     expect(totalDriven).toBe(1);
 
     const state = await ledger.reconstruct();
@@ -242,7 +246,7 @@ describe.each([
 
   it("prevents a stale REINSTATE_EDITION proposed before a newer withdrawal from undoing that withdrawal", async () => {
     const { logA, witnessB } = stores();
-    const ledger = new TwoPhaseLedger(logA, witnessB);
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
 
     // seq 1: initial withdrawal
     await ledger.recordRestriction({

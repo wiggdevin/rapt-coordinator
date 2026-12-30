@@ -4,7 +4,7 @@ import { sha256Hex } from "../../src/ledger/wal.js";
 
 export function testEnv() {
   return {
-    CLOUDFLARE_ACCOUNT_ID: "local", R2_BUCKET_WAL: "log", WITNESS_B_BUCKET: "history",
+    RAPT_ENVIRONMENT: "staging", CLOUDFLARE_ACCOUNT_ID: "local", R2_BUCKET_WAL: "log-staging", WITNESS_B_BUCKET: "history-staging",
     WITNESS_B_ENDPOINT: "https://witness.invalid", WITNESS_B_REGION: "test",
     R2_ACCESS_KEY_ID: "fixture", R2_SECRET_ACCESS_KEY: "fixture",
     WITNESS_B_ACCESS_KEY_ID: "fixture", WITNESS_B_SECRET_ACCESS_KEY: "fixture",
@@ -34,9 +34,11 @@ interface Version {
 
 export class FakeS3 {
   readonly r2 = new Map<string, { body: string; etag: string }>();
+  readonly writeIds = new Map<string, string>();
   readonly versions: Version[] = [];
   readonly requests: Array<{ method: string; key: string; versionId: string | null; witness: boolean }> = [];
   unavailable = false;
+  failWrites = false;
   conditionalB2Writes = 0;
   pageSize = 2;
   private serial = 0;
@@ -51,15 +53,15 @@ export class FakeS3 {
   }
 
   private listR2(query: URLSearchParams) {
-    const keys = [...this.r2.keys()].filter((k) => k.startsWith(query.get("prefix") ?? "")).sort();
+    const keys = [...this.r2.keys()].filter((k) => k.startsWith(query.get("prefix") ?? "") && k > (query.get("start-after") ?? "")).sort();
     const cursor = query.get("continuation-token");
     const start = cursor ? Number(cursor.slice(8, -1)) : 0;
-    const page = keys.slice(start, start + this.pageSize);
+    const page = keys.slice(start, start + Math.min(this.pageSize, Number(query.get("max-keys") ?? 1000)));
     const next = start + page.length;
     const more = next < keys.length;
     return new Response(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
       <IsTruncated>${more}</IsTruncated><KeyCount>${page.length}</KeyCount>
-      ${page.map((key) => `<Contents><Key>${escapeXml(key)}</Key></Contents>`).join("")}
+      ${page.map((key) => `<Contents><Key>${escapeXml(key)}</Key><ETag>${this.r2.get(key)!.etag}</ETag></Contents>`).join("")}
       ${more ? `<NextContinuationToken>opaque+/${next}=</NextContinuationToken>` : ""}
       </ListBucketResult>`);
   }
@@ -72,7 +74,7 @@ export class FakeS3 {
       start = all.findIndex((v) => v.key === query.get("key-marker") && v.id === query.get("version-id-marker")) + 1;
       if (!start) return error(400, "InvalidArgument");
     }
-    const page = all.slice(start, start + this.pageSize);
+    const page = all.slice(start, start + Math.min(this.pageSize, Number(query.get("max-keys") ?? 1000)));
     const last = page.at(-1);
     const more = start + page.length < all.length;
     const rows = page.map((v) => {
@@ -92,7 +94,7 @@ export class FakeS3 {
     const url = new URL(req.url);
     const witness = url.hostname === "witness.invalid";
     const [, bucket, ...path] = url.pathname.split("/");
-    if (bucket !== (witness ? "history" : "log")) return error(404, "NoSuchBucket");
+    if (bucket !== (witness ? "history-staging" : "log-staging")) return error(404, "NoSuchBucket");
     const key = decodeURIComponent(path.join("/"));
     const query = url.searchParams;
     const versionId = query.get("versionId");
@@ -100,7 +102,7 @@ export class FakeS3 {
     const match = headers.get("if-match");
     const absent = headers.get("if-none-match");
     if (witness) {
-      if (this.unavailable) return error(503, "ServiceUnavailable");
+      if (this.unavailable || (this.failWrites && method === "PUT")) return error(503, "ServiceUnavailable");
       if (method === "PUT" && (match !== null || absent !== null)) {
         this.conditionalB2Writes++;
         return error(501, "NotImplemented");
@@ -125,7 +127,7 @@ export class FakeS3 {
     const body = method === "PUT" ? await req.text() : "";
     const current = this.r2.get(key);
     if (method === "GET") {
-      return current ? new Response(current.body, { headers: { etag: current.etag } }) : error(404, "NoSuchKey");
+      return current ? new Response(current.body, { headers: { etag: current.etag, "x-amz-meta-write-id": this.writeIds.get(key) ?? "" } }) : error(404, "NoSuchKey");
     }
     if ((absent === "*" && current) || (match !== null && current?.etag !== match)) return precondition();
     if (method === "DELETE") {
@@ -133,6 +135,7 @@ export class FakeS3 {
       return new Response(null, { status: 204 });
     }
     const etag = `"${sha256Hex(body)}"`;
+    this.writeIds.set(key, headers.get("x-amz-meta-write-id") ?? "");
     this.r2.set(key, { body, etag });
     return new Response(null, { headers: { etag } });
   };

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createStoresFromEnv, readStorageConfig } from "../../src/config/index.js";
 import {
-  canonicalJson, InMemoryWitnessStore, PreconditionFailedError, RecoveryFailClosedError, sha256Hex,
+  canonicalJson, InMemoryWitnessStore, PlaintextTestCipher, PreconditionFailedError, RecoveryFailClosedError, sha256Hex,
   TwoPhaseLedger,
 } from "../../src/ledger/wal.js";
 import { S3Client, StorageUnavailableError } from "../../src/storage/s3.js";
@@ -52,7 +52,8 @@ describe("B2 version history", () => {
     await witnessB.commitHead(head(2));
     expect(await witnessB.getHead()).toEqual(head(2));
     expect(fake.requests.filter((r) => r.method === "GET" && r.key === first).every((r) => r.versionId)).toBe(true);
-    fake.versions.at(-1)!.body = canonicalJson({ ...head(1), epoch: 7 });
+    fake.addVersion(first, canonicalJson({ ...head(1), epoch: 7 }));
+    fake.versions.push(fake.versions.shift()!);
     await expect(witnessB.getHead()).rejects.toThrow(/fork/);
     await expect(witnessB.commitHead(head(3))).rejects.toThrow(/fork/);
     expect(fake.conditionalB2Writes).toBe(0);
@@ -81,7 +82,7 @@ describe("B2 version history", () => {
         return res;
       },
     });
-    await expect(witnessB.getHead()).rejects.toThrow(/changed/);
+    await expect(witnessB.getHead()).rejects.toThrow(/delete marker/);
   });
 
   it("rejects a missing PUT receipt in an otherwise identical history", async () => {
@@ -130,47 +131,49 @@ describe("B2 version history", () => {
         return res;
       },
     });
-    await expect(witnessB.commitHead(head(1))).rejects.toBeInstanceOf(StorageUnavailableError);
     expect(await witnessB.commitHead(head(1))).toEqual(head(1));
-    expect(fake.versions).toHaveLength(1);
+    expect(await witnessB.commitHead(head(1))).toEqual(head(1));
+    expect(fake.versions).toHaveLength(3);
   });
 });
 
 describe("recovery", () => {
   it("checks each historical hash against Log A and rejects missing payloads", async () => {
     const { logA, witnessB, fake } = fakeStores();
-    const ledger = new TwoPhaseLedger(logA, witnessB);
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
     await ledger.recordRestriction(withdrawal);
     const prop = await ledger.proposeGrant({
       epoch: 1, op_id: "undo", op_type: "REINSTATE_COPY", payload: { copy_id: "copy" },
     });
     const first = fake.versions.at(-1)!;
     const saved = first.body;
+    first.id = "changed";
     first.body = canonicalJson({ ...JSON.parse(saved), head_hash: sha256Hex("different") });
     await expect(ledger.reconstruct()).rejects.toThrow(/mismatch at seq 1/);
+    first.id = "restored";
     first.body = saved;
     fake.r2.delete(prop.entry.payload_blob_key!);
     await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
   });
 
-  it("refuses to return partial state, then reconciles a validated tail in order", async () => {
+  it("replays unwitnessed restrictions, then reconciles a validated tail in order", async () => {
     const { logA, witnessB, fake, outage } = fakeStores();
     let clock = 0;
-    const ledger = new TwoPhaseLedger(logA, witnessB, { now: () => new Date(clock++) });
-    outage(true);
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher(), now: () => new Date(clock++) });
+    fake.failWrites = true;
     const pending = await ledger.recordRestriction(withdrawal);
     expect(pending.witnessed).toBe(false);
     await expect(ledger.proposeGrant({
       epoch: 1, op_id: "undo", op_type: "REINSTATE_COPY", payload: { copy_id: "copy" },
     })).rejects.toBeInstanceOf(StorageUnavailableError);
-    outage(false);
-    await expect(ledger.reconstruct()).rejects.toThrow(/tail/);
+    fake.failWrites = false;
+    expect((await ledger.reconstruct()).withdrawnCopies.has("copy")).toBe(true);
     await ledger.writeAtomicDecision({ op_id: "undo", decision: "ABORT", ref_seq: 2 });
     expect((await ledger.reconcilePendingDecisions(1)).drivenAborts).toEqual(["undo"]);
     expect((await ledger.reconstruct()).withdrawnCopies.has("copy")).toBe(true);
     expect(fake.versions).toHaveLength(3);
     fake.versions.shift();
-    await expect(ledger.reconstruct()).rejects.toThrow(/tail/);
+    expect((await ledger.reconstruct()).withdrawnCopies.has("copy")).toBe(true);
     fake.versions.pop();
     await expect(ledger.reconcilePendingDecisions(1)).rejects.toThrow(/gap/);
   });
@@ -178,7 +181,7 @@ describe("recovery", () => {
   it("uses the immutable Log A timestamp when retrying witnessEntry", async () => {
     const { logA, witnessB, fake } = fakeStores();
     let clock = 0;
-    const ledger = new TwoPhaseLedger(logA, witnessB, { now: () => new Date(clock++) });
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher(), now: () => new Date(clock++) });
     const { entry } = await ledger.recordRestriction(withdrawal);
     expect((await ledger.witnessEntry(entry)).updated_at).toBe(entry.ts);
     expect(fake.versions).toHaveLength(1);

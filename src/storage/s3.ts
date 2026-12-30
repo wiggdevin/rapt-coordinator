@@ -1,7 +1,9 @@
 import { AwsClient } from "aws4fetch";
 import { setTimeout as delay } from "node:timers/promises";
 import { PreconditionFailedError, RecoveryFailClosedError, sha256Hex } from "../ledger/wal.js";
-import { parsePage, type ListedObject } from "./listing.js";
+import { StorageUnavailableError } from "../ledger/errors.js";
+export { StorageUnavailableError };
+import { errorCode, parsePage, type ListedObject } from "./listing.js";
 
 export interface S3Options {
   endpoint: string;
@@ -10,6 +12,8 @@ export interface S3Options {
   accessKeyId: string;
   secretAccessKey: string;
   prefix?: string;
+  maxKeys?: number;
+  maxPages?: number;
 }
 
 export interface StorageRuntime {
@@ -22,8 +26,8 @@ export interface StorageRuntime {
 export class StorageAuthError extends RecoveryFailClosedError {
   override name = "StorageAuthError";
 }
-export class StorageUnavailableError extends RecoveryFailClosedError {
-  override name = "StorageUnavailableError";
+export class StorageResponseError extends RecoveryFailClosedError {
+  override name = "StorageResponseError";
 }
 export class UnsupportedConditionalError extends RecoveryFailClosedError {
   override name = "UnsupportedConditionalError";
@@ -42,10 +46,16 @@ export class S3Client {
   readonly #client: AwsClient;
   readonly #base: string;
   readonly #prefix: string;
+  readonly #maxPages: number;
+  readonly #maxKeys: number;
 
   constructor(config: S3Options, private readonly runtime: StorageRuntime = {}) {
     this.#prefix = config.prefix ?? "";
     validatePath(this.#prefix);
+    this.#maxKeys = config.maxKeys ?? 1000;
+    this.#maxPages = config.maxPages ?? 10000;
+    if (!Number.isInteger(this.#maxKeys) || this.#maxKeys < 1 || this.#maxKeys > 1000 ||
+        !Number.isSafeInteger(this.#maxPages) || this.#maxPages < 1) throw new StorageResponseError("Invalid page limits");
     try {
       const url = new URL(config.endpoint);
       if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" ||
@@ -65,11 +75,13 @@ export class S3Client {
     const fullKey = this.#prefix + (key ?? "");
     validatePath(fullKey);
     const conditional = !!(options.headers?.["If-Match"] || options.headers?.["If-None-Match"]);
-    const attempts = method === "GET" ? 3 : 1;
+    const attempts = method === "GET" || (method === "PUT" && !conditional) ? 3 : 1;
+    let retryAfter = 0;
     for (let attempt = 0; attempt < attempts; attempt++) {
       if (attempt) {
         const ms = Math.floor((this.runtime.random ?? Math.random)() * 100 * 2 ** (attempt - 1));
-        await (this.runtime.sleep ?? delay)(ms);
+        await (this.runtime.sleep ?? delay)(Math.max(retryAfter, ms));
+        retryAfter = 0;
       }
       let request: Request;
       try {
@@ -85,19 +97,27 @@ export class S3Client {
         throw new RecoveryFailClosedError("S3 request signing failed");
       }
       let response: Response;
-      let bytes: ArrayBuffer;
+      let bytes: Uint8Array;
       try {
         response = await (this.runtime.fetch ?? fetch)(request);
-        bytes = await response.arrayBuffer();
-      } catch {
+        bytes = await boundedBody(response);
+      } catch (error) {
+        if (error instanceof StorageResponseError) throw error;
         continue; // Never propagate provider errors, which may include the signed request.
       }
       const { status, headers } = response;
-      if (status === 412) throw new PreconditionFailedError("S3 precondition failed");
+      if (status === 412 || (status === 409 && errorCode(new TextDecoder().decode(bytes)) === "ObjectLockedByBucketPolicy")) throw new PreconditionFailedError("S3 precondition failed");
       if (status === 401 || status === 403) throw new StorageAuthError("S3 authorization failed");
       if (status === 501 && conditional) throw new UnsupportedConditionalError("S3 conditional operation unsupported");
-      if (status >= 500 || status === 429 || status === 408) continue;
-      if (status === 404 && options.allowMissing) return { status, headers, body: "" };
+      if (status >= 500 || status === 429 || status === 408) {
+        const wait = headers.get("retry-after");
+        if (wait) {
+          const ms = /^\d+$/.test(wait) ? Number(wait) * 1000 : Date.parse(wait) - (this.runtime.now?.() ?? new Date()).getTime();
+          retryAfter = Math.max(0, Math.min(ms || 0, 5000));
+        }
+        continue;
+      }
+      if (status === 404 && options.allowMissing && errorCode(new TextDecoder().decode(bytes)) === "NoSuchKey") return { status, headers, body: "" };
       if (status !== 200 && !(method === "DELETE" && status === 204)) {
         throw new RecoveryFailClosedError(`Unexpected S3 status ${status}`);
       }
@@ -111,12 +131,15 @@ export class S3Client {
     throw new StorageUnavailableError("S3 unavailable");
   }
 
-  async list(prefix: string, versions: boolean): Promise<ListedObject[]> {
+  async list(prefix: string, versions: boolean, startAfter?: string): Promise<ListedObject[]> {
     const fullPrefix = this.#prefix + prefix;
     const query: Query = versions ? { versions: "", prefix: fullPrefix } : { "list-type": "2", prefix: fullPrefix };
+    query["max-keys"] = String(this.#maxKeys);
+    if (startAfter) query["start-after"] = this.#prefix + startAfter;
     const seen = new Set<string>();
     const result: ListedObject[] = [];
     for (;;) {
+      if (seen.size >= this.#maxPages) throw new StorageResponseError("S3 listing page limit exceeded");
       const { body } = await this.request("GET", null, { query });
       const { items, next } = parsePage(body, versions);
       for (const item of items) {
@@ -129,5 +152,23 @@ export class S3Client {
       seen.add(cursor);
       Object.assign(query, next);
     }
+  }
+}
+
+async function boundedBody(response: Response): Promise<Uint8Array> {
+  const reader = response.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const limit = 16 * 1024 * 1024;
+  for (;;) {
+    if (size > limit || Number(response.headers.get("content-length")) > limit) {
+      void reader.cancel().catch(() => {});
+      throw new StorageResponseError("S3 response exceeds size limit");
+    }
+    const { value, done } = await reader.read();
+    if (done) return Buffer.concat(chunks, size);
+    size += value.byteLength;
+    chunks.push(value);
   }
 }

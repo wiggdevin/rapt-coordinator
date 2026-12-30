@@ -1,3 +1,4 @@
+import { fakeStores } from "./storage/fakes.js";
 import { describe, expect, it } from "vitest";
 import {
   IncompatibleShellError,
@@ -11,7 +12,7 @@ import {
   compareSemver,
 } from "../src/coordinator/vercel.js";
 import {
-  InMemoryObjectStore,
+  InMemoryObjectStore, PlaintextTestCipher,
   InMemoryWitnessStore,
   TwoPhaseLedger,
   sha256Hex,
@@ -97,11 +98,13 @@ class FakeVercelApiClient implements VercelApiClient {
   }
 }
 
-describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs", () => {
+describe.each([
+  { name: "memory", stores: () => ({ logA: new InMemoryObjectStore(), witnessB: new InMemoryWitnessStore() }) },
+  { name: "R2 + B2", stores: () => fakeStores() },
+])("SerializedShellCoordinator $name", ({ stores }) => {
   it("executes coordinated forward publication and auto-reverts shell on concurrent withdrawal", async () => {
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -160,9 +163,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
   });
 
   it("handles pre-PROPOSE vs post-PROPOSE ABORT accurately and refuses unwitnessed EPOCH_INCREMENT or failed rollback", async () => {
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -221,9 +223,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
   });
 
   it("blocks rollback even when primaryDbRecovered=true unless primaryPointerActivatedAndApprovalConsumed=true", async () => {
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -282,9 +283,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
     expect(compareSemver("1.0.0", "1.0.0-rc.1")).toBeGreaterThan(0);
     expect(compareSemver("2.0.0", "1.9.9")).toBeGreaterThan(0);
 
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
     const baseline = await vercel.getSettlementInfo("prj_rapt", "tok-old");
@@ -321,9 +321,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
   });
 
   it("aborts post-PROPOSE and rolls back shell if withdrawal occurs between PROPOSE and COMMIT", async () => {
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -397,9 +396,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
     expect(compareSemver("1.0.0-rc.10", "1.0.0-rc.2")).toBeGreaterThan(0);
     expect(compareSemver("1.0.0-1", "1.0.0-alpha")).toBeLessThan(0);
 
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 

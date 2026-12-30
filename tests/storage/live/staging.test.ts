@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { createStoresFromEnv, readStorageConfig, requiredStorageVariables } from "../../../src/config/index.js";
+import { B2WitnessStore, R2ObjectStore } from "../../../src/storage/index.js";
+import { readStorageConfig, requiredStorageVariables } from "../../../src/config/index.js";
 import { canonicalJson, PreconditionFailedError, sha256Hex } from "../../../src/ledger/wal.js";
 import { S3Client } from "../../../src/storage/s3.js";
 
@@ -12,12 +13,13 @@ const reason = process.env.RAPT_LIVE_STAGING !== "1"
 if (reason) console.info(`Skipping live storage tests — ${reason}`);
 
 function stagingRun() {
-  if (reason) throw new Error("Staging suite disabled");
+  if (reason || process.env.RAPT_ENVIRONMENT !== "staging") throw new Error("Staging suite disabled");
   const env = {
     ...process.env,
     RAPT_STORE_PREFIX: (process.env.RAPT_STORE_PREFIX ?? "") + `storage-drill/${randomUUID()}/`,
   };
-  return { ...createStoresFromEnv(env), ...readStorageConfig(env) };
+  const { r2, b2 } = readStorageConfig(env);
+  return { r2, b2, logA: new R2ObjectStore({ ...r2, maxKeys: 2 }), witnessB: new B2WitnessStore({ ...b2, maxKeys: 2 }) };
 }
 
 async function cleanup(client: S3Client, versions: boolean) {
@@ -41,7 +43,9 @@ describe.skipIf(!!reason)("opt-in staging storage", () => {
       await expect(logA.putIfMatch(key, "c", first.etag)).rejects.toBeInstanceOf(PreconditionFailedError);
       await expect(logA.deleteIfMatch(key, first.etag)).rejects.toBeInstanceOf(PreconditionFailedError);
       expect((await logA.get(key))?.body).toBe("b");
-      expect(await logA.list("locks/")).toEqual([key]);
+      await logA.putIfAbsent("locks/a", "a");
+      await logA.putIfAbsent("locks/b", "b");
+      expect(await logA.list("locks/")).toEqual(["locks/a", "locks/b", key]);
       await logA.deleteIfMatch(key, current.etag);
       expect(await logA.get(key)).toBeNull();
     } finally {

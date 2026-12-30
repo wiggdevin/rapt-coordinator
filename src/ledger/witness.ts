@@ -1,3 +1,4 @@
+import { StorageUnavailableError } from "./errors.js";
 import { WitnessHeadSchema, type WitnessHead } from "../contract/jan-v1-contract.js";
 import {
   canonicalJson, PreconditionFailedError, RecoveryFailClosedError, sha256Hex, type WitnessStore,
@@ -11,7 +12,7 @@ export interface WitnessVersion {
 
 function parseHead(value: unknown): WitnessHead {
   const parsed = WitnessHeadSchema.safeParse(value);
-  if (!parsed.success || !Number.isSafeInteger(parsed.data.seq) || parsed.data.seq < 1) {
+  if (!parsed.success || !Number.isSafeInteger(parsed.data.seq) || !Number.isSafeInteger(parsed.data.epoch) || !/^[a-f0-9]{64}$/i.test(parsed.data.head_hash) || parsed.data.seq < 1) {
     throw new RecoveryFailClosedError("Invalid Witness B record");
   }
   return parsed.data;
@@ -23,11 +24,12 @@ function fork(): never {
 
 /** Shared verification for append-only stores. Version order and wall time carry no authority. */
 export abstract class VersionedWitnessStore implements WitnessStore {
-  protected abstract readVersions(): Promise<WitnessVersion[]>;
+  private readonly proofs = new WeakSet<WitnessHead[]>();
+  protected abstract readVersions(onlySeq?: number): Promise<WitnessVersion[]>;
   protected abstract append(seq: number, body: string): Promise<string>;
 
   private async verify(written?: WitnessVersion): Promise<WitnessHead[]> {
-    const versions = await this.readVersions();
+    const versions = await this.readVersions(written?.seq);
     const records = new Map<number, { hash: string; body: string }>();
     let found = false;
     for (const { seq, id, body } of versions) {
@@ -42,7 +44,8 @@ export abstract class VersionedWitnessStore implements WitnessStore {
     }
     if (written && !found) throw new RecoveryFailClosedError("Witness B write not visible");
     const history: WitnessHead[] = [];
-    for (let seq = 1; seq <= records.size; seq++) {
+    for (let i = 1; i <= records.size; i++) {
+      const seq = written?.seq ?? i;
       const version = records.get(seq);
       if (!version) throw new RecoveryFailClosedError("Witness B gap");
       const { body } = version;
@@ -61,18 +64,21 @@ export abstract class VersionedWitnessStore implements WitnessStore {
   }
 
   async getHistory() {
-    return this.verify();
+    const history = await this.verify();
+    history.forEach(Object.freeze);
+    this.proofs.add(Object.freeze(history) as WitnessHead[]);
+    return history;
   }
 
   async getHead() {
     return (await this.getHistory()).at(-1) ?? null;
   }
 
-  async commitHead(next: WitnessHead) {
+  async commitHead(next: WitnessHead, proof?: WitnessHead[]) {
     const record = parseHead(next);
     const { seq } = record;
     const body = canonicalJson(record);
-    const head = await this.getHead();
+    const head = proof && this.proofs.delete(proof) ? proof.at(-1) : await this.getHead();
     const current = head?.seq ?? 0;
     if (seq < current) throw new PreconditionFailedError("Witness B sequence regression");
     if (seq > current + 1) throw new RecoveryFailClosedError("Witness B gap");
@@ -80,9 +86,17 @@ export abstract class VersionedWitnessStore implements WitnessStore {
       if (canonicalJson(head) !== body) fork();
       return head;
     }
-    const id = await this.append(seq, body);
-    const verified = await this.verify({ seq, id, body });
-    return verified[seq - 1]!;
+    let id: string;
+    try {
+      id = await this.append(seq, body);
+    } catch (error) {
+      if (!(error instanceof StorageUnavailableError)) throw error;
+      const observed = (await this.getHistory())[seq - 1];
+      if (!observed) throw error;
+      if (canonicalJson(observed) !== body) fork();
+      return observed;
+    }
+    return (await this.verify({ seq, id, body }))[0]!;
   }
 }
 
@@ -90,13 +104,13 @@ export class InMemoryWitnessStore extends VersionedWitnessStore {
   private readonly versions: WitnessVersion[] = [];
   public unavailable = false;
 
-  protected async readVersions() {
-    if (this.unavailable) throw new RecoveryFailClosedError("Witness B unavailable");
-    return this.versions.slice();
+  protected async readVersions(onlySeq?: number) {
+    if (this.unavailable) throw new StorageUnavailableError("Witness B unavailable");
+    return this.versions.filter((v) => !onlySeq || v.seq === onlySeq);
   }
 
   protected async append(seq: number, body: string) {
-    if (this.unavailable) throw new RecoveryFailClosedError("Witness B unavailable");
+    if (this.unavailable) throw new StorageUnavailableError("Witness B unavailable");
     const id = String(this.versions.length + 1);
     this.versions.push({ seq, id, body });
     return id;
