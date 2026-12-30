@@ -1,3 +1,4 @@
+import { fakeStores } from "./storage/fakes.js";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
@@ -10,10 +11,22 @@ import {
   sha256Hex,
 } from "../src/ledger/wal.js";
 
-describe("TwoPhaseLedger — Hardened Astra 6.3 Proofs", () => {
+function memoryStores() {
+  const logA = new InMemoryObjectStore();
+  const witnessB = new InMemoryWitnessStore();
+  return {
+    logA, witnessB,
+    outage: (enabled: boolean) => { witnessB.unavailable = enabled; },
+    remove: (key: string) => logA._chaosDelete(key),
+  };
+}
+
+describe.each([
+  { name: "memory", stores: memoryStores },
+  { name: "R2 + B2", stores: () => fakeStores("drill/") },
+])("TwoPhaseLedger — $name", ({ stores }) => {
   it("prevents aborted reinstatement resurrection under advancing witness (100 WITHDRAW X -> 101 PROPOSE+ABORT REINSTATE X -> 102 WITHDRAW Y)", async () => {
-    const logA = new InMemoryObjectStore();
-    const witnessB = new InMemoryWitnessStore();
+    const { logA, witnessB } = stores();
     const pendingHookCalls: string[] = [];
     const ledger = new TwoPhaseLedger(logA, witnessB, {
       cipher: new AesGcmPayloadCipher(randomBytes(32)),
@@ -70,8 +83,7 @@ describe("TwoPhaseLedger — Hardened Astra 6.3 Proofs", () => {
   });
 
   it("enforces mutually exclusive atomic decisions/<op_id>.json and repairs orphaned decisions", async () => {
-    const logA = new InMemoryObjectStore();
-    const witnessB = new InMemoryWitnessStore();
+    const { logA, witnessB } = stores();
     const ledger = new TwoPhaseLedger(logA, witnessB);
 
     // Pre-PROPOSE ABORT using ref_intent_id
@@ -120,8 +132,7 @@ describe("TwoPhaseLedger — Hardened Astra 6.3 Proofs", () => {
   });
 
   it("writes and hydrates from encrypted Baseline Checkpoint + post-checkpoint batches/mappings/pointers", async () => {
-    const logA = new InMemoryObjectStore();
-    const witnessB = new InMemoryWitnessStore();
+    const { logA, witnessB } = stores();
     const cipher = new AesGcmPayloadCipher(randomBytes(32));
     const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
 
@@ -159,8 +170,7 @@ describe("TwoPhaseLedger — Hardened Astra 6.3 Proofs", () => {
   });
 
   it("rejects invalid restriction payloads and fails closed on truncated Log A or unreachable Witness B", async () => {
-    const logA = new InMemoryObjectStore();
-    const witnessB = new InMemoryWitnessStore();
+    const { logA, witnessB, outage, remove } = stores();
     const ledger = new TwoPhaseLedger(logA, witnessB);
 
     await expect(
@@ -186,17 +196,16 @@ describe("TwoPhaseLedger — Hardened Astra 6.3 Proofs", () => {
     });
     await ledger.commitGrant({ epoch: 1, op_id: "op-ptr-fail", ref_seq: prop.entry.seq });
 
-    witnessB.unavailable = true;
+    outage(true);
     await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
-    witnessB.unavailable = false;
+    outage(false);
 
-    logA._chaosDelete("log/seq-000000000002.json");
+    remove("log/seq-000000000002.json");
     await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
   });
 
   it("prevents concurrent reconcilers from appending duplicate COMMITs and rejects duplicate sequenced decisions", async () => {
-    const logA = new InMemoryObjectStore();
-    const witnessB = new InMemoryWitnessStore();
+    const { logA, witnessB } = stores();
     const ledger = new TwoPhaseLedger(logA, witnessB);
 
     const prop = await ledger.proposeGrant({
@@ -232,8 +241,7 @@ describe("TwoPhaseLedger — Hardened Astra 6.3 Proofs", () => {
   });
 
   it("prevents a stale REINSTATE_EDITION proposed before a newer withdrawal from undoing that withdrawal", async () => {
-    const logA = new InMemoryObjectStore();
-    const witnessB = new InMemoryWitnessStore();
+    const { logA, witnessB } = stores();
     const ledger = new TwoPhaseLedger(logA, witnessB);
 
     // seq 1: initial withdrawal

@@ -10,7 +10,6 @@ import {
   RestrictingOpType,
   RestrictingOpTypeSchema,
   WitnessHead,
-  WitnessHeadSchema,
 } from "../contract/jan-v1-contract.js";
 
 export class PreconditionFailedError extends Error {
@@ -42,6 +41,7 @@ export interface ConditionalObjectStore {
 }
 
 export interface WitnessStore {
+  getHistory(): Promise<WitnessHead[]>;
   getHead(): Promise<WitnessHead | null>;
   commitHead(head: WitnessHead): Promise<WitnessHead>;
 }
@@ -139,29 +139,7 @@ export class InMemoryObjectStore implements ConditionalObjectStore {
   }
 }
 
-export class InMemoryWitnessStore implements WitnessStore {
-  private head: WitnessHead | null = null;
-  public unavailable = false;
-
-  async getHead(): Promise<WitnessHead | null> {
-    if (this.unavailable) {
-      throw new Error("Witness B unavailable");
-    }
-    return this.head;
-  }
-
-  async commitHead(next: WitnessHead): Promise<WitnessHead> {
-    if (this.unavailable) {
-      throw new Error("Witness B unavailable");
-    }
-    const parsed = WitnessHeadSchema.parse(next);
-    if (this.head && parsed.seq < this.head.seq) {
-      throw new PreconditionFailedError(`Witness B sequence regression: ${parsed.seq} < ${this.head.seq}`);
-    }
-    this.head = parsed;
-    return parsed;
-  }
-}
+export { InMemoryWitnessStore } from "./witness.js";
 
 export function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
@@ -320,7 +298,7 @@ export class TwoPhaseLedger {
       epoch: entry.epoch,
       seq: entry.seq,
       head_hash: entry.entry_hash,
-      updated_at: this.now().toISOString(),
+      updated_at: entry.ts,
     });
   }
 
@@ -573,43 +551,30 @@ export class TwoPhaseLedger {
     }
 
     try {
-      const decKeys = await this.logA.list("decisions/");
-      for (const dk of decKeys) {
-        const obj = await this.logA.get(dk);
-        if (!obj) continue;
-        const dec = DecisionMutexSchema.parse(JSON.parse(obj.body));
-        const decHash = sha256Hex(obj.body);
-        const existingSeq = await this.findSequencedDecisionForOp(dec.op_id);
-        if (!existingSeq) {
-          const latest = await this.getLatestLogAEntry();
-          const epoch = Math.max(currentEpoch, latest?.epoch ?? 0);
-          const appended = await this.appendLogA({
-            epoch,
-            kind: dec.decision,
-            op_id: dec.op_id,
-            ref_seq: dec.ref_seq,
-            ref_intent_id: dec.ref_intent_id,
-            decision_hash: decHash,
-          });
-          await this.witnessEntry(appended);
-          if (dec.decision === "COMMIT") drivenCommits.push(dec.op_id);
-          else drivenAborts.push(dec.op_id);
+      const initial = await this.readLedger(true);
+      for (const dec of initial.state.orphanedDecisions.values()) {
+        const stored = await this.getDecision(dec.op_id);
+        if (!stored || canonicalJson(stored.record) !== canonicalJson(dec)) {
+          throw new RecoveryFailClosedError("Orphaned decision changed during reconciliation");
         }
+        const latest = await this.getLatestLogAEntry();
+        await this.appendLogA({
+          epoch: Math.max(currentEpoch, latest?.epoch ?? 0),
+          kind: dec.decision,
+          op_id: dec.op_id,
+          ref_seq: dec.ref_seq,
+          ref_intent_id: dec.ref_intent_id,
+          decision_hash: stored.hash,
+        });
       }
 
-      // 2. Drive any sequenced COMMIT or ABORT beyond Witness B head forward to Witness B
-      const witness = await this.witnessB.getHead();
-      const witnessedSeq = witness?.seq ?? 0;
-      const logKeys = await this.logA.list("log/seq-");
-      for (const lk of logKeys) {
-        const obj = await this.logA.get(lk);
-        if (!obj) continue;
-        const entry = LogAEntrySchema.parse(JSON.parse(obj.body));
-        if (entry.seq > witnessedSeq && (entry.kind === "COMMIT" || entry.kind === "ABORT")) {
-          await this.witnessEntry(entry);
-          if (entry.kind === "COMMIT" && !drivenCommits.includes(entry.op_id)) drivenCommits.push(entry.op_id);
-          if (entry.kind === "ABORT" && !drivenAborts.includes(entry.op_id)) drivenAborts.push(entry.op_id);
-        }
+      // Verify the complete tail before extending B. A missing RESTRICT or PROPOSE
+      // cannot be skipped to reach a later decision.
+      const { entries, state } = initial.state.orphanedDecisions.size ? await this.readLedger(true) : initial;
+      for (const entry of entries.slice(state.witnessedSeq)) {
+        await this.witnessEntry(entry);
+        if (entry.kind === "COMMIT") drivenCommits.push(entry.op_id);
+        if (entry.kind === "ABORT") drivenAborts.push(entry.op_id);
       }
     } finally {
       if (reconLockEtag) {
@@ -624,13 +589,16 @@ export class TwoPhaseLedger {
    * Fail-closed deterministic ledger reconstruction from Baseline Checkpoint + Log A + Witness B + decisions/*.json.
    */
   async reconstruct(): Promise<ReconstructedLedgerState> {
-    let witness: WitnessHead | null;
     try {
-      witness = await this.witnessB.getHead();
-    } catch (err) {
-      throw new RecoveryFailClosedError(`Witness B unreachable: ${(err as Error).message}`);
+      return (await this.readLedger(false)).state;
+    } catch (error) {
+      if (error instanceof RecoveryFailClosedError) throw error;
+      throw new RecoveryFailClosedError("Ledger reconstruction failed");
     }
+  }
 
+  private async readLedger(allowPendingTail: boolean) {
+    const history = await this.witnessB.getHistory();
     const keys = await this.logA.list("log/seq-");
     const entries: LogAEntry[] = [];
     let expectedPrevHash = GENESIS_HASH;
@@ -643,7 +611,7 @@ export class TwoPhaseLedger {
         throw new RecoveryFailClosedError(`Missing Log A entry object: ${k}`);
       }
       const entry = LogAEntrySchema.parse(JSON.parse(obj.body));
-      if (entry.seq !== expectedSeq) {
+      if (entry.seq !== expectedSeq || k !== entryKey(expectedSeq)) {
         throw new RecoveryFailClosedError(`Sequence gap in Log A: expected ${expectedSeq}, found ${entry.seq}`);
       }
       if (entry.prev_hash !== expectedPrevHash) {
@@ -663,17 +631,16 @@ export class TwoPhaseLedger {
     }
 
     const logASeq = entries.length;
-    const witnessedSeq = witness?.seq ?? 0;
-
-    if (witnessedSeq > logASeq) {
-      throw new RecoveryFailClosedError(
-        `Log A truncated behind Witness B: witness seq ${witnessedSeq} > Log A seq ${logASeq}`,
-      );
+    const witnessedSeq = history.length;
+    if (witnessedSeq > logASeq) throw new RecoveryFailClosedError("Log A truncated behind Witness B");
+    if (!allowPendingTail && witnessedSeq < logASeq) {
+      throw new RecoveryFailClosedError("Unverified Log A tail beyond Witness B");
     }
-    if (witness && witnessedSeq > 0) {
-      const witnessedEntry = entries[witnessedSeq - 1];
-      if (!witnessedEntry || witnessedEntry.entry_hash !== witness.head_hash) {
-        throw new RecoveryFailClosedError(`Witness B head_hash mismatch at seq ${witnessedSeq}`);
+    for (const [index, record] of history.entries()) {
+      const entry = entries[index]!;
+      if (record.seq !== entry.seq || record.epoch !== entry.epoch ||
+          record.head_hash !== entry.entry_hash || record.updated_at !== entry.ts) {
+        throw new RecoveryFailClosedError(`Witness B mismatch at seq ${entry.seq}`);
       }
     }
 
@@ -682,8 +649,9 @@ export class TwoPhaseLedger {
     const decKeys = await this.logA.list("decisions/");
     for (const dk of decKeys) {
       const obj = await this.logA.get(dk);
-      if (!obj) continue;
+      if (!obj) throw new RecoveryFailClosedError("Missing decision object");
       const record = DecisionMutexSchema.parse(JSON.parse(obj.body));
+      if (dk !== decisionKey(record.op_id)) throw new RecoveryFailClosedError("Decision key mismatch");
       decisionMap.set(record.op_id, { record, hash: sha256Hex(obj.body) });
     }
 
@@ -868,6 +836,6 @@ export class TwoPhaseLedger {
       }
     }
 
-    return state;
+    return { state, entries };
   }
 }

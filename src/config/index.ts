@@ -1,0 +1,48 @@
+import { AesGcmPayloadCipher, RecoveryFailClosedError } from "../ledger/wal.js";
+import { B2WitnessStore, R2ObjectStore, type S3Options, type StorageRuntime } from "../storage/index.js";
+import { validatePath } from "../storage/s3.js";
+
+export const requiredStorageVariables = [
+  "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY",
+  "WAL_AES_GCM_KEY_HEX", "CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_WAL", "WITNESS_B_ENDPOINT",
+  "WITNESS_B_BUCKET", "WITNESS_B_REGION",
+] as const;
+
+type RequiredVariable = typeof requiredStorageVariables[number];
+export type StorageEnvironment = Partial<Record<RequiredVariable | "RAPT_STORE_PREFIX", string>>;
+
+export function readStorageConfig(env: StorageEnvironment = process.env) {
+  function required(name: RequiredVariable): string {
+    const value = env[name];
+    if (!value?.trim()) throw new RecoveryFailClosedError(`Missing ${name}`);
+    return value;
+  }
+  for (const name of requiredStorageVariables) required(name);
+  const key = required("WAL_AES_GCM_KEY_HEX");
+  if (!/^[0-9a-f]{64}$/i.test(key)) throw new RecoveryFailClosedError("Invalid WAL_AES_GCM_KEY_HEX");
+  const account = required("CLOUDFLARE_ACCOUNT_ID");
+  if (!/^[a-z0-9-]+$/i.test(account)) throw new RecoveryFailClosedError("Invalid CLOUDFLARE_ACCOUNT_ID");
+  const prefix = env.RAPT_STORE_PREFIX ?? "";
+  try {
+    validatePath(prefix);
+  } catch {
+    throw new RecoveryFailClosedError("Invalid RAPT_STORE_PREFIX");
+  }
+  const endpoint = required("WITNESS_B_ENDPOINT");
+  if (!/^https:\/\/[a-z0-9.-]+\/?$/i.test(endpoint)) throw new RecoveryFailClosedError("Invalid WITNESS_B_ENDPOINT");
+  const r2: S3Options = {
+    endpoint: `https://${account}.r2.cloudflarestorage.com`, region: "auto",
+    bucket: required("R2_BUCKET_WAL"), prefix,
+    accessKeyId: required("R2_ACCESS_KEY_ID"), secretAccessKey: required("R2_SECRET_ACCESS_KEY"),
+  };
+  const b2: S3Options = {
+    endpoint, region: required("WITNESS_B_REGION"), bucket: required("WITNESS_B_BUCKET"), prefix,
+    accessKeyId: required("WITNESS_B_ACCESS_KEY_ID"), secretAccessKey: required("WITNESS_B_SECRET_ACCESS_KEY"),
+  };
+  return { r2, b2, cipher: new AesGcmPayloadCipher(Buffer.from(key, "hex")) };
+}
+
+export function createStoresFromEnv(env: StorageEnvironment = process.env, runtime?: StorageRuntime) {
+  const { r2, b2, cipher } = readStorageConfig(env);
+  return { logA: new R2ObjectStore(r2, runtime), witnessB: new B2WitnessStore(b2, runtime), cipher };
+}
