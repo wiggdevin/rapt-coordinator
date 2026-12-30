@@ -19,14 +19,17 @@ export interface ProdigiAdapterConfig {
   apiKey: string;
   webhookSecret?: string;
   sandbox?: boolean;
+  /** Explicit API base URL override; falls back to process.env.PRODIGI_BASE_URL, then v4.0 default. */
+  baseUrl?: string;
   fetchImpl?: typeof fetch;
   deletionDispatcher?: ProdigiDeletionDispatch;
 }
 
 /**
- * Prodigi Print API v5 Adapter (per Astra 6.3 Print Decision).
- * Uses v5.0 endpoints, includes required assets on quotes, divides item total by copies for unit cost,
- * validates cancel `outcome`, and requires an explicit live deletion dispatcher (no silent stub!).
+ * Prodigi Print API v4.0 Adapter (live verified HTTP 200 on sandbox + production).
+ * Honors explicit `baseUrl` or `PRODIGI_BASE_URL`, includes required assets on quotes,
+ * divides item total by copies for unit cost, validates cancel `outcome`, and requires
+ * an explicit live deletion dispatcher (no silent stub!).
  */
 export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   readonly vendor = "prodigi" as const;
@@ -34,9 +37,11 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   private readonly fetchImpl: typeof fetch;
 
   constructor(private readonly config: ProdigiAdapterConfig) {
-    this.baseUrl = config.sandbox
-      ? "https://api.sandbox.prodigi.com/v5.0"
-      : "https://api.prodigi.com/v5.0";
+    const rawBase =
+      config.baseUrl?.trim() ||
+      process.env.PRODIGI_BASE_URL?.trim() ||
+      (config.sandbox ? "https://api.sandbox.prodigi.com/v4.0" : "https://api.prodigi.com/v4.0");
+    this.baseUrl = rawBase.replace(/\/+$/, "");
     this.fetchImpl = config.fetchImpl ?? fetch;
   }
 
@@ -71,7 +76,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
       }),
     });
     if (!res.ok) {
-      throw new Error(`Prodigi v5 quote failed (${res.status})`);
+      throw new Error(`Prodigi quote failed (${res.status})`);
     }
     const data = (await res.json()) as {
       quotes?: Array<{
@@ -85,7 +90,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     const totalItemsCents = Math.round(Number.parseFloat(first?.costSummary?.items?.amount ?? "0") * 100);
     const shipCents = Math.round(Number.parseFloat(first?.costSummary?.shipping?.amount ?? "0") * 100);
     if (totalItemsCents <= 0) {
-      throw new Error("Prodigi v5 quote returned invalid item cost");
+      throw new Error("Prodigi quote returned invalid item cost");
     }
     return {
       vendor: "prodigi",
@@ -137,11 +142,11 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
       }),
     });
     if (!res.ok) {
-      throw new Error(`Prodigi v5 submit failed (${res.status})`);
+      throw new Error(`Prodigi submit failed (${res.status})`);
     }
     const data = (await res.json()) as { order?: { id?: string } };
     if (!data.order?.id) {
-      throw new Error("Prodigi v5 response missing order.id");
+      throw new Error("Prodigi response missing order.id");
     }
     return {
       vendor: "prodigi",
@@ -157,7 +162,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
       { method: "GET", headers: this.headers() },
     );
     if (!res.ok) {
-      throw new Error(`Prodigi v5 lookup failed (${res.status})`);
+      throw new Error(`Prodigi lookup failed (${res.status})`);
     }
     const data = (await res.json()) as {
       orders?: Array<{ id?: string; merchantReference?: string; status?: { stage?: string } }>;

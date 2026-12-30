@@ -1,10 +1,21 @@
 import { createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { sha256Hex } from "../src/ledger/wal.js";
 import { PRODIGI_SKU_US_BLANK_ENVELOPE, ProdigiFulfillmentAdapter } from "../src/print/prodigi.js";
 
-describe("ProdigiFulfillmentAdapter v5", () => {
-  it("uses v5.0 endpoints, includes required assets on quote, divides unit cost by copies, checks cancel outcome, and dispatches deletion", async () => {
+describe("ProdigiFulfillmentAdapter v4.0", () => {
+  let savedProdigiBaseUrl: string | undefined;
+
+  beforeEach(() => {
+    savedProdigiBaseUrl = process.env.PRODIGI_BASE_URL;
+    delete process.env.PRODIGI_BASE_URL;
+  });
+
+  afterEach(() => {
+    if (savedProdigiBaseUrl === undefined) delete process.env.PRODIGI_BASE_URL;
+    else process.env.PRODIGI_BASE_URL = savedProdigiBaseUrl;
+  });
+  it("uses v4.0 endpoints by default, includes required assets on quote, divides unit cost by copies, checks cancel outcome, and dispatches deletion", async () => {
     const seenUrls: string[] = [];
     const dispatchedTickets: string[] = [];
 
@@ -54,7 +65,7 @@ describe("ProdigiFulfillmentAdapter v5", () => {
       },
     });
     expect(q.unitCostCents).toBe(200); // $6.00 / 3 copies = $2.00 unit!
-    expect(seenUrls[0]).toContain("/v5.0/quotes");
+    expect(seenUrls[0]).toBe("https://api.sandbox.prodigi.com/v4.0/quotes");
 
     const cancelRes = await adapter.cancel("ord_prodigi_v5");
     expect(cancelRes.cancelled).toBe(false); // HTTP 200 NotCancellable MUST NOT return cancelled: true!
@@ -87,5 +98,37 @@ describe("ProdigiFulfillmentAdapter v5", () => {
   it("throws on requestDeletion if no live deletionDispatcher is configured (no silent stub)", async () => {
     const adapter = new ProdigiFulfillmentAdapter({ apiKey: "test", sandbox: true });
     await expect(adapter.requestDeletion("ord_1")).rejects.toThrow(/deletionDispatcher/);
+  });
+
+  it("honors explicit baseUrl and PRODIGI_BASE_URL env override and defaults live to api.prodigi.com/v4.0", async () => {
+    const seen: string[] = [];
+    const fakeFetch = (async (url: string | URL | Request) => {
+      seen.push(String(url));
+      return new Response(JSON.stringify({ orders: [] }), { status: 200 });
+    }) as typeof fetch;
+
+    const prevEnv = process.env.PRODIGI_BASE_URL;
+    try {
+      delete process.env.PRODIGI_BASE_URL;
+      const liveDefault = new ProdigiFulfillmentAdapter({ apiKey: "live-k", fetchImpl: fakeFetch });
+      await liveDefault.lookup("ord-1");
+      expect(seen.at(-1)).toBe("https://api.prodigi.com/v4.0/orders?merchantReferences=ord-1");
+
+      process.env.PRODIGI_BASE_URL = "https://custom.prodigi.example/v4.0/";
+      const fromEnv = new ProdigiFulfillmentAdapter({ apiKey: "env-k", sandbox: true, fetchImpl: fakeFetch });
+      await fromEnv.lookup("ord-2");
+      expect(seen.at(-1)).toBe("https://custom.prodigi.example/v4.0/orders?merchantReferences=ord-2");
+
+      const explicit = new ProdigiFulfillmentAdapter({
+        apiKey: "exp-k",
+        baseUrl: "https://override.prodigi.example/v4.0///",
+        fetchImpl: fakeFetch,
+      });
+      await explicit.lookup("ord-3");
+      expect(seen.at(-1)).toBe("https://override.prodigi.example/v4.0/orders?merchantReferences=ord-3");
+    } finally {
+      if (prevEnv === undefined) delete process.env.PRODIGI_BASE_URL;
+      else process.env.PRODIGI_BASE_URL = prevEnv;
+    }
   });
 });
