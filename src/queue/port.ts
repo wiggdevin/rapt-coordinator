@@ -24,15 +24,26 @@ export interface QueuePort {
   /** False means a matching job already exists. */
   enqueue(task: PrintTask): Promise<boolean>;
   schedule(task: PrintTask, at: Date): Promise<boolean>;
-  /** Only pending jobs can be withdrawn. Use print.cancel for a vendor order. */
+  /** Only never-started jobs can be withdrawn. Use print.cancel for a vendor order. */
   cancel(task: PrintTask): Promise<boolean>;
   stats(): Promise<QueueStats>;
 }
 
+export interface PrintAttempt {
+  replay: boolean;
+  beforeRequest(): Promise<void>;
+}
+
 /** Return the next poll time to continue reconciliation without an acknowledgement gap. */
-export type PrintHandler = (task: PrintTask, key: string, signal: AbortSignal) => Promise<void | Date>;
+export type PrintHandler = (task: PrintTask, key: string, signal: AbortSignal, attempt: PrintAttempt) => Promise<void | Date>;
 
 export function printKey(task: PrintTask): string {
-  const { orderId, generation, type } = PrintTaskSchema.parse(task);
+  const parsed = PrintTaskSchema.safeParse(task);
+  if (!parsed.success) throw new Error("Invalid print task");
+  const { orderId, generation, type } = parsed.data;
   return createHash("sha256").update(JSON.stringify([orderId, generation, type])).digest("hex");
 }
+
+export const priority = {
+  "print.reconcile": 0, "print.submit": 1, "print.vendor-deletion": 2, "print.cancel": 3,
+} as const;

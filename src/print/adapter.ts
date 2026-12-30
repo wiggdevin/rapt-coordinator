@@ -1,3 +1,4 @@
+import type { PrintRequest } from "./http.js";
 import { PrintEvent, PrintJob } from "../contract/jan-v1-contract.js";
 
 export interface PrintQuote {
@@ -9,7 +10,17 @@ export interface PrintQuote {
   estimatedDispatchDays: number;
 }
 
+export interface Shipment {
+  id?: string;
+  status: "Processing" | "Shipped";
+  trackingNumber?: string;
+  trackingUrl?: string;
+  carrier?: string;
+}
+
 export interface PrintOrderResult {
+  attention?: "on_hold" | "vendor_issues" | "unknown_status";
+  shipments?: Shipment[];
   vendor: "prodigi" | "truesense" | "cardly";
   vendorOrderId: string;
   clientOrderId: string;
@@ -33,10 +44,10 @@ export interface PrintVendorDeletionResult {
 export interface PrintFulfillmentAdapter {
   readonly vendor: "prodigi" | "truesense" | "cardly";
   quote(job: PrintJob): Promise<PrintQuote>;
-  submit(job: PrintJob, idempotencyKey: string): Promise<PrintOrderResult>;
-  lookup(clientOrderId: string): Promise<PrintOrderResult | null>;
-  lookupByVendorId?(vendorOrderId: string, clientOrderId: string): Promise<PrintOrderResult | null>;
-  cancel(vendorOrderId: string): Promise<PrintCancelResult>;
-  verifyWebhook(rawBody: string, callbackToken: string | null): Promise<PrintEvent>;
+  submit(job: PrintJob, idempotencyKey: string, context?: PrintRequest): Promise<PrintOrderResult>;
+  lookup(clientOrderId: string, context?: PrintRequest): Promise<PrintOrderResult | null>;
+  lookupByVendorId?(vendorOrderId: string, clientOrderId: string, context?: PrintRequest): Promise<PrintOrderResult | null>;
+  cancel(vendorOrderId: string, context?: PrintRequest): Promise<PrintCancelResult>;
+  verifyWebhook(rawBody: string, callbackToken: string | null): Promise<PrintEvent & Pick<PrintOrderResult, "shipments" | "attention">>;
   requestDeletion(vendorOrderId: string): Promise<PrintVendorDeletionResult>;
 }

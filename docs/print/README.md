@@ -1,140 +1,209 @@
 # Print worker integration
 
-Use Node 22.12+ and a session Postgres connection. The worker uses
-`DATABASE_DIRECT_URL`, then `DATABASE_URL`. Keep both out of logs. A transaction
-pooler is unsuitable. The role must own the worker schema and be able to
-install pg-boss. Use the same schema, limits and adapter configuration on all
-replicas. Queue settings such as expiry and retries apply at queue creation.
+Use Node 22.12+ and a direct Postgres session. Production requires
+`DATABASE_DIRECT_URL`. Elsewhere it takes precedence over `DATABASE_URL`.
+Known transaction pooler hints are rejected. Never log either value. Use a
+dedicated schema and identical limits on all replicas. The role needs schema
+creation and pg-boss DDL rights.
 
 ## Private order service
 
-Import the port types from `src/queue/port.ts` without loading pg-boss. The
-barrels are `src/queue/index.ts` and `src/print/index.ts`. The host owns the
-package exports, private order store, signal handling and HTTP endpoint.
+Use `src/queue/port.ts` for the lightweight producer API. The implementation
+barrels are `src/queue/index.ts` and `src/print/index.ts`. The host owns
+package exports, HTTP endpoints, the private store and process signals.
 
-1. Generate an opaque order ID and positive generation. Use a distinct
-   `client_order_id` per generation. Pin the SKU, vendor, artwork and recipient
-   in the private service. Use `defaultProdigiSku()` when constructing the
-   required SKU. Store the trigger in the same transaction as the order
-   change using a durable outbox. Acknowledge it only after enqueue succeeds
-   or reports an existing job. Reuse the pinned vendor on every replay.
-2. Construct `new PrintRouter(new ProdigiFulfillmentAdapter(), optionalCardly)`.
-   Call `router.quote(job)` and `router.route(job)` before payment. Enqueue
-   only `{orderId, generation, vendor, type}`. Types are `print.submit`,
-   `print.reconcile`, `print.cancel` and `print.vendor-deletion`. Never put
-   artwork URLs, credentials, callback URLs or recipient fields in task data.
-3. Implement `PrintStore` with durable idempotent writes keyed by order and
-   generation. `loadForSubmission` must enforce payment, generation and
-   deletion fences and mint any short-lived asset access. `order` must still
-   return the pinned external reference during deletion. `recordOrder`
-   must reject vendor or reference changes, stale generations and regressions
-   from terminal states. `recordCancellation` must persist the result and
-   mark confirmed cancellations terminal. Escalate refusals and uncertain
-   outcomes for reconciliation. Never silently resubmit with a different key.
-4. Run the following in a long-lived worker. On termination stop accepting
-   triggers and await `queue.stop()` before exiting.
+1. Assign an opaque order ID, positive generation and unique immutable
+   `client_order_id` per generation. Pin the artwork digest, SKU, recipient
+   and vendor. Use `defaultProdigiSku()` to populate the required SKU. Call
+   `router.route(job)` and `router.quote(job)` before payment.
+2. Persist a trigger in the same transaction as the order change using a
+   durable outbox. Acknowledge only after enqueue succeeds or reports an
+   existing job. Never put customer fields, credentials, media or callback
+   URLs in queue payloads. Keep the old generation's opaque identifiers
+   available until cleanup finishes.
+3. Run the worker in a long-lived process. On termination stop accepting new
+   requests and await `queue.stop()`. Redeliver unresolved outbox records.
 
 ```ts
 const queue = await PostgresPrintQueue.open({ onError: reportSanitizedError });
+const primary = new ProdigiFulfillmentAdapter({
+  callbackBinding: readLocalProdigiBinding,
+  claimCallback: id => queue.claimCallback(id),
+  deletionDispatcher,
+});
+const router = new PrintRouter(primary, optionalCardly);
 await queue.work(printHandler(router, store, queue));
 ```
 
-`enqueue(task)` and `schedule(task, date)` return booleans. False means the
-logical job already exists. `cancel(task)` only withdraws pending work.
-Enqueue `print.cancel` for an existing vendor order. The submit handler
-schedules hourly reconciliation until shipment or another terminal state.
-Supply a fourth argument in milliseconds to change the polling interval.
-A repeat poll is acknowledged and scheduled in one Postgres transaction.
-`MemoryPrintQueue.runDue(handler, now)` runs one test pass without timers.
+### Store contract
+
+All methods return promises. Reads honor the supplied abort signal. Writes
+must be idempotent and preserve the vendor reference even after a worker
+loses its lease. Use the pinned vendor and generation for every operation.
+
+| PrintStore method | Required result and behavior |
+| --- | --- |
+| clientOrderId(task, signal) | Return the generation's immutable client reference even during deletion. |
+| loadForSubmission(task, signal) | Return a PrintJob with short-lived access to the pinned bytes, or null for deleted, unpaid or stale orders. Verify the SHA-256 at the asset source. |
+| canSubmit(task, signal) | Return a fresh boolean payment and deletion fence. The adapter checks again after waiting for capacity and immediately before POST. |
+| order(task, signal) | Return StoredOrder or null. Read the historical binding without loading media. |
+| recordOrder(task, order) | Atomically persist vendor acceptance including ID, attention and shipments. Return StoredOrder. Always journal stale or deleting generations and return cleanup. Reject identity changes and state regressions without losing the original binding. |
+| recordCancellation(task, result) | Persist confirmation or refusal. Mark confirmed cancellations terminal and escalate refusals. |
+| recordDeletion(task, record) | Persist the vendor, vendor order ID, recordedAt, ticketId, expectedCompletionDays, proofReference, status and nextAction when applicable. Escalate manual requests. |
+
+`StoredOrder` contains `order: PrintOrderResult`, immutable `acceptedAt: Date`
+and `disposition: "active" | "cleanup"`. Preserve the first acceptance time
+on every update. Returning cleanup schedules both cancellation and deletion.
+A restart after the write reads the same disposition and repairs the fan-out.
+The private deletion transaction must also write cleanup triggers for every
+possibly submitted generation. An external vendor can start printing before
+cancellation arrives. Never promise a recall without confirmation.
+
+### Producer and worker API
+
+`PrintTask` contains `orderId`, `generation`, `vendor` (prodigi or cardly)
+and `type`. Highest priority first, the types are `print.cancel`,
+`print.vendor-deletion`, `print.submit`, `print.reconcile`.
+`QueuePort.enqueue(task)` and `schedule(task, date)` return false on a duplicate.
+`cancel(task)` returns true only for a never-started job. A false result is
+not proof the vendor received nothing. Enqueue cleanup for uncertain orders.
+`stats()` reports disjoint pending (created), retrying (including deferred),
+active and dead counts, stuck active work and oldest ready age in seconds.
+`MemoryPrintQueue.runDue(handler, now)` runs one deterministic test pass.
+
+The handler receives the task, stable key, abort signal and attempt context.
+The latter supplies a replay flag and an HTTP admission hook. When no order
+is stored, retries and dead-letter redrives look up the client reference
+before any submit. Cleanup does the same. A not-yet-visible acceptance
+defers cleanup with increasing waits for up to eight hours, then escalates
+as `unresolved_acceptance`. Reconciliation stops on terminal results or
+after 21 days with `reconcile_horizon_exceeded`.
 
 ## Delivery and operations
 
-Every logical operation uses the same SHA-256 of the order, generation and type
-for the singleton and vendor key. One-shot jobs retain a deterministic UUID
-and reference-only completion row indefinitely. Polls have fresh IDs under
-the same exclusive singleton. The physical queue is `print_work` in schema
-`print_queue`. The worker uses the [pg-boss queue policies](https://pgboss.io/api/queues)
-and [worker API](https://pgboss.io/api/workers). Delivery is at least once.
-The vendor key protects the interval between external acceptance and local
-commit. Make an injected deletion ticket dispatcher idempotent by vendor
-order ID too.
+The singleton and vendor key are a SHA-256 digest of order, generation and
+type. Deterministic one-shot IDs and permanent reference-only completion
+rows guard against replay. Polls get fresh IDs under the same exclusive
+singleton. Completing one poll and scheduling its successor share a
+transaction. The physical queues are `print_work` and `print_dead` in
+`print_queue`. See [pg-boss queues](https://pgboss.io/api/queues) and
+[workers](https://pgboss.io/api/workers). Delivery is at least once.
+Vendor idempotency covers acceptance before the durable local write.
 
-The default worker reserves 1,000 Prodigi requests/hour with four concurrent
-jobs and 500 Cardly requests/hour with two. These are shared database limits
-for queued work. Cancellation reserves two requests. Reserve separate capacity
-for synchronous quotes and callback reads by reducing worker limits. Set
-`limits[vendor] = {concurrency, requestsPerHour}` on open. The Cardly budget
-is a local assumption. Budget for the time spent waiting for capacity within
-the 180-second job timeout. At the default Prodigi quota a 1,500-order hour
-builds a backlog even before polls, quotes and retries. Negotiate higher
-quota and production capacity before promising that dispatch rate. The
-burst test accelerates the quota and measures queue recovery only.
+`PostgresPrintQueue.open` accepts schema, max (pool size, default 10),
+schedule and reindex (both off), monitorIntervalSeconds and
+superviseIntervalSeconds (pg-boss defaults), stopTimeoutMs (30,000),
+expireSeconds (300), retryLimit (20), limits and onError. Use short
+monitor intervals only in isolated tests. Expiry and retries are queue
+creation settings. Migrate existing queues before starting a new policy.
+The worker heartbeats every 15 seconds. The 30-second heartbeat timeout
+and job expiry are evaluated on supervisor passes.
 
-Monitor `stats()` for dead or stuck jobs, retries, active work, pending work
-(including scheduled polls) and oldest ready age. Alert on any dead jobs
-and sustained growth in age. Workers heartbeat every 15 seconds. A missed
-30-second heartbeat or expired job is retried with exponential backoff and
-jitter, up to ten retries with a 30-minute backoff cap. A vendor Retry-After
-sets a lower bound. Inspect `print_dead` promptly and reconcile the vendor
-reference before redriving through pg-boss with the same task and key.
-Pending jobs and unresolved dead letters have one year of queue retention.
-Do not purge the one-shot deduplication rows. Tests use fresh isolated schemas
-and drop only their own schemas.
+Timeouts, network failures, HTTP 429 and 5xx back off with jitter from
+two seconds up to one hour. Twenty retries give a minimum nominal
+36,494 seconds of delay. Non-JSON 500 gets only one retry. Other HTTP
+failures (including 409), invalid responses, unqualified routes and
+missing configuration go straight to dead letters. A terminal refusal
+from the private store completes quietly. Map transient store timeouts
+to `PrintHttpError(0)`. Never include raw diagnostics in error codes.
+Alert on `onError`, any dead or stuck jobs and sustained oldest-ready age.
+Inspect `print_dead.source_output` on the job table, reconcile the vendor
+state, then call `queue.redrive(task)` for one exact task after remediation.
+Pending and unresolved dead jobs have one year of retention. Do not purge
+one-shot deduplication records. The queue uses pg-boss 12.43.0 job columns
+for scoped cancellation, stats and deferral. Retest those before upgrading.
 
-## Prodigi
+### Request budget
 
-[REST v4 documentation](https://www.prodigi.com/print-api/docs/v4/) covers
-quotes, order creation, idempotency, actions, stages and CloudEvents.
-The supplied scrubbed sandbox evidence confirms Created, AlreadyExists,
-Ok, EntityNotFound, Yes availability, Cancelled and a non-JSON error. US
-tax warnings can accompany a valid quote. Use the USD item and shipping
-figures as estimates. Complete indicates dispatch, without proof of delivery.
+The decision document budgets 1,000 Prodigi requests/hour. The shared
+worker defaults to 700/hour and four concurrent jobs. Cardly uses a
+provisional 500/hour and two. Configure `limits[vendor]` with concurrency
+and requestsPerHour. Four calls at full concurrency must fit in half a
+lease. A shared Retry-After blocks subsequent calls for at most one hour.
+A cooldown defers jobs in Postgres. No slot is requested for local-only
+work. Budget quotes and callback reads separately. Allow headroom for
+cancellation (actions, possible POST, confirmation and sometimes lookup).
 
-Use `PRODIGI_API_KEY` and optional `PRODIGI_BASE_URL` (sandbox v4 by default).
-An explicit base URL wins. `PRODIGI_DEFAULT_SKU` defaults to
-`GLOBAL-GRE-MOH-7X5-BLA`. This is a blank-envelope product. The direct SKU
-is unavailable for US gift mail.
+At 1,000 orders/day and 48-hour dispatch, poll at ages 1, 5, 17, 29, 41
+and 53 hours (intervals 1, 4, then 12 hours). Six polls plus one submit
+per order gives 7,000 worker calls/day, about 292/hour. One quote and two
+callback reads per order add 125/hour, about 417/hour combined. This
+assumes evenly distributed demand and prompt status updates. It leaves
+about 408 worker calls/hour for retries and cleanup and 175/hour in the
+non-worker budget. Enforce that separate budget at HTTP ingress. Large
+numbers of stalled orders or a 1,500-order hour create a backlog.
+Negotiate higher quota and capacity before promising same-hour dispatch.
+The accelerated local burst measures crash recovery, not production speed.
 
-Set `PRINT_CALLBACK_BASE_URL` to the full HTTPS POST endpoint and
-`PRINT_CALLBACK_TOKEN_SECRET` to a high-entropy server secret. Without the
-endpoint, use polling. Redact the query string from proxy logs, traces and
-error reports. Pass the raw body and URL query parameter `token` to
-`verifyWebhook(rawBody, callbackToken)`. Prodigi sends no signature header.
-The adapter authenticates the client reference, retrieves the order by ID
-and verifies both identifiers before deriving the event from vendor data.
-Bind both IDs to the stored generation before applying it. Deduplicate by
-`event_id` and compare `occurred_at` in the same transaction to ignore stale
-writes. Keep polling as a safety net.
+## Adapters
 
-## Deletion receipts
+`PrintFulfillmentAdapter` exposes vendor, quote(job), submit(job, key,
+context), lookup(clientOrderId, context), optional lookupByVendorId(id,
+clientOrderId, context), cancel(id, context), verifyWebhook(body, token)
+and requestDeletion(id). `PrintRequest` supplies generation, signal,
+beforeRequest and beforeSubmit. Forward the worker context unmodified.
+An in-flight POST may finish after lease loss. Preserve the response.
+Order results and verified events may carry attention and shipments.
+Persist every non-cancelled shipment. Only HTTPS tracking links are copied
+to the legacy event field. The shipment list accepts HTTP and HTTPS.
 
-`PrintStore.recordDeletion(task, record)` must preserve vendor identity,
-order generation, request time, ticket reference when available, expected
-days and next action. With no dispatcher, Prodigi's 45-day automatic window
-is an estimate. Open a tracked ticket for expedited removal (the decision
-document specifies seven business days on request and a 60-day backup
-overwrite window). Neither the ticket nor an elapsed deadline proves deletion.
-Keep `external_copies.print_vendor` outstanding and the receipt PROVISIONAL.
-Collect and verify vendor evidence, persist its reference and confirmation
-time, then mark that copy confirmed. FINAL also requires verified internal
-prefix removal and all other external copies confirmed or not applicable.
-The private receipt owner performs this transition. No automated vendor
-asset-deletion endpoint has been verified.
+### Prodigi
 
-## Cardly qualification
+The [Prodigi v4 reference](https://www.prodigi.com/print-api/docs/v4/)
+documents indefinite account-scoped idempotency, a 90-second create
+timeout, edit-window holds, split shipments and action outcomes. Use the
+same key after uncertainty. Check existing orders before redriving a 409.
+Disable the edit window. OnHold can return only an ID and be invisible
+to lookup until released. The worker journals the ID and alerts.
+A Complete order needs live shipped shipments. Detail errors require
+attention. Cancellation requires a matching GET showing Cancelled.
 
-Cardly is disabled unless `PRINT_FALLBACK_VENDOR=cardly` and the host injects
-a configured adapter. It only handles US direct gift mail. Reject that mode
-when unavailable. Never fail over a timed-out Prodigi order. Existing orders
-remain pinned when the flag is turned off.
+Use `PRODIGI_API_KEY`. `PRODIGI_BASE_URL` must be the official sandbox
+(default) or production v4.0 HTTPS endpoint and agree with any explicit
+sandbox setting. Set `PRINT_ASSET_ALLOWED_HOSTS` to comma-separated exact
+HTTPS asset hosts. Empty configuration refuses submission. The default
+`PRODIGI_DEFAULT_SKU` is GLOBAL-GRE-MOH-7X5-BLA for blank envelopes.
+Only GB with GLOBAL-GRE-MOH-7X5-DIR qualifies for Prodigi direct mail.
+Only the US sales-tax warning is tolerated on quotes. Non-zero tax or
+inconsistent totals require a pricing decision.
 
-The [Cardly v2 guide](https://api.card.ly/v2/docs) describes authentication,
-idempotency and test mode. The [published OpenAPI specification](https://api.card.ly/openapi/en-AU/2-2-0/json)
-describes POST /orders/quote, POST /orders/place and GET /orders/{id}.
-All three calls are mock-tested only. No account or live credentials were
-used. Inject the key, an immutable pre-uploaded artwork resolver, a private
-client-to-vendor ID lookup and a contracted USD price function for card
-credits. Confirm artwork compatibility, pricing, timing/status mapping,
-idempotent retries, rates and delivery before enabling. The spec has no
-order cancellation operation. Handle cancellations and deletion manually.
-Cardly callbacks are disabled. Poll by vendor ID.
+Configure `PRINT_CALLBACK_BASE_URL` with the full HTTPS POST endpoint and
+`PRINT_CALLBACK_TOKEN_SECRET` with a high-entropy secret. Omit the endpoint
+for polling only. Supply `PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS` during
+rotation until the prior orders finish. Redact the query in logs, traces
+and errors. Pass raw body and query parameter `token` to verifyWebhook.
+The HMAC binds vendor, client reference and generation. Resolve
+`callbackBinding(ref)` locally to a Prodigi-only {generation, vendorOrderId}
+or null. Reject mismatches before any vendor read. Inject
+`claimCallback(id)` using the database gate above (one read per order
+per 30 seconds across replicas). Missing bindings or gates fail closed.
+Return a retryable response for early or throttled callbacks. Deduplicate
+event_id and compare occurred_at atomically before updating state.
+
+### Deletion
+
+The [v4 reference](https://www.prodigi.com/print-api/docs/v4/) specifies
+automatic removal of image copies after 30 days. This is unverified live
+and does not prove removal from backups. An idempotent deletionDispatcher
+must open or recover a tracked ticket by vendor order ID. Missing dispatch
+dead-letters with missing_dispatcher. Record the ticket's timeline and
+keep the print copy outstanding and the receipt PROVISIONAL. Verify vendor
+evidence and persist its reference and confirmation time. FINAL requires
+internal prefix verification and every other external copy confirmed or
+not applicable. The private receipt owner performs that transition.
+
+### Cardly qualification
+
+Disabled unless `PRINT_FALLBACK_VENDOR=cardly` and a configured adapter
+are both supplied. Only US direct mail is eligible. Do not change the
+pinned vendor after a timeout. The [v2 guide](https://api.card.ly/v2/docs)
+and [OpenAPI specification](https://api.card.ly/openapi/en-AU/2-2-0/json)
+cover POST /orders/quote, POST /orders/place and GET /orders/{id}.
+All three are unverified live. Inject the key, immutable pre-uploaded
+artworkId resolver, private vendorOrderId resolver and contracted USD
+pricing function. The resolvers accept an abort signal. The published
+order status is a free string. Qualify the explicit mapping, WARN handling,
+rates, delivery and artwork before use. Missing local ID mappings cannot
+prove absence at Cardly. Preserve identical bodies and idempotency keys
+and reconcile uncertain orders manually before late redrive. Cancellation
+and deletion are manual. Cardly callbacks are disabled.

@@ -1,3 +1,6 @@
+import { createServer } from "node:http";
+import { worker } from "./vendor.js";
+import { PrintHttpError, PrintRouter, ProdigiFulfillmentAdapter, printHandler, type StoredOrder, type PrintStore } from "../../src/print/index.js";
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -6,12 +9,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PostgresPrintQueue, type PrintTask, printKey } from "../../src/queue/index.js";
 
 const url = process.env.DATABASE_DIRECT_URL || process.env.DATABASE_URL;
+async function query(sql: string) {
+  const client = new Client({ connectionString: url });
+  await client.connect();
+  try { return (await client.query(sql)).rows; } finally { await client.end(); }
+}
 const task: PrintTask = { type: "print.submit", orderId: "sample", generation: 1, vendor: "prodigi" };
 const limits = { prodigi: { concurrency: 6, requestsPerHour: 36_000_000 } };
 const queues: PostgresPrintQueue[] = [];
 let schema: string;
 async function open(options = {}) {
-  const q = await PostgresPrintQueue.open({ schema, limits, ...options });
+  const q = await PostgresPrintQueue.open({ schema, limits, monitorIntervalSeconds: 1, superviseIntervalSeconds: 1, ...options });
   queues.push(q);
   return q;
 }
@@ -19,14 +27,14 @@ function freshSchema() {
   schema = "test_" + randomUUID().replaceAll("-", "");
 }
 const wait = { timeout: 30000, interval: 100 };
-if (!url) console.warn("Skipping print Postgres integration and burst tests: DATABASE_URL is unset");
+if (!url) console.warn("Skipping print Postgres integration and burst tests: DATABASE_DIRECT_URL and DATABASE_URL are unset");
 describe.skipIf(!url)("pg-boss print queue", () => {
   afterEach(async () => {
     await Promise.all(queues.splice(0).map(q => q.stop()));
     const admin = new Client({ connectionString: url });
     await admin.connect();
     try {
-      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     } finally {
       await admin.end();
     }
@@ -34,40 +42,66 @@ describe.skipIf(!url)("pg-boss print queue", () => {
 
   it("drains 1500 orders exactly once at the vendor after SIGKILL and redelivery", async () => {
     freshSchema();
-    const q = await open({ expireSeconds: 3 });
+    const q = await open({ expireSeconds: 3, limits: { ...limits, cardly: limits.prodigi } });
     const jobs = Array.from({ length: 1500 }, (_, i) => ({ ...task, orderId: String(i) }));
-    const mixed = jobs.flatMap((j, i) => i % 3 ? [j] : [j, j]);
-    const results = await Promise.all(mixed.map(j => q.enqueue(j)));
-    expect(results.filter(Boolean)).toHaveLength(1500);
-
     const orders = new Map<string, string>();
-    const attempts: string[] = [];
-    function submit(orderId: string, key: string) {
-      attempts.push(orderId);
-      if (!orders.has(key)) orders.set(key, orderId);
-    }
-    const child = fork(new URL("./crash-worker.mjs", import.meta.url), [schema], { execArgv: [] });
+    const saved = new Map<string, StoredOrder>();
+    let posts = 0, lookups = 0;
+    const server = createServer(async (req, res) => {
+      const url = new URL(req.url!, "http://localhost");
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const wire = (ref: string) => ({
+        id: "fake-" + ref, merchantReference: ref, status: { stage: "Complete" }, shipments: [{ status: "Shipped" }],
+      });
+      if (req.method === "GET") {
+        lookups++;
+        const ref = url.searchParams.get("merchantReferences")!;
+        res.end(JSON.stringify({ outcome: "Ok", orders: [...orders.values()].includes(ref) ? [wire(ref)] : [] }));
+      } else {
+        posts++;
+        const { merchantReference: ref, idempotencyKey: key } = JSON.parse(body);
+        const outcome = orders.has(key) ? "AlreadyExists" : "Created";
+        if (!orders.has(key)) orders.set(key, ref);
+        res.end(JSON.stringify({ outcome, order: wire(orders.get(key)!) }));
+      }
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing test listener");
+    const port = address.port;
     try {
-      const [claimed] = await once(child, "message", { signal: AbortSignal.timeout(10000) });
-      submit(claimed.orderId, claimed.key);
-      const exited = once(child, "exit");
-      child.kill("SIGKILL");
-      await exited;
+      await q.enqueue(jobs[0]!);
+      const child = fork("node_modules/vite-node/vite-node.mjs", ["tests/queue/crash-worker.ts"], {
+        execArgv: [], env: { ...process.env, TEST_SCHEMA: schema, TEST_PORT: String(port) },
+      });
+      try {
+        await once(child, "message", { signal: AbortSignal.timeout(12000) });
+        expect(posts).toBe(1);
+        expect(saved.size).toBe(0);
+        const exited = once(child, "exit");
+        child.kill("SIGKILL");
+        await exited;
+      } finally {
+        if (child.exitCode === null && !child.killed) child.kill("SIGKILL");
+      }
+      const mixed = jobs.flatMap((j, i) => i % 3 ? [j] : [j, j]).slice(1);
+      const results = await Promise.all(mixed.map(j => q.enqueue(j)));
+      expect(results.filter(Boolean)).toHaveLength(1499);
+      await worker(q, port, saved);
+      await worker(await open(), port, saved);
+      await vi.waitFor(async () => {
+        expect(await q.stats()).toMatchObject({ active: 0, pending: 0, retrying: 0, dead: 0 });
+      }, { ...wait, timeout: 45000 });
+      expect({ posts, lookups, saved: saved.size }).toEqual({ posts: 1500, lookups: 1, saved: 1500 });
+      expect(orders).toEqual(new Map(jobs.map(j => [printKey(j), j.orderId])));
+      expect(await q.enqueue(jobs[0]!)).toBe(false);
     } finally {
-      if (child.exitCode === null && !child.killed) child.kill("SIGKILL");
+      server.close();
+      server.closeAllConnections();
     }
-    const second = await open();
-    for (const worker of [q, second]) {
-      await worker.work(async (job, key) => submit(job.orderId, key));
-    }
-    await vi.waitFor(async () => {
-      expect(await q.stats()).toMatchObject({ active: 0, pending: 0, dead: 0 });
-    }, wait);
-    expect(attempts.filter(id => id === attempts[0])).toHaveLength(2);
-    expect(orders).toEqual(new Map(jobs.map(j => [printKey(j), j.orderId])));
-    expect(await q.enqueue(jobs[0]!)).toBe(false);
-    expect(await q.enqueue({ ...jobs[0]!, generation: 2 })).toBe(true);
-  }, 60000);
+  }, 65000);
 
   it("cancels scheduled jobs, repeats polls atomically and dead-letters failures", async () => {
     freshSchema();
@@ -81,12 +115,12 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     await q.work(async job => {
       if (job.type === "print.cancel") {
         failures++;
-        throw new Error("simulated");
+        throw new PrintHttpError(503);
       }
       if (++polls === 1) return new Date(Date.now() + 100);
     });
     await vi.waitFor(async () => {
-      expect(await q.stats()).toMatchObject({ pending: 0, active: 0, dead: 1 });
+      expect(await q.stats()).toMatchObject({ pending: 0, active: 0, retrying: 0, dead: 1 });
     }, wait);
     expect([polls, failures]).toEqual([2, 2]);
   }, 35000);
@@ -107,19 +141,21 @@ describe.skipIf(!url)("pg-boss print queue", () => {
       for (const generation of [1, 2, 3]) await first.enqueue({ ...task, vendor, generation, orderId: vendor });
     }
     for (const q of [first, second]) {
-      await q.work(async ({ vendor, generation }) => {
+      await q.work(async ({ vendor, generation }, _key, _signal, attempt) => {
+        await attempt.beforeRequest();
         calls[vendor].push(Date.now());
         peak = Math.max(peak, ++active[vendor]);
         await new Promise(resolve => setTimeout(resolve, 50));
         active[vendor]--;
         if (vendor === "prodigi" && generation === 1 && attempts.push(Date.now()) === 1)
-          throw Object.assign(new Error("rate limited"), { retryAfterMs: 4300 });
+          throw new PrintHttpError(429, 4300);
       });
     }
     await vi.waitFor(async () => {
-      expect(await first.stats()).toMatchObject({ active: 0, pending: 0, dead: 0 });
+      expect(await first.stats()).toMatchObject({ active: 0, pending: 0, retrying: 0, dead: 0 });
     }, wait);
     expect(peak).toBe(1);
+    expect(calls.prodigi[1]! - calls.prodigi[0]!).toBeGreaterThanOrEqual(4250);
     expect(attempts[1]! - attempts[0]!).toBeGreaterThanOrEqual(4250);
     expect(calls.cardly[2]! - calls.cardly[0]!).toBeGreaterThanOrEqual(180);
   }, 35000);
@@ -140,4 +176,114 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     expect(finished).toBe(true);
     expect((await (await open()).stats()).active).toBe(0);
   });
+
+  it("serializes cold starts, prioritizes cleanup and charges no slots for local work", async () => {
+    freshSchema();
+    const opts = { max: 3, schedule: false, limits: { prodigi: { concurrency: 1, requestsPerHour: 700 } } };
+    const [q, other] = await Promise.all([open(opts), open(opts)]);
+    const types = ["print.cancel", "print.vendor-deletion", "print.submit", "print.reconcile"] as const;
+    for (const type of [...types].reverse()) await q.enqueue({ ...task, type });
+    const seen: string[] = [];
+    await q.work(async t => { seen.push(t.type); });
+    await vi.waitFor(() => expect(seen).toEqual(types), wait);
+    expect(await query(`select * from ${schema}.vendor_rate`)).toHaveLength(0);
+    const allowed = await Promise.all([q.claimCallback("sample"), other.claimCallback("sample")]);
+    expect(allowed.filter(Boolean)).toHaveLength(1);
+    expect(await other.claimCallback("different")).toBe(true);
+    const [policy] = await query(`select retry_limit, retry_delay, retry_delay_max from ${schema}.job limit 1`);
+    let horizon = 0;
+    for (let i = 0; i < policy.retry_limit; i++) horizon += Math.min(policy.retry_delay * 2 ** i, policy.retry_delay_max);
+    expect(horizon).toBeGreaterThanOrEqual(8 * 3600);
+  });
+
+  it("dead-letters permanent errors immediately and recovers acceptance on scoped redrive", async () => {
+    freshSchema();
+    const onError = vi.fn();
+    const q = await open({ onError });
+    const primary = new ProdigiFulfillmentAdapter();
+    const result = { vendor: "prodigi" as const, clientOrderId: "example", vendorOrderId: "sample", status: "shipped" as const };
+    const lookup = vi.spyOn(primary, "lookup").mockResolvedValue(result);
+    const submit = vi.spyOn(primary, "submit").mockResolvedValue(result);
+    const { job } = await import("../print/fixtures.js");
+    let recorded = false;
+    const store: PrintStore = {
+      clientOrderId: async () => result.clientOrderId, order: async () => null,
+      loadForSubmission: async () => ({ ...job, client_order_id: result.clientOrderId }), canSubmit: async () => true,
+      recordOrder: async () => {
+        if (!lookup.mock.calls.length) throw new PrintHttpError(401);
+        recorded = true;
+        return { order: result, disposition: "active", acceptedAt: new Date() };
+      },
+      recordCancellation: vi.fn(), recordDeletion: vi.fn(),
+    };
+    await q.enqueue(task);
+    await q.work(printHandler(new PrintRouter(primary), store, q));
+    await vi.waitFor(async () => expect((await q.stats()).dead).toBe(1), wait);
+    expect(onError.mock.calls[0]![0].message).toBe("http_401");
+    expect((await query(`select source_output from ${schema}.job where name='print_dead'`))[0].source_output).toEqual({ code: "http_401" });
+    expect(await q.redrive({ ...task, generation: 2 })).toBe(0);
+    expect(await q.redrive(task)).toBe(1);
+    await vi.waitFor(() => expect(recorded).toBe(true), wait);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(await q.enqueue(task)).toBe(false);
+  });
+
+  it("separates retries, refuses withdrawal after start and caps non-JSON 500 at two attempts", async () => {
+    freshSchema();
+    const q = await open();
+    let attempts = 0;
+    await q.enqueue(task);
+    await q.work(async () => { attempts++; throw new PrintHttpError(500, undefined, true); });
+    await vi.waitFor(async () => expect(await q.stats()).toMatchObject({ retrying: 1, pending: 0 }), wait);
+    expect(await q.cancel(task)).toBe(false);
+    await vi.waitFor(async () => expect((await q.stats()).dead).toBe(1), wait);
+    expect(attempts).toBe(2);
+  }, 10000);
+
+  it("bounds shutdown when a handler never settles", async () => {
+    freshSchema();
+    const q = await open({ stopTimeoutMs: 1000 });
+    const entered = Promise.withResolvers<void>();
+    await q.enqueue(task);
+    await q.work(async () => { entered.resolve(); await new Promise(() => {}); });
+    await entered.promise;
+    const start = Date.now();
+    await q.stop();
+    queues.pop();
+    expect(Date.now() - start).toBeLessThan(3000);
+    expect(await (await open()).stats()).toMatchObject({ dead: 0, retrying: 1 });
+  });
+
+  it("interrupts throttle waits without discarding the job", async () => {
+    freshSchema();
+    const q = await open({ limits: { prodigi: { concurrency: 1, requestsPerHour: 360 } }, stopTimeoutMs: 1200 });
+    await q.enqueue(task);
+    const waiting = Promise.withResolvers<void>();
+    await q.work(async (_, _key, _signal, attempt) => {
+      await attempt.beforeRequest();
+      waiting.resolve();
+      await attempt.beforeRequest();
+    });
+    await waiting.promise;
+    const start = Date.now();
+    await q.stop();
+    queues.pop();
+    expect(Date.now() - start).toBeLessThan(3000);
+    expect(await (await open()).stats()).toMatchObject({ dead: 0, retrying: 1 });
+  });
+});
+
+it("rejects livelocking limits, transaction poolers and production fallback", async () => {
+  try {
+    vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://localhost/db");
+    await expect(PostgresPrintQueue.open({ limits: { prodigi: { concurrency: 4, requestsPerHour: 60 } } })).rejects.toThrow(/expiry/);
+    for (const host of ["localhost:6543/db", "localhost/db?pgbouncer=true"]) {
+      vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://" + host);
+      await expect(PostgresPrintQueue.open()).rejects.toThrow(/Direct Postgres/);
+    }
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("DATABASE_DIRECT_URL", undefined);
+    await expect(PostgresPrintQueue.open()).rejects.toThrow(/Direct Postgres/);
+  } finally { vi.unstubAllEnvs(); }
 });

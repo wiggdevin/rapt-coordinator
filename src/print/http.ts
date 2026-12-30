@@ -1,13 +1,32 @@
+export type FailureCode = "validation" | "configuration" | "invalid_response" | "response_too_large"
+  | "vendor_attention" | "reconcile_horizon_exceeded" | "missing_dispatcher" | "unknown_status"
+  | "unresolved_acceptance" | "invalid_callback" | "callback_throttled" | "order_mismatch";
+
+export class PrintFailure extends Error {
+  constructor(readonly code: FailureCode) { super(code); }
+}
+
 export class PrintHttpError extends Error {
-  constructor(readonly status: number, readonly retryAfterMs?: number) {
+  constructor(readonly status: number, readonly retryAfterMs?: number,
+    readonly nonJson = false, readonly missingEntity = false) {
     super(status ? `Print provider HTTP ${status}` : "Print provider timeout or network failure");
   }
+}
+
+export function failure(error: unknown, retryCount: number) {
+  if (error instanceof PrintHttpError) {
+    const { status, nonJson } = error;
+    const retry = status === 0 || status === 429 ||
+      (status >= 500 && status < 600 && !(status === 500 && nonJson && retryCount > 0));
+    return { code: status ? `http_${status}` : "timeout", retry };
+  }
+  return { code: error instanceof PrintFailure ? error.code : "validation", retry: false };
 }
 
 function retryDelay(value: string | null) {
   if (!value) return undefined;
   const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
-  return Number.isSafeInteger(delay) ? Math.max(0, delay) : undefined;
+  return Number.isNaN(delay) ? undefined : Math.min(3600000, Math.max(0, delay));
 }
 
 export interface Transport {
@@ -15,20 +34,65 @@ export interface Transport {
   timeoutMs?: number;
 }
 
-export async function requestJson(config: Transport, url: string, headers: Record<string, string>, body?: object) {
-  const signal = AbortSignal.timeout(config.timeoutMs ?? 20000);
+export interface PrintRequest {
+  signal?: AbortSignal;
+  beforeRequest?: () => Promise<void>;
+  generation?: number;
+  beforeSubmit?: () => Promise<boolean>;
+}
+
+const MAX_BODY = 1024 * 1024;
+
+async function readBody(response: Response): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    bytes += chunk.value.length;
+    if (bytes > MAX_BODY) {
+      void reader.cancel().catch(() => {});
+      throw new PrintFailure("response_too_large");
+    }
+    text += decoder.decode(chunk.value, { stream: true });
+  }
+  try { return JSON.parse(text + decoder.decode()); } catch { return undefined; }
+}
+
+export class SubmissionRefused extends Error {}
+
+export async function requestJson(config: Transport, url: string, headers: Record<string, string>,
+  body?: object, context?: PrintRequest, create = false) {
+  context?.signal?.throwIfAborted();
+  await context?.beforeRequest?.();
+  if (create && context?.beforeSubmit && !await context.beforeSubmit()) throw new SubmissionRefused();
+  context?.signal?.throwIfAborted();
+  const timeout = AbortSignal.timeout(config.timeoutMs ?? (create ? 95000 : 20000));
+  // Once sent, let a mutation finish so we can still journal its vendor ID.
+  const signal = !body && context?.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
   try {
     const response = await (config.fetchImpl ?? fetch)(url, {
-      method: body ? "POST" : "GET", headers, redirect: "error", signal,
+      method: body ? "POST" : "GET", headers, redirect: "manual", signal,
       body: body ? JSON.stringify(body) : undefined,
     });
+    const data = await readBody(response);
     if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw new PrintHttpError(response.status, retryDelay(response.headers.get("Retry-After")));
+      const missing = !!data && typeof data === "object" && "outcome" in data && data.outcome === "EntityNotFound";
+      throw new PrintHttpError(response.status, retryDelay(response.headers.get("Retry-After")), data === undefined, missing);
     }
-    return await response.json() as unknown;
+    if (data === undefined) throw new PrintFailure("invalid_response");
+    return data;
   } catch (error) {
-    if (error instanceof PrintHttpError) throw error;
+    if (error instanceof PrintHttpError || error instanceof PrintFailure) throw error;
     throw new PrintHttpError(0);
   }
+}
+
+export function parse<T>(schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } }, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (!result.success) throw new PrintFailure("invalid_response");
+  return result.data;
 }

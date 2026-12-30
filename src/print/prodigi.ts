@@ -1,10 +1,14 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { PrintEventSchema, type PrintJob, PrintJobSchema } from "../contract/jan-v1-contract.js";
-import type { PrintFulfillmentAdapter, PrintOrderResult, PrintQuote, PrintVendorDeletionResult } from "./adapter.js";
-import { PrintHttpError, requestJson, type Transport } from "./http.js";
+import { PrintEventSchema, type PrintJob } from "../contract/jan-v1-contract.js";
+import type { PrintFulfillmentAdapter, PrintOrderResult, PrintQuote, PrintVendorDeletionResult, Shipment } from "./adapter.js";
+import { normalize } from "./address.js";
+import { parse, PrintFailure, PrintHttpError, requestJson, type PrintRequest, type Transport } from "./http.js";
 
 export const PRODIGI_SKU_US_BLANK_ENVELOPE = "GLOBAL-GRE-MOH-7X5-BLA";
+const LIVE = "https://api.prodigi.com/v4.0";
+const SANDBOX = "https://api.sandbox.prodigi.com/v4.0";
+const DIRECT = "GLOBAL-GRE-MOH-7X5-DIR";
 
 export interface ProdigiDeletionDispatch {
   dispatchDeletionTicket(vendorOrderId: string): Promise<{ ticketId: string; expectedCompletionDays: number }>;
@@ -12,26 +16,33 @@ export interface ProdigiDeletionDispatch {
 export interface ProdigiAdapterConfig extends Transport {
   apiKey?: string;
   webhookSecret?: string;
+  previousWebhookSecret?: string;
   callbackBaseUrl?: string;
+  /** Resolve only from the local order store, never via the vendor API. */
+  callbackBinding?(clientOrderId: string): Promise<{ generation: number; vendorOrderId: string } | null>;
+  /** Atomic, shared per-order rate gate. False means retry the callback later. */
+  claimCallback?(vendorOrderId: string): Promise<boolean>;
   sandbox?: boolean;
   baseUrl?: string;
   deletionDispatcher?: ProdigiDeletionDispatch;
 }
 
 const money = z.object({ amount: z.string(), currency: z.literal("USD") });
+const issues = z.array(z.object({ errorCode: z.string() })).optional();
 const quoteResponse = z.object({
-  outcome: z.enum(["Created", "CreatedWithIssues", "Ok"]),
+  outcome: z.enum(["Created", "CreatedWithIssues", "Ok"]), issues,
   quotes: z.array(z.object({
-    shipmentMethod: z.string().optional(),
-    costSummary: z.object({ items: money, shipping: money }),
+    shipmentMethod: z.string().optional(), issues,
+    costSummary: z.object({ items: money, shipping: money, totalTax: money.optional(), totalCost: money.optional() }),
     items: z.array(z.object({ unitCost: money.optional() })).optional(),
   })),
 });
 const orderSchema = z.object({
-  id: z.string().min(1), merchantReference: z.string().min(1),
-  status: z.object({ stage: z.string(), details: z.record(z.string()).optional() }),
+  id: z.string().min(1), merchantReference: z.string().min(1), issues,
+  status: z.object({ stage: z.string(), details: z.record(z.string()).optional(), issues }),
   created: z.string().optional(), lastUpdated: z.string().nullish(),
   shipments: z.array(z.object({
+    id: z.string().optional(), status: z.enum(["Cancelled", "Processing", "Shipped"]), cancelled: z.boolean().optional(),
     carrier: z.object({ name: z.string().nullish() }).nullish(),
     tracking: z.object({ number: z.string().nullish(), url: z.string().nullish() }).nullish(),
   })).optional(),
@@ -39,40 +50,63 @@ const orderSchema = z.object({
 type Order = z.infer<typeof orderSchema>;
 
 export function usdCents(amount: string): number {
-  if (!/^\d+(?:\.\d{1,2})?$/.test(amount)) throw new Error("Invalid USD amount");
+  if (!/^\d{1,16}(?:\.\d{1,2})?$/.test(amount)) throw new PrintFailure("validation");
   const [whole, fraction = ""] = amount.split(".");
   const cents = BigInt(whole!) * 100n + BigInt(fraction.padEnd(2, "0"));
-  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("USD amount too large");
+  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) throw new PrintFailure("validation");
   return Number(cents);
 }
 
 export function prodigiStatus({ stage, details = {} }: Order["status"]): PrintOrderResult["status"] {
+  if (!["Cancelled", "Complete", "InProgress"].includes(stage) ||
+      Object.values(details).some(value => !["InProgress", "Complete", "Error", "NotStarted"].includes(value)))
+    throw new PrintFailure("unknown_status");
   if (stage === "Cancelled") return "cancelled";
-  if (stage === "Delivered") return "delivered";
-  if (stage === "Complete" || details.shipping === "Complete") return "shipped";
-  if (stage === "Failed" || stage === "Error" || Object.values(details).includes("Error")) return "failed";
-  if (["InProgress", "Complete"].includes(details.inProduction ?? "") || details.shipping === "InProgress")
-    return "in_production";
-  if (stage === "InProgress") return "accepted";
-  throw new Error("Unrecognized Prodigi order stage");
+  if (stage === "Complete") return "shipped";
+  if (["InProgress", "Complete"].includes(details.inProduction ?? "") ||
+      ["InProgress", "Complete"].includes(details.shipping ?? "")) return "in_production";
+  return "accepted";
 }
 
-function result(order: Order, clientOrderId: string): PrintOrderResult {
-  if (order.merchantReference !== clientOrderId) throw new Error("Mismatched Prodigi order");
-  return { vendor: "prodigi", vendorOrderId: order.id, clientOrderId, status: prodigiStatus(order.status) };
+function result(order: Order, clientOrderId: string, flagged = false): PrintOrderResult {
+  if (order.merchantReference !== clientOrderId) throw new PrintFailure("order_mismatch");
+  const status = prodigiStatus(order.status);
+  const shipments: Shipment[] = [];
+  for (const item of order.shipments ?? []) {
+    if (item.status === "Cancelled" || item.cancelled) continue;
+    const url = URL.parse(item.tracking?.url ?? "");
+    shipments.push({ id: item.id, status: item.status, carrier: item.carrier?.name ?? undefined,
+      trackingNumber: item.tracking?.number ?? undefined,
+      trackingUrl: url && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.href : undefined });
+  }
+  if (status === "shipped" && (!shipments.length || shipments.some(s => s.status !== "Shipped")))
+    throw new PrintFailure("unknown_status");
+  const attention = flagged || order.issues?.length || order.status.issues?.length ||
+    Object.values(order.status.details ?? {}).includes("Error");
+  return { vendor: "prodigi", vendorOrderId: order.id, clientOrderId, status, shipments,
+    attention: attention ? "vendor_issues" : undefined };
 }
 
 export function defaultProdigiSku() {
   return process.env.PRODIGI_DEFAULT_SKU?.trim() || PRODIGI_SKU_US_BLANK_ENVELOPE;
 }
 
-function prepare(job: PrintJob) {
-  const parsed = PrintJobSchema.parse({ ...job,
-    sku: job.sku?.trim() || defaultProdigiSku() });
-  if (parsed.recipient.country_code.toUpperCase() === "US" &&
-      (parsed.fulfillment_mode === "direct_gift_mail" || parsed.sku.endsWith("-DIR")))
-    throw new Error("Prodigi US direct gift mail is unavailable");
+export function prepareProdigi(job: PrintJob) {
+  const parsed = normalize({ ...job, sku: job.sku?.trim() || defaultProdigiSku() });
+  if (parsed.fulfillment_mode === "direct_gift_mail"
+    ? parsed.recipient.country_code !== "GB" || parsed.sku !== DIRECT
+    : parsed.sku.toUpperCase().endsWith("-DIR")) throw new PrintFailure("validation");
   return parsed;
+}
+
+function validId(id: string) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new PrintFailure("validation");
+  return id;
+}
+
+function token(secret: string, ref: string, generation: number) {
+  if (!secret || !Number.isSafeInteger(generation) || generation < 1) throw new PrintFailure("configuration");
+  return createHmac("sha256", secret).update(JSON.stringify(["prodigi", ref, generation])).digest("hex");
 }
 
 export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
@@ -81,131 +115,168 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
 
   constructor(private readonly config: ProdigiAdapterConfig = {}) {
     this.baseUrl = (config.baseUrl?.trim() || process.env.PRODIGI_BASE_URL?.trim() ||
-      (config.sandbox === false ? "https://api.prodigi.com/v4.0" : "https://api.sandbox.prodigi.com/v4.0"))
-      .replace(/\/+$/, "");
+      (config.sandbox === false ? LIVE : SANDBOX)).replace(/\/+$/, "");
+    if (![LIVE, SANDBOX].includes(this.baseUrl) ||
+        (config.sandbox !== undefined && config.sandbox !== (this.baseUrl === SANDBOX)))
+      throw new PrintFailure("configuration");
   }
 
-  private request(path: string, body?: object, key?: string) {
+  private request(path: string, body?: object, context?: PrintRequest, key?: string) {
     const apiKey = this.config.apiKey || process.env.PRODIGI_API_KEY;
-    if (!apiKey) throw new Error("Missing Prodigi API key");
+    if (!apiKey) throw new PrintFailure("configuration");
     return requestJson(this.config, this.baseUrl + path, {
-      "X-API-Key": apiKey, "Content-Type": "application/json",
-      ...(key && { "Idempotency-Key": key }),
-    }, body);
+      "X-API-Key": apiKey, "Content-Type": "application/json", ...(key && { "Idempotency-Key": key }),
+    }, body, context, !!key);
   }
 
-  private token(clientOrderId: string) {
+  private secret() {
     const secret = this.config.webhookSecret || process.env.PRINT_CALLBACK_TOKEN_SECRET;
-    if (!secret) throw new Error("Missing callback secret");
-    return createHmac("sha256", secret).update(clientOrderId).digest("hex");
+    if (!secret) throw new PrintFailure("configuration");
+    return secret;
   }
 
-  private callbackUrl(clientOrderId: string) {
+  private callbackUrl(ref: string, generation?: number) {
     const base = this.config.callbackBaseUrl || process.env.PRINT_CALLBACK_BASE_URL;
-    if (!base) return undefined; // poll-only mode
-    const url = new URL(base);
-    if (url.protocol !== "https:") throw new Error("Callback requires HTTPS");
-    url.searchParams.set("token", this.token(clientOrderId));
+    if (!base) return undefined;
+    const url = URL.parse(base);
+    if (!url || url.protocol !== "https:" || url.username || url.password || !generation)
+      throw new PrintFailure("configuration");
+    url.searchParams.set("token", token(this.secret(), ref, generation));
     return url.href;
   }
 
   async quote(job: PrintJob): Promise<PrintQuote> {
-    const { sku, recipient, copies } = prepare(job);
-    const data = quoteResponse.parse(await this.request("/quotes", {
+    const { sku, recipient, copies } = prepareProdigi(job);
+    const data = parse(quoteResponse, await this.request("/quotes", {
       shippingMethod: "Standard", destinationCountryCode: recipient.country_code, currencyCode: "USD",
       items: [{ sku, copies, attributes: {}, assets: [{ printArea: "default" }] }],
     }));
     const quote = data.quotes.find(q => !q.shipmentMethod || q.shipmentMethod.toLowerCase() === "standard");
-    if (!quote) throw new Error("Missing standard quote");
+    if (!quote) throw new PrintFailure("invalid_response");
+    const warnings = [...data.issues ?? [], ...quote.issues ?? []];
+    if ((data.outcome === "CreatedWithIssues" && !warnings.length) ||
+        warnings.some(i => i.errorCode !== "destinationCountryCode.UsSalesTaxWarning" || recipient.country_code !== "US"))
+      throw new PrintFailure("vendor_attention");
     const unit = quote.items?.[0]?.unitCost;
-    const total = usdCents(quote.costSummary.items.amount);
+    const summary = quote.costSummary;
+    const total = usdCents(summary.items.amount);
+    const shippingCostCents = usdCents(summary.shipping.amount);
+    if ((summary.totalTax && usdCents(summary.totalTax.amount)) ||
+        (summary.totalCost && usdCents(summary.totalCost.amount) !== total + shippingCostCents))
+      throw new PrintFailure("vendor_attention");
     const unitCostCents = unit ? usdCents(unit.amount) : Number((BigInt(total) + BigInt(copies) / 2n) / BigInt(copies));
-    if (!unitCostCents) throw new Error("Invalid unit price");
-    return { vendor: this.vendor, sku, unitCostCents, shippingCostCents: usdCents(quote.costSummary.shipping.amount),
-      currency: "USD", estimatedDispatchDays: 2 };
+    if (!unitCostCents) throw new PrintFailure("invalid_response");
+    return { vendor: this.vendor, sku, unitCostCents, shippingCostCents, currency: "USD", estimatedDispatchDays: 2 };
   }
 
-  async submit(job: PrintJob, idempotencyKey: string) {
-    if (!idempotencyKey.trim()) throw new Error("Missing idempotency key");
-    const { sku, recipient: r, client_order_id: ref, artwork_url, copies } = prepare(job);
+  async submit(job: PrintJob, idempotencyKey: string, context?: PrintRequest): Promise<PrintOrderResult> {
+    if (!idempotencyKey.trim()) throw new PrintFailure("validation");
+    const { sku, recipient: r, client_order_id: ref, artwork_url, copies } = prepareProdigi(job);
+    const asset = URL.parse(artwork_url);
+    const hosts = process.env.PRINT_ASSET_ALLOWED_HOSTS?.split(",").map(v => v.trim().toLowerCase());
+    if (!asset || asset.protocol !== "https:" || asset.username || asset.password || !hosts?.includes(asset.host))
+      throw new PrintFailure("validation");
     const data = await this.request("/orders", {
-      merchantReference: ref, idempotencyKey, callbackUrl: this.callbackUrl(ref), shippingMethod: "Standard",
+      merchantReference: ref, idempotencyKey, callbackUrl: this.callbackUrl(ref, context?.generation), shippingMethod: "Standard",
       recipient: { name: r.name, email: r.email, phoneNumber: r.phone, address: {
         line1: r.line1, line2: r.line2, postalOrZipCode: r.postal_code, countryCode: r.country_code,
         townOrCity: r.city, stateOrCounty: r.state,
       } },
       items: [{ merchantReference: ref + "-item-1", sku, copies, sizing: "fillPrintArea",
         assets: [{ printArea: "default", url: artwork_url }] }],
-    }, idempotencyKey);
-    const response = z.object({
-      outcome: z.enum(["Created", "AlreadyExists", "CreatedWithIssues"]), order: orderSchema,
-    }).parse(data);
-    return result(response.order, ref);
-  }
-
-  async lookup(clientOrderId: string) {
-    const data = await this.request("/orders?merchantReferences=" + encodeURIComponent(clientOrderId));
-    const { orders } = z.object({ outcome: z.literal("Ok"), orders: z.array(orderSchema) }).parse(data);
-    const matches = orders.filter(o => o.merchantReference === clientOrderId);
-    if (matches.length > 1) throw new Error("Ambiguous Prodigi reference");
-    return matches[0] ? result(matches[0], clientOrderId) : null;
-  }
-
-  private async fetchOrder(id: string) {
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid Prodigi order id");
+    }, context, idempotencyKey);
+    const response = parse(z.object({ outcome: z.string(), order: z.object({
+      id: z.string().min(1), merchantReference: z.string().optional(),
+    }).passthrough(), issues }), data);
+    if (response.order.merchantReference && response.order.merchantReference !== ref) throw new PrintFailure("order_mismatch");
+    const accepted = { vendor: this.vendor, vendorOrderId: validId(response.order.id), clientOrderId: ref, status: "accepted" } as const;
+    if (response.outcome.toLowerCase() === "onhold") return { ...accepted, attention: "on_hold" };
+    // A create response with an ID must reach the store even when its state is unusable.
     try {
-      const data = await this.request("/orders/" + encodeURIComponent(id));
-      const { order } = z.object({ outcome: z.literal("Ok"), order: orderSchema }).parse(data);
-      if (order.id !== id) throw new Error("Mismatched Prodigi order");
+      return result(parse(orderSchema, response.order), ref,
+        !["Created", "AlreadyExists"].includes(response.outcome) || !!response.issues?.length);
+    } catch {
+      return { ...accepted, attention: "unknown_status" };
+    }
+  }
+
+  async lookup(clientOrderId: string, context?: PrintRequest) {
+    const data = await this.request("/orders?merchantReferences=" + encodeURIComponent(clientOrderId), undefined, context);
+    const { orders, hasMore } = parse(z.object({ outcome: z.literal("Ok"), orders: z.array(orderSchema), hasMore: z.boolean().optional() }), data);
+    if (hasMore || orders.length > 1) throw new PrintFailure("order_mismatch");
+    return orders[0] ? result(orders[0], clientOrderId) : null;
+  }
+
+  private async fetchOrder(id: string, context?: PrintRequest) {
+    try {
+      const data = await this.request("/orders/" + validId(id), undefined, context);
+      const { order } = parse(z.object({ outcome: z.literal("Ok"), order: orderSchema }), data);
+      if (order.id !== id) throw new PrintFailure("order_mismatch");
       return order;
     } catch (error) {
-      if (error instanceof PrintHttpError && error.status === 404) return null;
+      if (error instanceof PrintHttpError && error.status === 404 && error.missingEntity) return null;
       throw error;
     }
   }
 
-  async lookupByVendorId(id: string, clientOrderId: string) {
-    const order = await this.fetchOrder(id);
+  async lookupByVendorId(id: string, clientOrderId: string, context?: PrintRequest) {
+    const order = await this.fetchOrder(id, context);
     return order ? result(order, clientOrderId) : null;
   }
 
-  async cancel(id: string) {
-    const path = "/orders/" + encodeURIComponent(id) + "/actions";
-    const actions = z.object({ outcome: z.literal("Ok"), cancel: z.object({ isAvailable: z.string() }) })
-      .parse(await this.request(path));
-    if (actions.cancel.isAvailable !== "Yes") return { cancelled: false, reason: "Cancellation unavailable" };
-    const { outcome } = z.object({ outcome: z.string() }).parse(await this.request(path + "/cancel", {}));
-    return outcome === "Cancelled" ? { cancelled: true } : { cancelled: false, reason: "Cancellation not confirmed" };
+  async cancel(id: string, context?: PrintRequest) {
+    const path = "/orders/" + validId(id) + "/actions";
+    const actions = parse(z.object({ outcome: z.literal("Ok"), cancel: z.object({ isAvailable: z.string() }) }),
+      await this.request(path, undefined, context));
+    let lostReply: unknown;
+    if (actions.cancel.isAvailable === "Yes") {
+      try { await this.request(path + "/cancel", {}, context); }
+      catch (error) {
+        if (!(error instanceof PrintHttpError) || error.status === 429) throw error;
+        lostReply = error;
+      }
+    }
+    const current = await this.fetchOrder(id, context);
+    if (current && prodigiStatus(current.status) === "cancelled") return { cancelled: true };
+    if (lostReply) throw lostReply;
+    return { cancelled: false, reason: "Cancellation not confirmed" };
   }
 
   async verifyWebhook(rawBody: string, callbackToken: string | null) {
-    if (!callbackToken || callbackToken.length !== 64) throw new Error("Invalid callback token");
+    if (!callbackToken || !/^[a-f0-9]{64}$/.test(callbackToken)) throw new PrintFailure("invalid_callback");
     let body: unknown;
-    try { body = JSON.parse(rawBody); } catch { throw new Error("Malformed callback"); }
-    const payload = z.object({ data: z.object({ order: z.object({
+    try { body = JSON.parse(rawBody); } catch { throw new PrintFailure("invalid_callback"); }
+    const payload = parse(z.object({ data: z.object({ order: z.object({
       id: z.string().min(1), merchantReference: z.string().min(1),
-    }) }) }).parse(body);
-    const { id, merchantReference } = payload.data.order;
-    const expected = Buffer.from(this.token(merchantReference));
-    const supplied = Buffer.from(callbackToken);
-    if (supplied.length !== expected.length || !timingSafeEqual(expected, supplied))
-      throw new Error("Invalid callback token");
+    }) }) }), body);
+    const { id, merchantReference: ref } = payload.data.order;
+    const secrets = [this.secret(), this.config.previousWebhookSecret || process.env.PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS];
+    const binding = await this.config.callbackBinding?.(ref);
+    if (!binding || binding.vendorOrderId !== id) throw new PrintFailure("invalid_callback");
+    const matches = secrets.map(secret => secret &&
+      timingSafeEqual(Buffer.from(token(secret, ref, binding.generation)), Buffer.from(callbackToken)));
+    if (!matches.some(Boolean)) throw new PrintFailure("invalid_callback");
+    if (!await this.config.claimCallback?.(id)) throw new PrintFailure("callback_throttled");
     const order = await this.fetchOrder(id);
-    if (!order) throw new Error("Unknown callback order");
-    const { status } = result(order, merchantReference);
-    const shipment = order.shipments?.[0];
+    if (!order) throw new PrintFailure("order_mismatch");
+    const { status, shipments, attention } = result(order, ref);
+    const shipment = shipments?.[0];
     const occurred_at = new Date(order.lastUpdated || order.created || "").toISOString();
     const event = {
-      vendor: this.vendor, vendor_order_id: id, client_order_id: merchantReference, status,
-      tracking_number: shipment?.tracking?.number || undefined, tracking_url: shipment?.tracking?.url || undefined,
-      carrier: shipment?.carrier?.name || undefined, occurred_at,
+      vendor: this.vendor, vendor_order_id: id, client_order_id: ref, status,
+      tracking_number: shipment?.trackingNumber,
+      tracking_url: shipment?.trackingUrl?.startsWith("https:") ? shipment.trackingUrl : undefined,
+      carrier: shipment?.carrier, occurred_at,
     };
-    return PrintEventSchema.parse({ ...event, event_id: createHash("sha256").update(JSON.stringify(event)).digest("hex") });
+    const event_id = createHash("sha256").update(JSON.stringify([event, shipments, attention])).digest("hex");
+    return { ...parse(PrintEventSchema, { ...event, event_id }), shipments, attention };
   }
 
   async requestDeletion(vendorOrderId: string): Promise<PrintVendorDeletionResult> {
-    const ticket = await this.config.deletionDispatcher?.dispatchDeletionTicket(vendorOrderId);
-    return { vendor: this.vendor, vendorOrderId, status: "outstanding", ticketId: ticket?.ticketId,
-      expectedCompletionDays: ticket?.expectedCompletionDays ?? 45 };
+    if (!this.config.deletionDispatcher) throw new PrintFailure("missing_dispatcher");
+    const ticket = await this.config.deletionDispatcher.dispatchDeletionTicket(vendorOrderId);
+    if (!ticket.ticketId?.trim() || !Number.isSafeInteger(ticket.expectedCompletionDays) || ticket.expectedCompletionDays <= 0)
+      throw new PrintFailure("invalid_response");
+    return { vendor: this.vendor, vendorOrderId, status: "outstanding", ...ticket };
   }
 }

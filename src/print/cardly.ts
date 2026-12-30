@@ -1,14 +1,13 @@
 import { z } from "zod";
-import { type PrintJob, PrintJobSchema } from "../contract/jan-v1-contract.js";
+import type { PrintJob } from "../contract/jan-v1-contract.js";
 import type { PrintFulfillmentAdapter, PrintOrderResult, PrintQuote } from "./adapter.js";
-import { requestJson, PrintHttpError, type Transport } from "./http.js";
+import { normalize } from "./address.js";
+import { parse, PrintFailure, requestJson, type PrintRequest, type Transport } from "./http.js";
 
 export interface CardlyConfig extends Transport {
   apiKey: string;
-  /** Resolve the immutable, pre-uploaded artwork for this generation. */
-  artworkId(job: PrintJob): Promise<string>;
-  vendorOrderId(clientOrderId: string): Promise<string | null>;
-  /** The quote API returns credits. Supply the contracted USD pricing separately. */
+  artworkId(job: PrintJob, signal?: AbortSignal): Promise<string>;
+  vendorOrderId(clientOrderId: string, signal?: AbortSignal): Promise<string | null>;
   price(creditCost: number): Pick<PrintQuote, "unitCostCents" | "shippingCostCents" | "estimatedDispatchDays">;
 }
 
@@ -19,34 +18,44 @@ const order = z.object({
   })).optional(),
 });
 
-function result(data: z.infer<typeof order>, clientOrderId: string): PrintOrderResult {
+function result(data: z.infer<typeof order>, clientOrderId: string, warned: boolean): PrintOrderResult {
   const timing = data.items?.[0]?.timings;
-  const state = data.status.toLowerCase();
-  const status = state === "cancelled" ? "cancelled" : state === "failed" ? "failed"
-    : timing?.shipped || state === "shipped" ? "shipped" : timing?.lodged ? "in_production" : "accepted";
-  return { vendor: "cardly", clientOrderId, vendorOrderId: data.id, status };
+  let status: PrintOrderResult["status"];
+  switch (data.status.toLowerCase()) {
+    case "cancelled": case "canceled": status = "cancelled"; break;
+    case "failed": case "refunded": case "declined": status = "failed"; break;
+    case "shipped": case "dispatched": status = "shipped"; break;
+    case "delivered": status = "delivered"; break;
+    case "new": case "paid":
+      status = timing?.shipped ? "shipped" : timing?.lodged ? "in_production" : "accepted";
+      break;
+    default: throw new PrintFailure("unknown_status");
+  }
+  return { vendor: "cardly", clientOrderId, vendorOrderId: data.id, status, attention: warned ? "vendor_issues" : undefined };
 }
 
+/** UNVERIFIED against a live Cardly account. Requires explicit qualification. */
 export class CardlyFulfillmentAdapter implements PrintFulfillmentAdapter {
   readonly vendor = "cardly" as const;
   constructor(private readonly config: CardlyConfig) {}
 
-  private async request(path: string, body?: object, key?: string) {
-    if (!this.config.apiKey) throw new Error("Missing Cardly configuration");
+  private async request(path: string, body?: object, context?: PrintRequest, key?: string) {
+    if (!this.config.apiKey) throw new PrintFailure("configuration");
     const response = await requestJson(this.config, "https://api.card.ly/v2/orders" + path, {
       "API-Key": this.config.apiKey, "Content-Type": "text/json", ...(key && { "Idempotency-Key": key }),
-    }, body);
-    return z.object({ state: z.object({ status: z.literal("OK") }), data: z.unknown() }).parse(response).data;
+    }, body, context, !!key);
+    return parse(z.object({ state: z.object({ status: z.enum(["OK", "WARN"]) }), data: z.unknown() }), response);
   }
 
-  private async line(job: PrintJob) {
-    const parsed = PrintJobSchema.parse(job);
+  private async line(job: PrintJob, signal?: AbortSignal) {
+    const parsed = normalize(job);
     const r = parsed.recipient;
-    if (parsed.fulfillment_mode !== "direct_gift_mail" || r.country_code.toUpperCase() !== "US" || !r.state)
-      throw new Error("Cardly requires US direct gift mail with a region");
-    const artwork = await this.config.artworkId(parsed);
-    if (!artwork) throw new Error("Missing Cardly artwork");
-    const [firstName, ...rest] = r.name.trim().split(/\s+/);
+    if (parsed.fulfillment_mode !== "direct_gift_mail" || r.country_code !== "US")
+      throw new PrintFailure("validation");
+    const artwork = await this.config.artworkId(parsed, signal);
+    signal?.throwIfAborted();
+    if (!artwork) throw new PrintFailure("configuration");
+    const [firstName, ...rest] = r.name.split(/\s+/);
     return { artwork, shipToMe: false, recipient: {
       firstName, lastName: rest.join(" ") || undefined, address: r.line1, address2: r.line2,
       city: r.city, region: r.state, postcode: r.postal_code, country: "US",
@@ -54,37 +63,35 @@ export class CardlyFulfillmentAdapter implements PrintFulfillmentAdapter {
   }
 
   async quote(job: PrintJob): Promise<PrintQuote> {
-    const data = await this.request("/quote", await this.line(job));
-    const { order } = z.object({ order: z.object({ creditCost: z.number().nonnegative() }) }).parse(data);
-    const pricing = this.config.price(order.creditCost);
+    const { state, data } = await this.request("/quote", await this.line(job));
+    if (state.status !== "OK") throw new PrintFailure("vendor_attention");
+    const quote = parse(z.object({ order: z.object({ creditCost: z.number().nonnegative() }) }), data);
+    const pricing = this.config.price(quote.order.creditCost);
     for (const value of Object.values(pricing)) {
-      if (!Number.isSafeInteger(value) || value < 0) throw new Error("Invalid Cardly pricing");
+      if (!Number.isSafeInteger(value) || value < 0) throw new PrintFailure("configuration");
     }
     return { vendor: this.vendor, sku: job.sku, currency: "USD", ...pricing };
   }
 
-  async submit(job: PrintJob, key: string) {
-    if (!key.trim() || key.length > 64) throw new Error("Invalid Cardly idempotency key");
-    const data = await this.request("/place", {
-      purchaseOrderNumber: job.client_order_id, lines: [{ ...await this.line(job), quantity: job.copies }],
-    }, key);
-    return result(z.object({ order }).parse(data).order, job.client_order_id);
+  async submit(job: PrintJob, key: string, context?: PrintRequest) {
+    if (!key.trim() || key.length > 64) throw new PrintFailure("validation");
+    const { data, state } = await this.request("/place", {
+      purchaseOrderNumber: job.client_order_id, lines: [{ ...await this.line(job, context?.signal), quantity: job.copies }],
+    }, context, key);
+    return result(parse(z.object({ order }), data).order, job.client_order_id, state.status === "WARN");
   }
 
-  async lookup(clientOrderId: string) {
-    const id = await this.config.vendorOrderId(clientOrderId);
-    return id ? this.lookupByVendorId(id, clientOrderId) : null;
+  async lookup(clientOrderId: string, context?: PrintRequest) {
+    const id = await this.config.vendorOrderId(clientOrderId, context?.signal);
+    return id ? this.lookupByVendorId(id, clientOrderId, context) : null;
   }
 
-  async lookupByVendorId(id: string, clientOrderId: string) {
-    try {
-      const data = order.parse(await this.request("/" + encodeURIComponent(id)));
-      if (data.id !== id) throw new Error("Mismatched Cardly order");
-      return result(data, clientOrderId);
-    } catch (error) {
-      if (error instanceof PrintHttpError && error.status === 404) return null;
-      throw error;
-    }
+  async lookupByVendorId(id: string, clientOrderId: string, context?: PrintRequest) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new PrintFailure("validation");
+    const { data, state } = await this.request("/" + id, undefined, context);
+    const current = parse(order, data);
+    if (current.id !== id) throw new PrintFailure("order_mismatch");
+    return result(current, clientOrderId, state.status === "WARN");
   }
 
   async cancel(_id: string) {
