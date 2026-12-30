@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { recordEvidence } from "../chaos/support/index.js";
 import { CUSTOMER_FACING_CLASSES, LoadConfig, LoadReport, formatSummary, runLoad } from "./harness.js";
+import { writeGateMetrics } from "./metrics.js";
 
 const CUSTOMERS = Number(process.env.LOAD_CUSTOMERS ?? 1000);
 const SEED = Number(process.env.LOAD_SEED ?? 20270214);
@@ -43,6 +44,7 @@ describe("load: synthetic customer day", () => {
       const report = await runLoad({ customers: CUSTOMERS, seed: SEED });
       console.log(formatSummary(report));
       evidence("load-1k", report);
+      writeGateMetrics(report);
 
       expectInvariants(report);
       expectP95Budget(report);
