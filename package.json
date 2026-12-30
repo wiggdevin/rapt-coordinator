@@ -1,0 +1,25 @@
+{
+  "name": "@rapt/coordinator",
+  "version": "0.1.0",
+  "description": "Rapt AR Cards — Two-phase WAL (Log A + Witness B), atomic decision mutex, serialized Vercel staged promotion coordinator, and PrintFulfillmentAdapter (Prodigi v5)",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./dist/index.js",
+    "./contract": "./dist/contract/jan-v1-contract.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.4"
+  }
+}

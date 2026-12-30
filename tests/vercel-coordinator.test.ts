@@ -1,0 +1,485 @@
+import { describe, expect, it } from "vitest";
+import {
+  IncompatibleShellError,
+  PrimaryPublicationAdapter,
+  PublicationRejectedError,
+  RevokedTokenError,
+  SerializedShellCoordinator,
+  SettlementFreezeError,
+  VercelApiClient,
+  VercelProjectSettlementInfo,
+  compareSemver,
+} from "../src/coordinator/vercel.js";
+import {
+  InMemoryObjectStore,
+  InMemoryWitnessStore,
+  TwoPhaseLedger,
+  sha256Hex,
+} from "../src/ledger/wal.js";
+
+class FakeVercelApiClient implements VercelApiClient {
+  public productionDeploymentId: string | null = "dpl-A";
+  public lastAliasRequest: VercelProjectSettlementInfo["lastAliasRequest"] = {
+    fromDeploymentId: "dpl-0",
+    toDeploymentId: "dpl-A",
+    jobStatus: "succeeded",
+    requestedAt: 1000,
+    type: "promote",
+  };
+  public validTokens = new Set<string>(["tok-old", "tok-new"]);
+  public rollback409Count = 0;
+  public rollbackOutcome: "succeeded" | "failed" | "skipped" = "succeeded";
+  public neverSettle = false;
+  public rollbackCalls: string[] = [];
+  private reqCounter = 1000;
+
+  private checkToken(token: string) {
+    if (!this.validTokens.has(token)) {
+      throw new RevokedTokenError(403, "invalidToken");
+    }
+  }
+
+  async promote(_projectId: string, deploymentId: string, token: string): Promise<{ status: number }> {
+    this.checkToken(token);
+    const prev = this.productionDeploymentId;
+    this.productionDeploymentId = deploymentId;
+    this.reqCounter += 1000;
+    this.lastAliasRequest = {
+      fromDeploymentId: prev,
+      toDeploymentId: deploymentId,
+      jobStatus: "succeeded",
+      requestedAt: this.reqCounter,
+      type: "promote",
+    };
+    return { status: 202 };
+  }
+
+  async rollback(_projectId: string, deploymentId: string, token: string): Promise<{ status: number }> {
+    this.checkToken(token);
+    this.rollbackCalls.push(deploymentId);
+    if (this.rollback409Count > 0) {
+      this.rollback409Count -= 1;
+      return { status: 409 };
+    }
+    const prev = this.productionDeploymentId;
+    this.reqCounter += 1000;
+    if (this.rollbackOutcome === "succeeded") {
+      this.productionDeploymentId = deploymentId;
+    }
+    this.lastAliasRequest = {
+      fromDeploymentId: prev,
+      toDeploymentId: deploymentId,
+      jobStatus: this.rollbackOutcome,
+      requestedAt: this.reqCounter,
+      type: "rollback",
+    };
+    return { status: 201 };
+  }
+
+  async getSettlementInfo(_projectId: string, token: string): Promise<VercelProjectSettlementInfo> {
+    this.checkToken(token);
+    if (this.neverSettle) {
+      return {
+        productionDeploymentId: "dpl-A",
+        lastAliasRequest: {
+          fromDeploymentId: "dpl-A",
+          toDeploymentId: "dpl-B",
+          jobStatus: "in-progress",
+          requestedAt: this.reqCounter + 500,
+          type: "promote",
+        },
+      };
+    }
+    return {
+      productionDeploymentId: this.productionDeploymentId,
+      lastAliasRequest: this.lastAliasRequest,
+    };
+  }
+}
+
+describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs", () => {
+  it("executes coordinated forward publication and auto-reverts shell on concurrent withdrawal", async () => {
+    const store = new InMemoryObjectStore();
+    const witness = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(store, witness);
+    const vercel = new FakeVercelApiClient();
+    const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
+
+    let checkCount = 0;
+    const activated: string[] = [];
+    const primary: PrimaryPublicationAdapter = {
+      async validatePreconditions() {
+        checkCount += 1;
+        return checkCount === 2 ? { ok: false, reason: "concurrent_withdrawal" } : { ok: true };
+      },
+      async activatePointerAndConsumeApproval(p) {
+        activated.push(p.approvalId);
+      },
+      async isPointerActivatedAndApprovalConsumed(id) {
+        return activated.includes(id);
+      },
+      async revertEditionPointersBeforeShellRollback() {},
+    };
+
+    await expect(
+      coord.executeForwardPublication({
+        holderId: "ci-pub",
+        tokenId: "tok-new",
+        token: "tok-new",
+        opId: "op-fwd-1",
+        intentId: "int-fwd-1",
+        minShellVersion: "1.0.0",
+        publicationRev: 1,
+        pollIntervalMs: 0,
+        retryBackoffMs: 0,
+        primary,
+        approval: {
+          approval_id: "appr-fwd-1",
+          edition_id: "date-book-v1",
+          release_epoch: 1,
+          git_sha: "abc1234",
+          deployment_id: "dpl-B",
+          env_config_digest: sha256Hex("env"),
+          bundle_sha256: sha256Hex("bundle"),
+          release_rev: 1,
+          rights_rev: 1,
+          receipt_id: "rcpt-1",
+          proposer_id: "ci-bot",
+          approver_id: "devin-passkey",
+          pre_signed_rollback_targets: ["dpl-A"],
+          nonce: "n1",
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          signature: "sig-ok",
+        },
+      }),
+    ).rejects.toBeInstanceOf(PublicationRejectedError);
+
+    expect(vercel.productionDeploymentId).toBe("dpl-A"); // Cleanly reverted!
+    expect(await coord.readLease()).toBeNull();
+    expect((await ledger.getDecision("op-fwd-1"))?.record.decision).toBe("ABORT");
+  });
+
+  it("handles pre-PROPOSE vs post-PROPOSE ABORT accurately and refuses unwitnessed EPOCH_INCREMENT or failed rollback", async () => {
+    const store = new InMemoryObjectStore();
+    const witness = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(store, witness);
+    const vercel = new FakeVercelApiClient();
+    const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
+
+    const baseline = await vercel.getSettlementInfo("prj_rapt", "tok-old");
+    await coord.acquireLease({
+      holderId: "ci-1",
+      tokenId: "tok-old",
+      intent: {
+        intent_id: "int-100",
+        op_id: "op-post-propose-100",
+        publication_rev: 5,
+        expected_epoch: 1,
+        action: "PROMOTE",
+        prev_deployment_id: "dpl-A",
+        target_deployment_id: "dpl-B",
+        prev_last_alias_request: baseline.lastAliasRequest,
+        started_at: new Date().toISOString(),
+      },
+    });
+    await vercel.promote("prj_rapt", "dpl-B", "tok-old");
+
+    // Write a PROPOSE so recovery MUST use ref_seq (not ref_intent_id!)
+    const prop = await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-post-propose-100",
+      op_type: "EDITION_POINTER_SET",
+      payload: {
+        edition_id: "date-book-v1",
+        bundle_sha256: sha256Hex("b"),
+        min_shell_version: "1.0.0",
+        publication_rev: 5,
+        release_epoch: 1,
+      },
+    });
+
+    // If rollback terminates as 'failed', MUST retain lease and throw SettlementFreezeError!
+    vercel.rollbackOutcome = "failed";
+    await expect(
+      coord.recoverOrEmergencyRollback({
+        newHolderId: "emergency-owner",
+        newTokenId: "tok-new",
+        newToken: "tok-new",
+        rollbackTargetDeploymentId: "dpl-A",
+        rollbackTargetShellVersion: "1.2.0",
+        primaryDbRecovered: false,
+        activeEditionMinShellVersions: ["1.0.0"],
+        pollIntervalMs: 0,
+        retryBackoffMs: 0,
+      }),
+    ).rejects.toBeInstanceOf(SettlementFreezeError);
+
+    expect(await coord.readLease()).not.toBeNull(); // Lease RETAINED on failed rollback!
+    const dec = await ledger.getDecision("op-post-propose-100");
+    expect(dec?.record.decision).toBe("ABORT");
+    expect(dec?.record.ref_seq).toBe(prop.entry.seq); // Correctly referenced PROPOSE ref_seq!
+  });
+
+  it("blocks rollback even when primaryDbRecovered=true unless primaryPointerActivatedAndApprovalConsumed=true", async () => {
+    const store = new InMemoryObjectStore();
+    const witness = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(store, witness);
+    const vercel = new FakeVercelApiClient();
+    const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
+
+    const baseline = await vercel.getSettlementInfo("prj_rapt", "tok-old");
+    await coord.acquireLease({
+      holderId: "ci-2",
+      tokenId: "tok-old",
+      intent: {
+        intent_id: "int-200",
+        op_id: "op-committed-200",
+        publication_rev: 6,
+        expected_epoch: 1,
+        action: "PROMOTE",
+        prev_deployment_id: "dpl-A",
+        target_deployment_id: "dpl-B",
+        prev_last_alias_request: baseline.lastAliasRequest,
+        started_at: new Date().toISOString(),
+      },
+    });
+    await vercel.promote("prj_rapt", "dpl-B", "tok-old");
+    const prop = await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-committed-200",
+      op_type: "EDITION_POINTER_SET",
+      payload: {
+        edition_id: "date-book-v1",
+        bundle_sha256: sha256Hex("b2"),
+        min_shell_version: "2.0.0",
+        publication_rev: 6,
+        release_epoch: 1,
+        approval_id: "appr-200",
+      },
+    });
+    await ledger.commitGrant({ epoch: 1, op_id: "op-committed-200", ref_seq: prop.entry.seq });
+
+    const res = await coord.recoverOrEmergencyRollback({
+      newHolderId: "emergency-owner",
+      newTokenId: "tok-new",
+      newToken: "tok-new",
+      rollbackTargetDeploymentId: "dpl-A",
+      rollbackTargetShellVersion: "2.0.0",
+      primaryDbRecovered: true,
+      primaryPointerActivatedAndApprovalConsumed: false, // NOT yet activated!
+      activeEditionMinShellVersions: ["2.0.0"],
+      pollIntervalMs: 0,
+      retryBackoffMs: 0,
+    });
+
+    expect(res.status).toBe("blocked_pending_primary_activation");
+    expect(vercel.rollbackCalls).toEqual([]);
+    expect(await coord.readLease()).not.toBeNull();
+  });
+
+  it("handles semver prerelease ordering and incompatible shell refusal correctly", async () => {
+    expect(compareSemver("1.0.0-alpha", "1.0.0")).toBeLessThan(0);
+    expect(compareSemver("1.0.0", "1.0.0-rc.1")).toBeGreaterThan(0);
+    expect(compareSemver("2.0.0", "1.9.9")).toBeGreaterThan(0);
+
+    const store = new InMemoryObjectStore();
+    const witness = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(store, witness);
+    const vercel = new FakeVercelApiClient();
+    const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
+    const baseline = await vercel.getSettlementInfo("prj_rapt", "tok-old");
+    await coord.acquireLease({
+      holderId: "ci-3",
+      tokenId: "tok-old",
+      intent: {
+        intent_id: "int-300",
+        op_id: "op-300",
+        publication_rev: 7,
+        expected_epoch: 1,
+        action: "PROMOTE",
+        prev_deployment_id: "dpl-A",
+        target_deployment_id: "dpl-B",
+        prev_last_alias_request: baseline.lastAliasRequest,
+        started_at: new Date().toISOString(),
+      },
+    });
+    await vercel.promote("prj_rapt", "dpl-B", "tok-old");
+
+    await expect(
+      coord.recoverOrEmergencyRollback({
+        newHolderId: "emergency-owner",
+        newTokenId: "tok-new",
+        newToken: "tok-new",
+        rollbackTargetDeploymentId: "dpl-A",
+        rollbackTargetShellVersion: "1.0.0-rc.1",
+        primaryDbRecovered: true,
+        activeEditionMinShellVersions: ["1.0.0"],
+        pollIntervalMs: 0,
+        retryBackoffMs: 0,
+      }),
+    ).rejects.toBeInstanceOf(IncompatibleShellError);
+  });
+
+  it("aborts post-PROPOSE and rolls back shell if withdrawal occurs between PROPOSE and COMMIT", async () => {
+    const store = new InMemoryObjectStore();
+    const witness = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(store, witness);
+    const vercel = new FakeVercelApiClient();
+    const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
+
+    let checkCount = 0;
+    const primary: PrimaryPublicationAdapter = {
+      async validatePreconditions() {
+        checkCount += 1;
+        // 1 = pre-check, 2 = post-shell check, 3 = post-PROPOSE pre-COMMIT check!
+        if (checkCount === 3) {
+          await ledger.recordRestriction({
+            epoch: 1,
+            op_id: "op-wd-during-propose",
+            op_type: "WITHDRAW_EDITION",
+            payload: { edition_id: "date-book-v1" },
+          });
+          return { ok: false, reason: "withdrawn_after_propose" };
+        }
+        return { ok: true };
+      },
+      async activatePointerAndConsumeApproval() {
+        throw new Error("MUST NOT activate withdrawn edition!");
+      },
+      async isPointerActivatedAndApprovalConsumed() {
+        return false;
+      },
+      async revertEditionPointersBeforeShellRollback() {},
+    };
+
+    await expect(
+      coord.executeForwardPublication({
+        holderId: "ci-pub",
+        tokenId: "tok-new",
+        token: "tok-new",
+        opId: "op-fwd-postprop",
+        intentId: "int-fwd-postprop",
+        minShellVersion: "1.0.0",
+        publicationRev: 2,
+        pollIntervalMs: 0,
+        retryBackoffMs: 0,
+        primary,
+        approval: {
+          approval_id: "appr-postprop",
+          edition_id: "date-book-v1",
+          release_epoch: 1,
+          git_sha: "def5678",
+          deployment_id: "dpl-B",
+          env_config_digest: sha256Hex("env"),
+          bundle_sha256: sha256Hex("bundle"),
+          release_rev: 2,
+          rights_rev: 1,
+          receipt_id: "rcpt-2",
+          proposer_id: "ci-bot",
+          approver_id: "devin-passkey",
+          pre_signed_rollback_targets: ["dpl-A"],
+          nonce: "n2",
+          expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          signature: "sig-ok",
+        },
+      }),
+    ).rejects.toBeInstanceOf(PublicationRejectedError);
+
+    expect(vercel.productionDeploymentId).toBe("dpl-A"); // Shell rolled back cleanly!
+    expect(await coord.readLease()).toBeNull();
+    const dec = await ledger.getDecision("op-fwd-postprop");
+    expect(dec?.record.decision).toBe("ABORT");
+    expect(dec?.record.ref_seq).toBeDefined();
+  });
+
+  it("orders numeric SemVer prereleases accurately (rc.2 < rc.10) and checks primary adapter directly for the exact op approval", async () => {
+    expect(compareSemver("1.0.0-rc.2", "1.0.0-rc.10")).toBeLessThan(0);
+    expect(compareSemver("1.0.0-rc.10", "1.0.0-rc.2")).toBeGreaterThan(0);
+    expect(compareSemver("1.0.0-1", "1.0.0-alpha")).toBeLessThan(0);
+
+    const store = new InMemoryObjectStore();
+    const witness = new InMemoryWitnessStore();
+    const ledger = new TwoPhaseLedger(store, witness);
+    const vercel = new FakeVercelApiClient();
+    const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
+
+    // Earlier committed edition with a DIFFERENT approvalId
+    const pEarlier = await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-earlier-ed",
+      op_type: "EDITION_POINTER_SET",
+      payload: {
+        edition_id: "earlier-ed",
+        bundle_sha256: sha256Hex("b-earlier"),
+        min_shell_version: "1.0.0",
+        publication_rev: 1,
+        release_epoch: 1,
+        approval_id: "appr-earlier",
+      },
+    });
+    await ledger.commitGrant({ epoch: 1, op_id: "op-earlier-ed", ref_seq: pEarlier.entry.seq });
+
+    const baseline = await vercel.getSettlementInfo("prj_rapt", "tok-old");
+    await coord.acquireLease({
+      holderId: "ci-4",
+      tokenId: "tok-old",
+      intent: {
+        intent_id: "int-400",
+        op_id: "op-target-400",
+        publication_rev: 2,
+        expected_epoch: 1,
+        action: "PROMOTE",
+        prev_deployment_id: "dpl-A",
+        target_deployment_id: "dpl-B",
+        prev_last_alias_request: baseline.lastAliasRequest,
+        started_at: new Date().toISOString(),
+      },
+    });
+    await vercel.promote("prj_rapt", "dpl-B", "tok-old");
+
+    const pTarget = await ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-target-400",
+      op_type: "EDITION_POINTER_SET",
+      payload: {
+        edition_id: "target-ed",
+        bundle_sha256: sha256Hex("b-target"),
+        min_shell_version: "1.0.0",
+        publication_rev: 2,
+        release_epoch: 1,
+        approval_id: "appr-target-400",
+      },
+    });
+    await ledger.commitGrant({ epoch: 1, op_id: "op-target-400", ref_seq: pTarget.entry.seq });
+
+    const queriedApprovals: string[] = [];
+    const primary: PrimaryPublicationAdapter = {
+      async validatePreconditions() {
+        return { ok: true };
+      },
+      async activatePointerAndConsumeApproval() {},
+      async isPointerActivatedAndApprovalConsumed(id) {
+        queriedApprovals.push(id);
+        return id === "appr-earlier"; // Earlier is active, target is NOT!
+      },
+      async revertEditionPointersBeforeShellRollback() {},
+    };
+
+    const res = await coord.recoverOrEmergencyRollback({
+      newHolderId: "emergency-owner",
+      newTokenId: "tok-new",
+      newToken: "tok-new",
+      rollbackTargetDeploymentId: "dpl-A",
+      rollbackTargetShellVersion: "1.0.0",
+      primaryDbRecovered: true,
+      primaryPointerActivatedAndApprovalConsumed: true, // Caller lied — primary adapter MUST override!
+      primary,
+      activeEditionMinShellVersions: ["1.0.0"],
+      pollIntervalMs: 0,
+      retryBackoffMs: 0,
+    });
+
+    expect(queriedApprovals).toEqual(["appr-target-400"]);
+    expect(res.status).toBe("blocked_pending_primary_activation");
+  });
+});
