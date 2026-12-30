@@ -26,6 +26,8 @@ export interface PrintVendorDeletionResult {
   vendorOrderId: string;
   status: "confirmed" | "outstanding";
   expectedCompletionDays?: number;
+  ticketId?: string;
+  proofReference?: string;
 }
 
 export interface PrintFulfillmentAdapter {
@@ -33,7 +35,8 @@ export interface PrintFulfillmentAdapter {
   quote(job: PrintJob): Promise<PrintQuote>;
   submit(job: PrintJob, idempotencyKey: string): Promise<PrintOrderResult>;
   lookup(clientOrderId: string): Promise<PrintOrderResult | null>;
+  lookupByVendorId?(vendorOrderId: string, clientOrderId: string): Promise<PrintOrderResult | null>;
   cancel(vendorOrderId: string): Promise<PrintCancelResult>;
-  verifyWebhook(rawBody: string, signatureHeader: string | null): Promise<PrintEvent>;
+  verifyWebhook(rawBody: string, callbackToken: string | null): Promise<PrintEvent>;
   requestDeletion(vendorOrderId: string): Promise<PrintVendorDeletionResult>;
 }
