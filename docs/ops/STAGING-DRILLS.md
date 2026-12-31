@@ -124,7 +124,8 @@ Drill 01 also uses Vercel. Drills 03 and 05 use disposable Postgres.
 The gate reports four missing proofs even if all six pass. The runner
 uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
 It deletes objects and B2 versions and verifies both inventories before
-writing proof. After an interruption, check that prefix for leftovers.
+writing proof. Cleanup does not run after cancellation or timeout. Check
+that attempt’s prefix for leftovers.
 
 Keep the provider step in the same job as the gate.
 [provider-manifest.json](provider-manifest.json) lists the required providers

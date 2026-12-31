@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { writeSync } from "node:fs";
 import { readStorageConfig } from "../../src/config/index.js";
-import { TwoPhaseLedger, type CacheEvent, type PrimaryDurableHook } from "../../src/ledger/wal.js";
+import { TwoPhaseLedger, StorageUnavailableError, type CacheEvent, type PrimaryDurableHook } from "../../src/ledger/wal.js";
 import { B2WitnessStore, R2ObjectStore } from "../../src/storage/index.js";
 import { S3Client } from "../../src/storage/s3.js";
 import { requireStaging } from "../storage/staging-guard.js";
@@ -14,6 +14,9 @@ export type Fault = {
   action: "stop-after" | "drop";
   fired?: boolean;
 };
+
+export let failedResponse = "";
+export function resetResponse() { failedResponse = ""; }
 
 export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0 };
 export const removed = { logA: 0, witnessB: 0 };
@@ -53,6 +56,9 @@ function transport(provider: Provider, fault?: Fault, cleanup = false) {
       if (child) writeSync(1, provider === "logA" ? "A" : "B");
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(remaining)]);
       const response = await fetch(request, { signal });
+      if (!response.ok && !(provider === "logA" && request.method === "GET" && response.status === 404)) {
+        failedResponse = " " + provider + " HTTP " + response.status;
+      }
       if (match && response.ok) {
         fault.fired = true;
         if (fault.action === "stop-after") stop();
@@ -86,20 +92,22 @@ async function clean(provider: Provider) {
   const { r2, b2 } = config();
   const versions = provider === "witnessB";
   const client = new S3Client(versions ? b2 : r2, transport(provider, undefined, true));
-  const objects = await client.list("", versions);
-  let failed = false;
-  for (const { key, versionId } of objects) {
-    try {
+  let lastError: unknown;
+  for (let pass = 0; pass < 3; pass++) {
+    const objects = await client.list("", versions);
+    if (!objects.length) return;
+    for (const { key, versionId } of objects) {
       if (versions && !versionId) throw new Error("Missing version");
-      await client.request("DELETE", key, { query: versionId ? { versionId } : {} });
-      removed[provider]++;
-    } catch { failed = true; }
+      try {
+        await client.request("DELETE", key, { query: versionId ? { versionId } : {} });
+        removed[provider]++;
+      } catch (error) { lastError = error; }
+    }
   }
-  assert.equal((await client.list("", versions)).length, 0);
-  assert(!failed);
+  if ((await client.list("", versions)).length) throw lastError ?? new StorageUnavailableError();
 }
 
 export async function cleanup() {
   const outcomes = await Promise.allSettled([clean("logA"), clean("witnessB")]);
-  assert(outcomes.every(result => result.status === "fulfilled"));
+  for (const result of outcomes) if (result.status === "rejected") throw result.reason;
 }

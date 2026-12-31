@@ -22,7 +22,7 @@ let cwd: string;
 let fake: FakeS3;
 let shell: FakeShell;
 const prefix = "drills/123-2/providers/";
-let fail: "checkpoint" | "abort" | "cleanup" | undefined;
+let fail: "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
 const server = createServer(async (req, res) => {
   if (req.headers["x-fixture-host"]) return shell.handle(req, res);
   const witness = req.url!.startsWith("/history-staging-abcdef");
@@ -34,8 +34,13 @@ const server = createServer(async (req, res) => {
     method: req.method, headers: req.headers as Record<string, string>,
     body: req.method === "PUT" ? Buffer.concat(bytes) : undefined,
   });
-  const reject = (fail === "abort" && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
-    (fail === "cleanup" && req.method === "DELETE" && witness);
+  if (fail === "slow" && witness) await new Promise(resolve => setTimeout(resolve, 600));
+  if (req.method === "DELETE" && ((fail === "tail" && path.includes("drill-07")) || (fail === "version" && witness))) {
+    fail = undefined;
+    return res.writeHead(503).end();
+  }
+  const reject = ((fail === "abort" || fail === "both") && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
+    ((fail === "cleanup" || fail === "both") && req.method === "DELETE" && witness);
   const reply = reject ? new Response("", { status: 403 }) : await fake.fetch(request);
   if (fail === "checkpoint" && req.method === "GET" && path.includes("checkpoint-segments/")) {
     res.writeHead(200, { etag: '"invalid"' });
@@ -81,7 +86,7 @@ async function run(overrides = {}) {
   }
   return promisify(execFile)(process.execPath, [
     "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging/run.js"),
-  ], { env, timeout: 45_000 });
+  ], { env, timeout: fail === "slow" ? 240_000 : 45_000 });
 }
 
 function verifyCleanup() {
@@ -154,6 +159,29 @@ it("restores a even if the response after moving the target to b fails", async (
   expect(shell.served).toBe("a");
   expect(shell.target).toBe("a");
   verifyCleanup();
+}, 30_000);
+
+it("witnesses each restriction with 600 ms per B2 request", async () => {
+  fail = "slow";
+  expect((await run()).stderr).toBe("");
+  expect(fake.requests.filter(r => r.method === "PUT" && /drill-06.*log\/seq-/.test(r.key))).toHaveLength(4);
+  verifyCleanup();
+}, 250_000);
+
+it.each(["tail", "version"] as const)("recovers from a single 503 deleting a %s", async fault => {
+  fail = fault;
+  expect((await run()).stderr).toBe("");
+  expect(fail).toBeUndefined();
+  verifyCleanup();
+}, 30_000);
+
+it("reports drill and cleanup failures separately without private values", async () => {
+  fail = "both";
+  await expect(run()).rejects.toMatchObject({
+    code: 1,
+    stderr: "Provider drill failed: drill-06-aborted-reinstatement StorageAuthError logA HTTP 403\n" +
+      "Provider drill failed: cleanup StorageAuthError witnessB HTTP 403\n",
+  });
 }, 30_000);
 
 it("cleans the entire provider prefix on drill failure", async () => {
