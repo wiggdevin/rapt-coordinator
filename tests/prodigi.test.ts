@@ -163,6 +163,18 @@ describe("Prodigi REST v4", () => {
     expect(fetchImpl.mock.calls[0]![0]).toMatch(/^https:\/\/api\.prodigi\.com\/v4.0\//);
   });
 
+  it.each(["a%5C..%5Cprivate", "a%252Fb"])("rejects encoded artwork path %s", async path => {
+    const { adapter, fetchImpl } = setup();
+    const artwork_url = "https://example.invalid/print/" + path;
+    await expect(adapter.submit({ ...job, artwork_url }, randomUUID(), ctx)).rejects.toThrow("validation");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("rejects a root-only artwork prefix", async () => {
+    vi.stubEnv("PRINT_ASSET_ALLOWED_HOSTS", "example.invalid/");
+    await expect(setup().adapter.submit(job, randomUUID(), ctx)).rejects.toThrow("validation");
+  });
+
   it("requires allowlisted HTTPS artwork and the exact qualified gift pair", async () => {
     const { adapter, fetchImpl } = setup();
     for (const artwork_url of ["http://example.invalid/a", "file:///a", "https://other.invalid/a", "https://user@example.invalid/a"])

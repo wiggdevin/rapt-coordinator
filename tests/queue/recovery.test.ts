@@ -293,6 +293,8 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await queue.enqueue(task);
     await queue.work(async () => { throw new PrintHttpError(429, 7200000); });
     await vi.waitFor(async () => expect((await queue.stats()).retrying).toBe(1), wait);
+    expect(await sql(`SELECT start_after BETWEEN now()+interval '59 minutes' AND now()+interval '1 hour' AS capped
+      FROM ${schema}.job WHERE state='retry'`)).toEqual([{ capped: true }]);
     const [block, params] = spy.mock.calls.find(([q]) => q.includes("WITH cooldown"))!;
     const bulkPlan = (await db.query("EXPLAIN " + block, params)).rows.map(r => r["QUERY PLAN"]).join("\n");
     expect(bulkPlan).not.toMatch(/Seq Scan on job_common/);
@@ -514,6 +516,25 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await vi.waitFor(async () => expect((await queue.stats()).active).toBe(0), wait);
     expect(send).not.toHaveBeenCalled();
     expect(alerts).toEqual([]);
+  });
+
+  it("preserves replay and refuses withdrawal across a 429 followed by cooldown", async () => {
+    await open();
+    await queue.enqueue(task);
+    const replay: boolean[] = [];
+    await queue.work(async (_, _key, _signal, attempt) => {
+      replay.push(attempt.replay);
+      if (replay.length === 1) throw new PrintHttpError(429, 60000);
+    });
+    await vi.waitFor(async () => expect((await queue.stats()).retrying).toBe(1), wait);
+    // Force the next claim while the vendor is still blocked, without waiting a minute.
+    await sql(`UPDATE ${schema}.job SET start_after=now() WHERE state='retry'`);
+    await vi.waitFor(async () => expect(await sql(`SELECT state, retry_count FROM ${schema}.job
+      WHERE output->>'deferrals'='2'`)).toEqual([{ state: "retry", retry_count: 0 }]), wait);
+    expect(await queue.cancel(task)).toBe(false);
+    await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now();
+      UPDATE ${schema}.job SET start_after=now() WHERE state='retry'`);
+    await vi.waitFor(() => expect(replay).toEqual([false, true]), wait);
   });
 
   it("retains real retry count and replay through a cooldown", async () => {
