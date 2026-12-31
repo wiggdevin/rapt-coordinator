@@ -543,19 +543,21 @@ export class SerializedShellCoordinator {
     const reconciled = await this.ledger.reconcilePendingDecisions(intent.expected_epoch);
 
     // Step 3: MANDATORY §2.2 Global Gate — inspect atomic decision mutex for intent.op_id
-    const decObj = await this.ledger.getDecision(intent.op_id);
     let state = await this.ledger.reconstruct();
-    if (decObj?.record.decision === "COMMIT" || state.orphanedDecisions.get(intent.op_id)?.decision === "COMMIT" ||
-        state.pendingLogACommits.has(intent.op_id)) {
-      // A delayed holder can seal a COMMIT after step 2. Do not invite
-      // primary activation until the exact pointer is witnessed.
-      if (state.pendingLogACommits.has(intent.op_id)) {
+    let decObj = await this.ledger.getDecision(intent.op_id);
+    let sequenced = await this.ledger.findSequencedDecisionForOp(intent.op_id);
+    // A delayed holder may have sealed a mutex during the sequence scan.
+    if (!decObj && !sequenced) decObj = await this.ledger.getDecision(intent.op_id);
+    const hasCommit = decObj?.record.decision === "COMMIT" || sequenced?.kind === "COMMIT" ||
+      state.orphanedDecisions.get(intent.op_id)?.decision === "COMMIT" || state.pendingLogACommits.has(intent.op_id);
+    if (hasCommit) {
+      if (state.pendingLogACommits.has(intent.op_id) || sequenced?.kind !== "COMMIT" || sequenced.seq > state.witnessedSeq) {
         const retry = await this.ledger.reconcilePendingDecisions(intent.expected_epoch);
         reconciled.drivenCommits.push(...retry.drivenCommits);
         state = await this.ledger.reconstruct();
+        sequenced = await this.ledger.findSequencedDecisionForOp(intent.op_id);
       }
       const payload = await this.ledger.getProposalPayload(intent.op_id);
-      const sequenced = await this.ledger.findSequencedDecisionForOp(intent.op_id);
       const approvalId = typeof payload?.approval_id === "string" && payload.approval_id.trim() ? payload.approval_id : undefined;
       const editionId = typeof payload?.edition_id === "string" ? payload.edition_id : undefined;
       const pointer = editionId ? state.editions.get(editionId) : undefined;
@@ -600,7 +602,7 @@ export class SerializedShellCoordinator {
     }
 
     // Step 5: If no decision exists yet, seal ABORT with ref_seq (if PROPOSE exists) OR ref_intent_id (pre-PROPOSE!)
-    if (!decObj) {
+    if (!decObj && !hasCommit) {
       const existingProp = await this.ledger.findProposalForOp(intent.op_id);
       await this.ledger.abortGrant({
         epoch: intent.expected_epoch,
