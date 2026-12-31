@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { z } from "zod";
 
 // Each caller supplies only the settings needed by its child. Neither the
@@ -9,7 +9,7 @@ const scripts = {
   edge: { provider: "edge", settings: [...storage, "R2_BUCKET_EDGE", "EDGE_MANIFEST_SIGNING_KEY"] },
 } as const;
 
-export function privateDrill(task: keyof typeof scripts, input: object, counters: Partial<Record<"print" | "edge", number>>): unknown {
+export async function privateDrill(task: keyof typeof scripts, input: object, counters: Partial<Record<"print" | "edge", number>>): Promise<unknown> {
   const { provider, settings } = scripts[task];
   const env: NodeJS.ProcessEnv = {};
   for (const key of settings) {
@@ -18,16 +18,12 @@ export function privateDrill(task: keyof typeof scripts, input: object, counters
     env[key] = value;
   }
   if (env.RAPT_ENVIRONMENT !== "staging" || process.env.SUITE !== "all") throw new Error("Private drill disabled");
-  const child = spawnSync(process.execPath, ["dist/drills/" + task + ".js"], {
-    cwd: "rapt-private", env, input: JSON.stringify(input), encoding: "utf8",
-    timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 65536, stdio: ["pipe", "pipe", "ignore"],
-  });
   try {
-    if (child.status !== 0) throw new Error();
+    const stdout = await runChild(task, env, JSON.stringify(input));
     const reply = z.object({
       requests: z.number().int().positive().safe(),
       result: z.record(z.unknown()),
-    }).strict().parse(JSON.parse(child.stdout));
+    }).strict().parse(JSON.parse(stdout));
     const total = (counters[provider] ?? 0) + reply.requests;
     if (!Number.isSafeInteger(total)) throw new Error();
     counters[provider] = total;
@@ -35,4 +31,41 @@ export function privateDrill(task: keyof typeof scripts, input: object, counters
   } catch {
     throw new Error("Private drill failed");
   }
+}
+
+// The deadline covers the pipes as well as the direct process. A descendant
+// holding stdout open must never turn an expired call into a valid result.
+function runChild(task: keyof typeof scripts, env: NodeJS.ProcessEnv, input: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["dist/drills/" + task + ".js"], {
+      cwd: "rapt-private", env, detached: true, stdio: ["pipe", "pipe", "ignore"],
+    });
+    let done = false;
+    let size = 0;
+    const chunks: Buffer[] = [];
+    const deadline = setTimeout(() => finish(false), 60_000);
+    function finish(ok: boolean) {
+      if (done) return;
+      done = true;
+      clearTimeout(deadline);
+      if (child.pid) {
+        try { process.kill(-child.pid, "SIGKILL"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") ok = false; }
+      }
+      child.stdin.destroy();
+      child.stdout.destroy();
+      if (ok) resolve(Buffer.concat(chunks).toString("utf8"));
+      else reject(new Error("Private drill failed"));
+    }
+    child.on("error", () => finish(false));
+    child.stdin.on("error", () => finish(false));
+    child.stdout.on("error", () => finish(false));
+    child.stdout.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 65536) finish(false);
+      else chunks.push(chunk);
+    });
+    child.once("close", (code, signal) => finish(code === 0 && signal === null));
+    child.stdin.end(input);
+  });
 }
