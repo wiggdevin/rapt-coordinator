@@ -43,11 +43,14 @@ it("runs simulated suites with no settings and requires all ten storage settings
 it("forwards the guarded staging marker to live and generates the tenth setting per attempt", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
-  const secrets = [...mapped.matchAll(/(\w+): .*?&& secrets\.(\w+)/g)].map(([, key, ref]) => {
-    expect(key).toBe(ref);
-    return key;
-  });
-  expect(secrets.sort()).toEqual(Object.keys(storage).filter(key => key !== "WAL_AES_GCM_KEY_HEX").sort());
+  const secrets = Object.keys(storage).filter(key => key !== "WAL_AES_GCM_KEY_HEX");
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(9);
+  for (const key of secrets) {
+    const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
+    expect(mapped.split("\n").map(line => line.trim())).toContain(
+      key + ": ${{ " + condition + " && secrets." + key + " || '' }}",
+    );
+  }
   expect(workflow).not.toContain("secrets.WAL_AES_GCM_KEY_HEX");
   expect(workflow).toContain("openssl rand -hex 32");
   const liveStep = workflow.split("id: live")[1]!.split("- name: Ten chaos")[0]!;
@@ -105,4 +108,44 @@ it("reports only the setting name for encoded values, JSON escapes and URL compo
   }
   writeFileSync(path, "invalid " + secret);
   expect(run("scan", env, false)).toBe("R2_SECRET_ACCESS_KEY");
+});
+
+it("keeps the main-only job read-only and installs without scripts", () => {
+  expect(workflow).toMatch(/^  drills:\n    if: github\.ref == 'refs\/heads\/main'$/m);
+  expect(workflow).toMatch(/^permissions:\n  contents: read\n\n/m);
+  expect(workflow).toMatch(/^      - run: npm ci --ignore-scripts$/m);
+});
+
+it.each(["live", "chaos", "load"])("requires assertions and both reporters for %s", suite => {
+  const command = workflow.split("\n").find(line => line.trim().startsWith("npm run test:" + suite + " "));
+  expect(command?.trim().split(/\s+/)).toEqual(expect.arrayContaining([
+    "--expect.requireAssertions", "--reporter=json", "--reporter=./docs/ops/known-failures.mjs",
+  ]));
+});
+
+it("runs the exact gate command and uploads only scanned result JSON", () => {
+  const steps = workflow.split("\n      - ");
+  const gate = steps.find(step => step.includes("id: gate"));
+  expect(gate?.trim().split("\n").at(-1)?.trim()).toBe("run: node docs/ops/drill-gate.mjs");
+  const uploads = steps.filter(step => step.startsWith("uses: actions/upload-artifact@"));
+  expect(uploads).toHaveLength(1);
+  expect(uploads[0]).toMatch(/^        if: "!cancelled\(\) && steps\.scan\.outcome == 'success'"$/m);
+  expect(uploads[0]!.split("\n").filter(line => line.trim().startsWith("path:"))).toEqual([
+    "          path: ${{ runner.temp }}/results/*.json",
+  ]);
+});
+
+it("catches unpadded standard base64 and lower-case percent escapes", () => {
+  const env = { R2_SECRET_ACCESS_KEY: "synthetic???x" };
+  // The slash distinguishes standard base64 from base64url even without padding.
+  for (const value of ["c3ludGhldGljPz8/eA", "synthetic%3f%3f%3fx"]) {
+    writeFileSync(join(cwd, "results/summary.json"), JSON.stringify({ value }));
+    expect(run("scan", env, false)).toBe("R2_SECRET_ACCESS_KEY");
+  }
+});
+
+it("blocks valid JSON outside the upload filename allow-list", () => {
+  run("scan", {}, true);
+  writeFileSync(join(cwd, "results/unexpected.json"), "{}");
+  run("scan", {}, false);
 });

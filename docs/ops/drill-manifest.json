@@ -1,27 +1,27 @@
 {
   "tests/chaos/drill-01-vercel-settlement.test.ts": {
-    "min_passed": 78
+    "min_passed": 80
   },
   "tests/chaos/drill-02-wal-takeover-crash.test.ts": {
-    "min_passed": 24
+    "min_passed": 32
   },
   "tests/chaos/drill-03-concurrent-withdraw.test.ts": {
     "min_passed": 34
   },
   "tests/chaos/drill-04-ops-offline-litmus.test.ts": {
-    "min_passed": 23
+    "min_passed": 27
   },
   "tests/chaos/drill-05-primary-destruction-baseline.test.ts": {
-    "min_passed": 13
+    "min_passed": 15
   },
   "tests/chaos/drill-06-aborted-reinstatement.test.ts": {
     "min_passed": 29
   },
   "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": {
-    "min_passed": 29
+    "min_passed": 33
   },
   "tests/chaos/drill-08-deletion-active-worker.test.ts": {
-    "min_passed": 19
+    "min_passed": 22
   },
   "tests/chaos/drill-09-agent-isolation-negative.test.ts": {
     "min_passed": 36
@@ -31,5 +31,8 @@
   },
   "tests/load/load-1k.test.ts": {
     "min_passed": 3
+  },
+  "tests/load/findings.test.ts": {
+    "min_passed": 4
   }
 }

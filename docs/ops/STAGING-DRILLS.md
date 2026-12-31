@@ -2,7 +2,8 @@
 
 Use **Actions → Staging drills → Run workflow**, select **main**, then choose a
 suite. The CLI equivalent is `gh workflow run staging-drills.yml --ref main -f suite=all`.
-Only **suite=all on main** counts as the gate. Individual suites are diagnostic. Runs never overlap.
+Only **`deployment_gate: true`** in `summary.json` counts. It requires a successful
+`suite=all` run on `refs/heads/main`. Individual suites are diagnostic. Runs never overlap.
 
 | Choice | Path | What a green job establishes |
 | --- | --- | --- |
@@ -52,14 +53,14 @@ step and artifact scan share that key. The simulated tests receive no credential
 ## Harness contract
 
 The Lead maintains [drill-manifest.json](drill-manifest.json) when the harness
-changes. The ten drill paths and `load-1k.test.ts` must each appear once and
-meet their individual minimums. Extra numbered files, substitutions and
-duplicates fail. The load regression file `findings.test.ts` is checked for
-defects but cannot satisfy the customer-day requirement.
+changes. Each of the ten chaos files must pass its full registered test count.
+Load requires three passes in `load-1k.test.ts` and four in `findings.test.ts`.
+Each file must appear once. Extra files, substitutions and duplicates fail.
 
 Vitest requires assertions. The [second reporter](known-failures.mjs) records
 tests marked `fails` alongside the JSON report. Each expected failure blocks
-the gate even if Vitest reports a pass. Skips and todos never count toward a
+the gate even if Vitest reports a pass. A retry or an unhandled error also
+blocks the gate. Skips and todos never count toward a
 minimum. Only the two exact opt-in `LOAD_BURST=1` cases in
 [allowed-skips.json](allowed-skips.json) can be skipped, once each.
 
@@ -79,14 +80,16 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 ## Reading evidence
 
 Download `staging-drills-<run-id>-<attempt>` within 14 days. Check that the
-job is green on main and `summary.json` has the expected `commit_sha`,
+job is green and `summary.json` has `deployment_gate: true`, the expected
+`commit_sha`, `ref: "refs/heads/main"`,
 `suite_requested: "all"`, `success: true` and `known_failures.count` of zero.
 Check each suite's `mode`, step outcome and counts. Only storage is live.
 Review the ten drill JSON files and `load-metrics.json` alongside `scope`
 and `launch_load_target_proven: false`. Save the run URL, commit and attempt.
 
 On failure, logs identify the file and one-based test index. The summary lists
-full expected-failure names under `known_failures.names`. Missing or malformed
+expected failures under `known_failures.names`, retries under `retried.names`
+and the `unhandled_errors` count for each suite. Missing or malformed
 evidence cannot establish a pass. A sensitive match blocks the entire upload
 and logs only the setting name. Never post raw reports or rerun locally with
 staging credentials.

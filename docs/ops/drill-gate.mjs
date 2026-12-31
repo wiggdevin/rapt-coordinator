@@ -12,9 +12,11 @@ const results = join(temp, "results");
 mkdirSync(results);
 const summary = {
   success: true,
+  ref: process.env.GITHUB_REF,
   commit_sha: process.env.GITHUB_SHA,
   suite_requested: SUITE,
   known_failures: { count: 0, names: [] },
+  retried: { count: 0, names: [] },
   suites: {},
 };
 if (!/^[0-9a-f]{40}$/.test(summary.commit_sha)) fail("Missing or invalid commit SHA");
@@ -40,9 +42,18 @@ function retain(name, value) {
   writeFileSync(join(results, name + ".json"), JSON.stringify(value, null, 2), { flag: "wx" });
 }
 
+function indexedTests(items) {
+  const byIndex = new Map(items.map(item => [item.index, item.name]));
+  if (byIndex.size !== items.length) throw new Error();
+  return byIndex;
+}
+
 function checkReport(suite, report, counts) {
   const expected = new Set(Object.keys(manifest).filter(path => path.startsWith(folders[suite])));
-  const { files } = json(join(temp, suite + "-failures.json"));
+  const { files, unhandled_errors } = json(join(temp, suite + "-failures.json"));
+  if (!Number.isSafeInteger(unhandled_errors) || unhandled_errors < 0) throw new Error();
+  counts.unhandled_errors = unhandled_errors;
+  if (unhandled_errors) fail(suite + ": unhandled error");
   const byFile = new Map(files.map(file => [file.file, file]));
   if (byFile.size !== files.length) throw new Error();
   let reportedPasses = 0;
@@ -51,23 +62,28 @@ function checkReport(suite, report, counts) {
     if (!path.startsWith(folders[suite]) || !/^[\w./-]+$/.test(path)) throw new Error();
     const metadata = byFile.get(file.name);
     if (!byFile.delete(file.name) || metadata.count !== file.assertionResults.length) throw new Error();
-    const failures = new Map(metadata.failures.map(item => [item.index, item.name]));
-    if (failures.size !== metadata.failures.length) throw new Error();
+    const failures = indexedTests(metadata.failures);
+    const retried = indexedTests(metadata.retried);
     if (file.status === "failed") fail(path + " failed");
     const allowed = new Set(skips[path]);
     let passed = 0;
     for (const [index, test] of file.assertionResults.entries()) {
       const label = path + " test #" + (index + 1);
-      const known = failures.get(index);
-      if (failures.delete(index)) {
-        if (typeof known !== "string" || known !== [...test.ancestorTitles, test.title].join(" > ")) throw new Error();
-        summary.known_failures.names.push(known);
-        summary.known_failures.count++;
-        fail(label + " marked as expected failure");
+      const flagged = failures.has(index) || retried.has(index);
+      for (const [items, tally, reason] of [
+        [failures, summary.known_failures, "marked as expected failure"],
+        [retried, summary.retried, "retried"],
+      ]) {
+        const name = items.get(index);
+        if (!items.delete(index)) continue;
+        if (typeof name !== "string" || name !== [...test.ancestorTitles, test.title].join(" > ")) throw new Error();
+        tally.names.push(name);
+        tally.count++;
+        fail(label + " " + reason);
       }
       if (test.status === "passed") {
         reportedPasses++;
-        if (known === undefined) {
+        if (!flagged) {
           passed++;
           counts.passed++;
         }
@@ -83,11 +99,8 @@ function checkReport(suite, report, counts) {
         fail(label + " failed");
       }
     }
-    if (failures.size) throw new Error();
+    if (failures.size || retried.size) throw new Error();
     if (suite === "live") continue;
-    // The harness also ships regression tests. Check them above, but never
-    // let their passes satisfy a drill or the customer day.
-    if (path === "tests/load/findings.test.ts") continue;
     if (!expected.delete(path)) {
       fail(path + " unexpected or duplicate drill");
       continue;
@@ -147,4 +160,5 @@ for (const suite of selected) {
     }
   }
 }
+summary.deployment_gate = SUITE === "all" && summary.ref === "refs/heads/main" && summary.success;
 retain("summary", summary);

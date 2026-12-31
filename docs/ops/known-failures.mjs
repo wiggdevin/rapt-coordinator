@@ -3,13 +3,15 @@
 import { writeFileSync } from "node:fs";
 
 export default class KnownFailures {
-  onTestRunEnd(modules) {
+  onTestRunEnd(modules, unhandledErrors) {
     const files = modules.map(module => {
       const tests = [...module.children.allTests()];
       const failures = tests.flatMap((test, index) =>
         test.options.fails ? [{ index, name: test.fullName }] : []);
-      return { file: module.moduleId, count: tests.length, failures };
+      const retried = tests.flatMap((test, index) =>
+        test.diagnostic()?.retryCount > 0 ? [{ index, name: test.fullName }] : []);
+      return { file: module.moduleId, count: tests.length, failures, retried };
     });
-    writeFileSync(process.env.RAPT_FAILURES_FILE, JSON.stringify({ files }), { flag: "wx" });
+    writeFileSync(process.env.RAPT_FAILURES_FILE, JSON.stringify({ files, unhandled_errors: unhandledErrors.length }), { flag: "wx" });
   }
 }
