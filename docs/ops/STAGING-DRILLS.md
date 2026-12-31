@@ -34,6 +34,8 @@ identifier variables**. Each scanned setting must have at least eight characters
 after trimming. The workflow generates the eleventh setting,
 `WAL_AES_GCM_KEY_HEX`, from 32 random bytes per attempt. The preflight, live
 step and artifact scan share that key. The simulated tests receive no credentials.
+In chaos and load, `RAPT_LIVE_STAGING=1` makes known defects run as tests of
+the required behavior. These two suites still use simulated providers.
 
 - Confirm staging-only access before dispatch. R2 credentials may also reach
   production. Both bucket names must end in `-staging-` followed by at least
@@ -52,20 +54,28 @@ step and artifact scan share that key. The simulated tests receive no credential
 
 ## Harness contract
 
-The Lead maintains [drill-manifest.json](drill-manifest.json) when the harness
-changes. Each of the ten chaos files must pass its full registered test count.
-Load requires three passes in `load-1k.test.ts` and four in `findings.test.ts`.
-Each file must appear once. Extra files, substitutions and duplicates fail.
+The Lead updates [drill-manifest.json](drill-manifest.json) in the same change
+as the harness. Each of the ten chaos files and both load files must appear
+once and match its `expected_passed` count exactly. Extra or missing passes
+fail the gate, as do extra, renamed or duplicate files. The current
+load counts are three in `load-1k.test.ts` and four in `findings.test.ts`.
+
+**Known limit** — Deleting one test and adding a different passing test in
+the same file can preserve the expected count. The manifest does not pin
+individual test names.
 
 Vitest requires assertions. The [second reporter](known-failures.mjs) records
 tests marked `fails` alongside the JSON report. Each expected failure blocks
 the gate even if Vitest reports a pass. A retry or an unhandled error also
-blocks the gate. Skips and todos never count toward a
-minimum. Only the two exact opt-in `LOAD_BURST=1` cases in
+blocks the gate. Skips and todos never count as passes. Only the two exact
+opt-in `LOAD_BURST=1` cases in
 [allowed-skips.json](allowed-skips.json) can be skipped, once each.
 
 Write `drill-NN-<name>.json` under `CHAOS_EVIDENCE_DIR` with a `drill` field
-matching the filename stem. Use only synthetic identifiers, counts and statuses.
+matching the filename stem. Each file must include `unresolved_guarantees`
+as the number zero. A missing field, a string or any nonzero value fails the
+gate. This additional evidence check covers chaos only. Use only synthetic
+identifiers, counts and statuses.
 Keep secrets and customer data out of evidence and test names. Detailed load
 reports stay private. Write exactly these ten finite, nonnegative JSON numbers
 to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).

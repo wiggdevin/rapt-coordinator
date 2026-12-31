@@ -87,7 +87,7 @@ jobs:
         env:
           CHAOS_EVIDENCE_DIR: ${{ runner.temp }}/evidence
         run: |
-          export RAPT_FAILURES_FILE="$RUNNER_TEMP/chaos-failures.json"
+          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/chaos-failures.json"
           npm run test:chaos -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/chaos.json" >/dev/null 2>&1
 
       - name: Customer day
@@ -97,7 +97,7 @@ jobs:
           CHAOS_EVIDENCE_DIR: ${{ runner.temp }}/load-reports
           RAPT_LOAD_METRICS_FILE: ${{ runner.temp }}/load-metrics.json
         run: |
-          export RAPT_FAILURES_FILE="$RUNNER_TEMP/load-failures.json"
+          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/load-failures.json"
           npm run test:load -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/load.json" >/dev/null 2>&1
 
       - name: Require coverage, evidence and load budgets

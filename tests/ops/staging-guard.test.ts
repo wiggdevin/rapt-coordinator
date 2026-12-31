@@ -112,6 +112,7 @@ it("reports only the setting name for encoded values, JSON escapes and URL compo
 
 it("keeps the main-only job read-only and installs without scripts", () => {
   expect(workflow).toMatch(/^  drills:\n    if: github\.ref == 'refs\/heads\/main'$/m);
+  expect(workflow.match(/^[ \t]*permissions:/gm)).toHaveLength(1);
   expect(workflow).toMatch(/^permissions:\n  contents: read\n\n/m);
   expect(workflow).toMatch(/^      - run: npm ci --ignore-scripts$/m);
 });
@@ -123,9 +124,21 @@ it.each(["live", "chaos", "load"])("requires assertions and both reporters for %
   ]));
 });
 
+it.each(["chaos", "load"])("exports the staging flag before running %s", suite => {
+  const step = workflow.split("\n      - ").find(block => block.includes("id: " + suite))!;
+  const beforeRun = step.split("npm run test:" + suite + " ")[0]!;
+  expect(beforeRun).toMatch(/^ +export RAPT_LIVE_STAGING=1(?: |$)/m);
+});
+
+it.each([["guard", "preflight"], ["scan", "scan"]])("runs the exact %s command", (id, command) => {
+  const step = workflow.split("\n      - ").find(block => block.includes("id: " + id))!;
+  expect(step.trim().split("\n").at(-1)?.trim()).toBe("node docs/ops/staging-guard.mjs " + command);
+});
+
 it("runs the exact gate command and uploads only scanned result JSON", () => {
   const steps = workflow.split("\n      - ");
   const gate = steps.find(step => step.includes("id: gate"));
+  expect(gate).not.toContain("continue-on-error:");
   expect(gate?.trim().split("\n").at(-1)?.trim()).toBe("run: node docs/ops/drill-gate.mjs");
   const uploads = steps.filter(step => step.startsWith("uses: actions/upload-artifact@"));
   expect(uploads).toHaveLength(1);

@@ -105,12 +105,14 @@ function checkReport(suite, report, counts) {
       fail(path + " unexpected or duplicate drill");
       continue;
     }
-    if (passed < manifest[path].min_passed) fail(path + " below minimum passing tests");
+    const required = manifest[path].expected_passed;
+    if (passed !== required) fail(path + " expected " + required + " passes, got " + passed);
     if (suite !== "chaos") continue;
     const name = path.slice(folders.chaos.length, -".test.ts".length);
     try {
       const evidence = json(join(temp, "evidence", name + ".json"));
       if (evidence.drill !== name) throw new Error();
+      if (evidence.unresolved_guarantees !== 0) fail(path + " unresolved_guarantees must be numeric zero");
       retain(name, evidence);
     } catch {
       fail(path + " missing or invalid evidence");

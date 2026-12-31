@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 const vitest = resolve("node_modules/vitest/vitest.mjs");
 const gate = resolve("docs/ops/drill-gate.mjs");
 const reporter = resolve("docs/ops/known-failures.mjs");
-const manifest: Record<string, { min_passed: number }> = JSON.parse(readFileSync("docs/ops/drill-manifest.json", "utf8"));
+const manifest: Record<string, { expected_passed: number }> = JSON.parse(readFileSync("docs/ops/drill-manifest.json", "utf8"));
 const drills = Object.keys(manifest).filter(file => file.startsWith("tests/chaos/"));
 const sha = "a".repeat(40);
 let cwd: string;
@@ -52,10 +52,10 @@ function check(suite: string, success: boolean, step = "success", ref = "refs/he
 
 const header = 'import { describe, it, expect } from "vitest";\n';
 const pass = 'it("private message", () => expect(1).toBe(1));\n';
-function drill(file: string, body = pass.repeat(manifest[file]!.min_passed)) {
+function drill(file: string, body = pass.repeat(manifest[file]!.expected_passed)) {
   const name = file.slice("tests/chaos/".length, -".test.ts".length);
   writeFileSync(join(cwd, file), header + body);
-  writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name }));
+  writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name, unresolved_guarantees: 0 }));
 }
 
 it.each([
@@ -76,15 +76,18 @@ it.each([
 }, 30000);
 
 it.each(["allow-listed burst", "over budget", "test step failed", "missing metrics", "unexpected skip", "no assertions",
-  "missing findings", "short findings", "extra load file", "duplicate skip", "negative metric", "extra metric"])(
+  "missing findings", "short findings", "extra findings", "short customer day", "extra customer day",
+  "extra load file", "duplicate skip", "negative metric", "extra metric"])(
   "gates real load results — %s", scenario => {
     if (scenario !== "missing findings") {
-      writeFileSync(join(cwd, "tests/load/findings.test.ts"), header + pass.repeat(scenario === "short findings" ? 3 : 4));
+      const findings = scenario === "short findings" ? 3 : scenario === "extra findings" ? 5 : 4;
+      writeFileSync(join(cwd, "tests/load/findings.test.ts"), header + pass.repeat(findings));
     }
     if (scenario === "extra load file") writeFileSync(join(cwd, "tests/load/extra.test.ts"), header + pass);
     const body = scenario === "no assertions" ? 'it("private message", () => {});' : pass;
     const burst = scenario === "unexpected skip" ? "5001" : "5000";
-    writeFileSync(join(cwd, "tests/load/load-1k.test.ts"), header + body + pass.repeat(2) + `
+    const day = scenario === "short customer day" ? 2 : scenario === "extra customer day" ? 4 : 3;
+    writeFileSync(join(cwd, "tests/load/load-1k.test.ts"), header + body + pass.repeat(day - 1) + `
       describe.skip("load: burst (LOAD_BURST=1)", () => {
         it("${burst} customers keep every invariant", () => {});
         it("${scenario === "duplicate skip" ? 5000 : 10000} customers keep every invariant", () => {});
@@ -100,6 +103,8 @@ it.each(["allow-listed burst", "over budget", "test step failed", "missing metri
     expect(status).toBe(scenario === "no assertions" ? 1 : 0);
     const failed = status !== 0 || scenario === "test step failed";
     const { stderr: output } = check("load", scenario === "allow-listed burst", failed ? "failure" : "success");
+    if (scenario.endsWith("findings") && scenario !== "missing findings") expect(output).toContain("expected 4 passes");
+    if (scenario.endsWith("customer day")) expect(output).toContain("expected 3 passes");
     if (scenario === "over budget") expect(output).toContain("grant_p95_ms");
     if (scenario === "no assertions") expect(output).toContain("load-1k.test.ts test #1 failed");
   }, 15000,
@@ -118,7 +123,7 @@ it.each(["only expected failures", "empty expected failure", "extra expected fai
       const file = drills[6]!;
       const fails = scenario === "empty expected failure" ? 'it.fails("x", () => {});' :
         'it.fails("x", () => expect(1).toBe(2));';
-      drill(file, pass.repeat(manifest[file]!.min_passed) + fails);
+      drill(file, pass.repeat(manifest[file]!.expected_passed) + fails);
     }
     expect(report("chaos").status).toBe(0);
     const { summary, stderr } = check("chaos", false);
@@ -130,26 +135,38 @@ it.each(["only expected failures", "empty expected failure", "extra expected fai
   }, 30000,
 );
 
-it.each(["substitute", "duplicate number", "short", "unregistered", "wrong evidence", "missing reporter", "missing evidence"])(
-  "enforces the exact harness and pass floors — %s", scenario => {
+it.each(["substitute", "duplicate number", "short", "extra", "unregistered", "wrong evidence", "missing reporter", "missing evidence"])(
+  "enforces the exact harness and pass counts — %s", scenario => {
     for (const file of drills) drill(file);
     const seven = drills[6]!;
     if (scenario === "substitute") rmSync(join(cwd, seven));
     if (scenario === "duplicate number" || scenario === "substitute") drill("tests/chaos/drill-07-anything.test.ts", pass);
-    if (scenario === "short") drill(seven, pass.repeat(manifest[seven]!.min_passed - 1));
+    if (scenario === "short") drill(seven, pass.repeat(manifest[seven]!.expected_passed - 1));
+    if (scenario === "extra") drill(seven, pass.repeat(manifest[seven]!.expected_passed + 1));
     // 29 passes met the old floor when four known failures disappeared.
     if (scenario === "unregistered") drill(seven, pass.repeat(29));
     const evidence = join(cwd, "evidence/drill-07-truncated-log-fail-closed.json");
     if (scenario === "missing evidence") rmSync(evidence);
-    if (scenario === "wrong evidence") writeFileSync(evidence, JSON.stringify({ drill: "drill-07-other" }));
+    if (scenario === "wrong evidence") writeFileSync(evidence, JSON.stringify({ drill: "drill-07-other", unresolved_guarantees: 0 }));
     expect(report("chaos").status).toBe(0);
     if (scenario === "missing reporter") rmSync(join(cwd, "chaos-failures.json"));
     const { stderr } = check("chaos", false);
-    expect(stderr).toMatch(/unexpected or duplicate|below minimum|invalid report|invalid evidence/);
+    if (["short", "extra", "unregistered"].includes(scenario)) expect(stderr).toContain("expected 33 passes");
+    else expect(stderr).toMatch(/unexpected or duplicate|invalid report|invalid evidence/);
   }, 30000,
 );
 
-it.each(["complete", "other ref", "missing customer day", "obsolete metric", "expected failure in findings"])(
+it.each([
+  ["positive", 1], ["missing", undefined], ["string", "0"], ["null", null],
+] as const)("rejects %s unresolved_guarantees in otherwise passing chaos evidence", (_, value) => {
+  for (const file of drills) drill(file);
+  const name = "drill-07-truncated-log-fail-closed";
+  writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name, unresolved_guarantees: value }));
+  expect(report("chaos").status).toBe(0);
+  expect(check("chaos", false).stderr).toContain("unresolved_guarantees must be numeric zero");
+}, 30000);
+
+it.each(["complete", "other ref", "refs/heads/x/main", "missing customer day", "obsolete metric", "expected failure in findings"])(
   "checks all three suites in one attempt — %s", scenario => {
     for (const file of drills) drill(file);
     writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
@@ -163,16 +180,32 @@ it.each(["complete", "other ref", "missing customer day", "obsolete metric", "ex
     }
     writeFileSync(join(cwd, "load-metrics.json"), JSON.stringify({ ...minimum, ...maximum }));
     for (const suite of ["chaos", "live", "load"]) expect(report(suite).status).toBe(0);
-    const ref = scenario === "other ref" ? "refs/heads/other" : "refs/heads/main";
-    const { summary } = check("all", scenario === "complete" || scenario === "other ref", "success", ref);
+    const ref = scenario === "other ref" ? "refs/heads/other"
+      : scenario === "refs/heads/x/main" ? scenario : "refs/heads/main";
+    const { summary } = check("all", scenario === "complete" || ref !== "refs/heads/main", "success", ref);
     expect(summary.deployment_gate).toBe(scenario === "complete");
     expect(summary.known_failures.count).toBe(scenario === "expected failure in findings" ? 1 : 0);
   }, 30000,
 );
 
-it("pins the load floors and each threshold including its direction", () => {
-  expect(manifest["tests/load/load-1k.test.ts"]).toEqual({ min_passed: 3 });
-  expect(manifest["tests/load/findings.test.ts"]).toEqual({ min_passed: 4 });
+it("pins the exact pass count for every chaos and load file", () => {
+  expect(manifest).toEqual({
+    "tests/chaos/drill-01-vercel-settlement.test.ts": { expected_passed: 80 },
+    "tests/chaos/drill-02-wal-takeover-crash.test.ts": { expected_passed: 32 },
+    "tests/chaos/drill-03-concurrent-withdraw.test.ts": { expected_passed: 34 },
+    "tests/chaos/drill-04-ops-offline-litmus.test.ts": { expected_passed: 27 },
+    "tests/chaos/drill-05-primary-destruction-baseline.test.ts": { expected_passed: 15 },
+    "tests/chaos/drill-06-aborted-reinstatement.test.ts": { expected_passed: 29 },
+    "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": { expected_passed: 33 },
+    "tests/chaos/drill-08-deletion-active-worker.test.ts": { expected_passed: 22 },
+    "tests/chaos/drill-09-agent-isolation-negative.test.ts": { expected_passed: 36 },
+    "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": { expected_passed: 11 },
+    "tests/load/load-1k.test.ts": { expected_passed: 3 },
+    "tests/load/findings.test.ts": { expected_passed: 4 },
+  });
+});
+
+it("pins each load threshold including its direction", () => {
   expect(JSON.parse(readFileSync("docs/ops/load-thresholds.json", "utf8"))).toEqual({
     scope: "simulated, in-memory; not the launch load target",
     minimum: { customers: 1000, synthetic_orders_per_hour: 42 },
@@ -188,6 +221,15 @@ it("rejects a malformed commit SHA even with a passing report", () => {
   writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
   expect(report("live").status).toBe(0);
   expect(check("live", false, "success", "refs/heads/main", "invalid").stderr).toContain("invalid commit SHA");
+});
+
+it("rejects a non-numeric unhandled error count in an otherwise passing report", () => {
+  writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
+  expect(report("live").status).toBe(0);
+  const file = join(cwd, "live-failures.json");
+  const metadata = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...metadata, unhandled_errors: null }));
+  expect(check("live", false).stderr).toContain("missing or invalid report");
 });
 
 it.each(["test retry", "config retry", "ignored unhandled error"])(
