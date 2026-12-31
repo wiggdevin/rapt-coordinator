@@ -1,6 +1,6 @@
 {
   "tests/chaos/drill-01-vercel-settlement.test.ts": {
-    "expected_passed": 80
+    "expected_passed": 85
   },
   "tests/chaos/drill-02-wal-takeover-crash.test.ts": {
     "expected_passed": 32
