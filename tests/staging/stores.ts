@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
 import { writeSync } from "node:fs";
 import { readStorageConfig } from "../../src/config/index.js";
 import { TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { B2WitnessStore, R2ObjectStore } from "../../src/storage/index.js";
-import { S3Client } from "../../src/storage/s3.js";
+import { S3Client, StorageUnavailableError } from "../../src/storage/s3.js";
 import { requireStaging } from "../storage/staging-guard.js";
 
 type Provider = "logA" | "witnessB";
@@ -81,20 +82,38 @@ async function clean(provider: Provider) {
   const { r2, b2 } = config();
   const versions = provider === "witnessB";
   const client = new S3Client(versions ? b2 : r2, transport(provider, undefined, true));
-  const objects = await client.list("", versions);
-  let failed = false;
-  for (const { key, versionId } of objects) {
+  let lastError: unknown;
+  let remaining: number | undefined;
+  while (Date.now() < started + 570_000 && requests[provider] < 1999) {
     try {
-      if (versions && !versionId) throw new Error("Missing version");
-      await client.request("DELETE", key, { query: versionId ? { versionId } : {} });
-      removed[provider]++;
-    } catch { failed = true; }
+      const objects = await client.list("", versions);
+      remaining = objects.length;
+      if (!remaining) return;
+      let permanent = false;
+      for (const { key, versionId } of objects) {
+        if (versions && !versionId) throw new Error("Missing version");
+        try {
+          await client.request("DELETE", key, { query: versionId ? { versionId } : {} });
+          removed[provider]++;
+          remaining--;
+        } catch (error) {
+          lastError = error;
+          if (!(error instanceof StorageUnavailableError)) permanent = true;
+        }
+      }
+      if (permanent) break;
+      if (!remaining) continue;
+    } catch (error) {
+      lastError = error;
+      if (!(error instanceof StorageUnavailableError)) break;
+    }
+    await sleep(Math.min(1000, Math.max(0, started + 570_000 - Date.now())));
   }
-  assert.equal((await client.list("", versions)).length, 0);
-  assert(!failed);
+  console.log(JSON.stringify({ provider, unconfirmed: remaining ?? "unknown" }));
+  throw lastError ?? new StorageUnavailableError();
 }
 
 export async function cleanup() {
   const outcomes = await Promise.allSettled([clean("logA"), clean("witnessB")]);
-  assert(outcomes.every(result => result.status === "fulfilled"));
+  for (const result of outcomes) if (result.status === "rejected") throw result.reason;
 }

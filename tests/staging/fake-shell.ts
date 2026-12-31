@@ -12,6 +12,8 @@ export class FakeShell {
   refusal = 403;
   missingInvalidToken?: string;
   staleReads = 0;
+  failedReads = 0;
+  failedPromotes = 0;
   alias: Record<string, unknown> | null = null;
 
   async handle(req: IncomingMessage, res: ServerResponse) {
@@ -49,6 +51,10 @@ export class FakeShell {
       })) });
     }
     if (url.pathname === "/v9/projects/prj_fixture" && url.searchParams.has("rollbackInfo")) {
+      if (this.target === "b" && this.failedReads > 0) {
+        this.failedReads--;
+        return json({}, 503);
+      }
       if (this.pending && !--this.pending) {
         this.alias!.jobStatus = "succeeded";
         this.served = this.target;
@@ -60,6 +66,11 @@ export class FakeShell {
     }
     const match = /^\/v(10|1)\/projects\/prj_fixture\/(promote|rollback)\/dpl_([ab])$/.exec(url.pathname);
     if (!match || req.method !== "POST") return json({}, 404);
+    if (match[3] === "a" && this.failedPromotes > 0) {
+      this.failedPromotes--;
+      if (this.failedPromotes === Infinity) res.setHeader("x-fixture-timeout", "1");
+      return json({}, 503);
+    }
     if (this.target === match[3]) {
       if (match[2] === "rollback") return json({ error: { code: "unprocessable_entity" } }, 422);
       this.conflicts++;
