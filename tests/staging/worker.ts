@@ -8,6 +8,7 @@ import { toWitness } from "../../src/ledger/protocol.js";
 import { printHandler, PrintRouter, ProdigiFulfillmentAdapter, type PrintStore, type StoredOrder } from "../../src/print/index.js";
 import { PostgresPrintQueue } from "../../src/queue/index.js";
 import { job } from "../print/fixtures.js";
+import { FailedDelete } from "./private.js";
 import { guardPostgres } from "./postgres.js";
 import { guard, open, requests, started } from "./stores.js";
 
@@ -28,6 +29,14 @@ const ticket = z.object({
   ticketId: z.string().trim().min(1), expectedCompletionDays: count.positive(),
   objects_and_versions_absent: z.literal(true), receipt_provisional_while_vendor_outstanding: z.literal(true),
 }).strict();
+
+const listing = z.object({ objects: count.positive(), uploads: count, objectPages: count.min(3), uploadPages: count.min(3) }).strict();
+const deadline = started + 440_000;
+export function fitsDelete(now: number, postgres: number, storage: number) {
+  // A child gets 60s. Leave 5s for settlement, then 30s for queue stop and
+  // 60s for media cleanup before the shared storage deadline at 570s.
+  return now + 65_000 <= deadline && postgres < 1500 && storage < 1600;
+}
 
 // The provider runner executes serially. Observe statement boundaries on all
 // its pg sessions, including multi-statement pg-boss migrations and refusals.
@@ -61,10 +70,25 @@ async function worker(callDeletion: CallDeletion) {
   let saved: StoredOrder | null = null;
   let childFailed = false, submitted = false, fenced = false;
   let cancelled = false, outstanding = false, cancelSent = false;
+  const invoked = new Set<string>();
+  async function attempt(input: ChildRequest) {
+    // pg-boss can redeliver a task. Only this loop may repeat a private operation.
+    assert(!invoked.has(input.op));
+    invoked.add(input.op);
+    for (let tries = 0; ; tries++) {
+      if (input.op === "delete") assert(fitsDelete(Date.now(), requests.postgres, requests.logA));
+      try { return await callDeletion(input); }
+      catch (error) {
+        if (input.op !== "delete" || !(error instanceof FailedDelete)) throw error;
+        requests.logA += error.requests.logA;
+        requests.postgres += error.requests.postgres;
+        if (tries) throw error;
+      }
+    }
+  }
   async function child(input: ChildRequest) {
-    // An uncounted child attempt invalidates the entire proof, even on retry.
     try {
-      const { requests: delta, result } = answer.parse(await callDeletion(input));
+      const { requests: delta, result } = answer.parse(await attempt(input));
       requests.logA += delta.logA;
       requests.postgres += delta.postgres;
       if (input.op === "begin") assert(delta.postgres > 0);
@@ -148,10 +172,17 @@ async function worker(callDeletion: CallDeletion) {
       const stats = await queue.stats();
       if (!stats.active && !stats.pending && !stats.retrying) {
         assert(!stats.dead && !childFailed && submitted && fenced && cancelSent && cancelled && outstanding && privateChecks);
+        if (env.GITHUB_STEP_SUMMARY) {
+          const { rows } = await db.query("SELECT listing FROM drill_deletion_runs WHERE order_id=$1", [orderId]);
+          const data = listing.parse(rows[0]?.listing);
+          appendFileSync(env.GITHUB_STEP_SUMMARY, `Media listing counts, objects ${data.objects} on ${data.objectPages} pages, ` +
+            `uploads ${data.uploads} on ${data.uploadPages} pages.\n\n`);
+        }
+        assert(Date.now() < deadline && requests.postgres < 1900);
         return { worker_fenced: true, delete_restriction_witnessed: true, ...privateChecks };
       }
-      assert(Date.now() - started < 440_000 && requests.postgres < 1900);
-      await sleep(250);
+      assert(Date.now() < deadline && requests.postgres < 1900);
+      await sleep(500);
     }
   } finally {
     try {

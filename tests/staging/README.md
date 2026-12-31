@@ -20,6 +20,14 @@ roles and the staging database remain outside this check.
 
 ## Drill 08 bridge
 
+For the seven private chaos races, build the workflow's pinned revision in
+`rapt-private/` using `npm ci --ignore-scripts` and `npm run build` there.
+Run `npm run test:chaos` from the coordinator with `RAPT_TEST_PG_PORT` set
+to the disposable loopback service. Without it a local non-CI run checks
+only the coordinator observations and reports seven unresolved guarantees.
+CI and staging require the private races. When the private checkout is
+nested, exclude its own tests with `npm test -- --exclude='rapt-private/**'`.
+
 The hosted runner executes drill 08 last because its SQL counter observes
 all of the runner's pg connections.
 Use the loopback Postgres settings above and a sandbox-only `PRODIGI_API_KEY`.
@@ -38,7 +46,11 @@ The workflow bridge starts the pinned `rapt-private/dist/drills/deletion.js`
 once per call. Send one JSON object on stdin. Resolve with the parsed compact
 stdout object `{requests:{logA,postgres},result}`. Counts are per-call deltas
 including retries and refusals. Include zero counts for unused providers.
-The worker adds them once. Reject on exit 1 with empty stdout. Keep requests,
+The worker adds them once. A failed `delete` with exit 1 and empty stdout
+may run once more with the identical request. A preload reports one byte per
+fetch or SQL call on a separate pipe so the first attempt stays in the count.
+Invalid replies, signals and parent timeouts fail the proof. No other private
+operation repeats, even on queue redelivery. Keep requests,
 artwork URLs and replies out of the logs. Pass only `RAPT_ENVIRONMENT`,
 `RAPT_STORE_PREFIX`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
 `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_MEDIA`, `PGHOST`, `PGPORT`, `PGDATABASE`
@@ -53,6 +65,15 @@ payload binds `order_id` to the new generation returned by `begin`.
 | begin | None | `{generation: 2}` after committing `DELETING` in the primary, before the ledger append |
 | delete | `vendor` set to `prodigi`, `vendorOrderId` and `ledger: {seq, headHash}` from the witnessed DELETE_ORDER | `ticketId`, positive integer `expectedCompletionDays`, `objects_and_versions_absent` and `receipt_provisional_while_vendor_outstanding` both true after fresh checks |
 | cleanup | None | `{}` after cleaning the scoped fixture on success or failure |
+
+Vendor order IDs must match `[A-Za-z0-9_-]{1,120}`. A delete attempt must
+start by second 375, with fewer than 1,500 database and 1,600 Log A calls.
+Starting by second 315 leaves time for two 60-second attempts and five
+seconds to settle before the 440-second worker limit. Even at that limit,
+30 seconds for queue shutdown and 60 for media cleanup leave 40 seconds
+before the shared storage cleanup deadline at second 570. The provider
+step ends at second 600. The job summary reads only numeric counts from
+`drill_deletion_runs.listing` for this order before discarding the database.
 
 Use the original deletion entry's sequence and hash even when later entries
 have advanced the witness. After successful checks and fixture cleanup,

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ let temp: string;
 beforeEach(() => {
   temp = mkdtempSync(join(tmpdir(), "private-drill-"));
   mkdirSync(join(temp, "rapt-private/dist/drills"), { recursive: true });
+  symlinkSync(join(root, "node_modules"), join(temp, "node_modules"), "dir");
   process.chdir(temp);
   vi.stubEnv("SUITE", "all");
   vi.stubEnv("RAPT_ENVIRONMENT", "staging");
@@ -147,6 +148,17 @@ it("rejects an otherwise successful child when process group cleanup fails", asy
   expect(stop).toHaveBeenCalledWith(expect.any(Number), "SIGKILL");
   expect(edgeChildDiagnostic(error)).toBe("Edge drill failed: could not stop process group");
   expect(counts).toEqual({});
+});
+
+it("keeps only attempt counts when delete exits without stdout", async () => {
+  writeFileSync("rapt-private/dist/drills/deletion.js", `
+    require("node:fs").readFileSync(0);
+    const client = new (require("pg").Client)();
+    client.query("select 1").catch(() => {});
+    fetch("data:,fixture").finally(() => process.exit(1));
+  `);
+  await expect(callDeletion({ op: "delete", orderId: "fixture", generation: 1 }))
+    .rejects.toMatchObject({ requests: { logA: 1, postgres: 1 } });
 });
 
 it("does not report other errors or deletion stderr as edge diagnostics", async () => {

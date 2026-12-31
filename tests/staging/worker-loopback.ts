@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, open, requests } from "./stores.js";
+import { FailedDelete } from "./private.js";
 import { workerDrills } from "./worker.js";
 
 // Only the local test starts this entry point. No staging bridge or secrets.
@@ -13,6 +14,10 @@ const run = workerDrills(async input => {
   assert.equal(input.generation, 1);
   calls.push(input.op);
   appendFileSync(join(process.env.RUNNER_TEMP!, "ops"), input.op + "\n");
+  if (input.op === "delete" && (process.env.FAIL_CHILD === "delete" ||
+      (process.env.FAIL_CHILD === "once" && calls.filter(op => op === "delete").length === 1))) {
+    throw new FailedDelete({ logA: 38, postgres: 200 });
+  }
   if (input.op === process.env.FAIL_CHILD) throw new Error("Fixture failure");
   if (input.op === "begin" && process.env.LATER_HEAD) {
     const { ledger } = open("drill-08-deletion-active-worker");

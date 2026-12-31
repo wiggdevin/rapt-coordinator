@@ -5,7 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, wri
 import { join } from "node:path";
 import { StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError } from "../../src/ledger/errors.js";
 import { failedResponse, resetResponse } from "./stores.js";
-import { cleanup, guard, removed, requests, started } from "./stores.js";
+import { cleanup, guard, removed, reportListings, requests, started } from "./stores.js";
 import { databaseDrills, guardPostgres, scan } from "./postgres.js";
 import { isolation, isolationName, isolationConfigured } from "./isolation.js";
 import { EdgeCleanupFailure } from "./edge.js";
@@ -80,6 +80,7 @@ async function run() {
     try { await cleanup(); }
     finally { console.log(JSON.stringify({ requests, removed, duration_ms: Date.now() - started })); }
   }
+  reportListings();
   stage = "proof";
   resetResponse();
   // The gate hashes proofs in manifest order, independent of execution order.

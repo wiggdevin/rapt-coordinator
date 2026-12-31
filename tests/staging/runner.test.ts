@@ -7,7 +7,8 @@ import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
-import { emptyPrefix } from "./stores.js";
+import { fitsDelete } from "./worker.js";
+import { started, emptyPrefix } from "./stores.js";
 import { StorageUnavailableError } from "../../src/storage/s3.js";
 import { FakeShell } from "./fake-shell.js";
 import { Client } from "pg";
@@ -508,6 +509,14 @@ it.each([{ PGHOST: "remote.invalid" }, { GITHUB_ACTIONS: "true" }])("requires jo
   expect(fake.requests).toHaveLength(0);
 });
 
+it("reserves settlement and cleanup time even with two full delete attempts", () => {
+  expect(fitsDelete(started + 315_000, 1250, 1520)).toBe(true);
+  expect(fitsDelete(started + 375_000, 1499, 1599)).toBe(true);
+  expect(fitsDelete(started + 375_001, 1499, 1599)).toBe(false);
+  expect(fitsDelete(started, 1500, 0)).toBe(false);
+  expect(fitsDelete(started, 0, 1600)).toBe(false);
+});
+
 const pgPort = process.env.RAPT_TEST_PG_PORT;
 if (!pgPort) console.warn("Skipping loopback Postgres drills 03, 05 and 08 without RAPT_TEST_PG_PORT");
 if (pgPort) {
@@ -516,7 +525,18 @@ if (pgPort) {
   const worker = (settings = {}) => run({ ...postgres, PRODIGI_API_KEY: "synthetic", R2_BUCKET_MEDIA: "media-staging-abcdef",
     PRINT_ASSET_ALLOWED_HOSTS: media + "drills/123-2/orders/", GITHUB_STEP_SUMMARY: join(cwd, "summary"), ...settings }, "worker-loopback");
   it("fences a paused submit and cancels the accepted order through pg-boss", async () => {
-    const { stdout } = await worker();
+    const client = new Client({ host: postgres.PGHOST, port: Number(pgPort), database: "drills", user: "postgres" });
+    await client.connect();
+    const { stdout } = await (async () => {
+      try {
+        await client.query(`CREATE TABLE drill_deletion_runs (order_id text primary key, listing jsonb)`);
+        try {
+          await client.query(`INSERT INTO drill_deletion_runs VALUES ('drill8-123-2',
+            '{"objects":1,"uploads":0,"objectPages":3,"uploadPages":3}')`);
+          return await worker();
+        } finally { await client.query("DROP TABLE drill_deletion_runs"); }
+      } finally { await client.end(); }
+    })();
     const { checks, requests, calls } = JSON.parse(stdout);
     expect(checks).toEqual({ worker_fenced: true, delete_restriction_witnessed: true,
       objects_and_versions_absent: true, receipt_provisional_while_vendor_outstanding: true });
@@ -526,13 +546,23 @@ if (pgPort) {
       "POST /v4.0/orders/fixture/actions/cancel", "GET /v4.0/orders/fixture"]);
     expect(readFileSync(join(cwd, "summary"), "utf8")).toContain("limits shortened for the drill, no upload link was issued");
     expect(requests.print).toBe(printCalls.length);
+    expect(readFileSync(join(cwd, "summary"), "utf8")).toContain("objects 1 on 3 pages, uploads 0 on 3 pages");
     expect(requests.postgres).toBeGreaterThan(50);
     expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 6);
     expect(requests.witnessB).toBe(fake.requests.filter(r => r.witness).length);
     verifyCleanup();
   }, 30_000);
+  it("repeats a failed delete once and counts both attempts", async () => {
+    const { stdout } = await worker({ FAIL_CHILD: "once", GITHUB_STEP_SUMMARY: "", LATER_HEAD: "1" });
+    const { calls, requests } = JSON.parse(stdout);
+    expect(calls).toEqual(["prepare", "begin", "delete", "delete", "cleanup"]);
+    expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 6 + 38);
+    expect(requests.postgres).toBeGreaterThan(200);
+    expect(requests.postgres).toBeLessThan(1900);
+    verifyCleanup();
+  }, 30_000);
   it("reuses the witnessed deletion sequence and hash after a later ledger entry", async () => {
-    const { stdout } = await worker({ LATER_HEAD: "1" });
+    const { stdout } = await worker({ LATER_HEAD: "1", GITHUB_STEP_SUMMARY: "" });
     expect(JSON.parse(stdout).checks.delete_restriction_witnessed).toBe(true);
     expect(fake.requests.some(r => r.method === "PUT" && /drill-08.*log\/seq-0+2.json/.test(r.key))).toBe(true);
     verifyCleanup();
@@ -563,6 +593,8 @@ if (pgPort) {
         .rejects.toMatchObject({ code: 1, stdout: "" });
       const ops = readFileSync(join(cwd, "ops"), "utf8").trim().split("\n");
       expect(ops.at(-1)).toBe("cleanup");
+      if (failure === "delete") expect(ops).toEqual(["prepare", "begin", "delete", "delete", "cleanup"]);
+      for (const op of ["prepare", "begin", "cleanup"]) expect(ops.filter(x => x === op).length).toBeLessThanOrEqual(1);
       expect(readdirSync(cwd)).not.toContain("summary");
       if (failure === "begin" || failure === "generation") {
         expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
@@ -623,7 +655,10 @@ if (pgPort) {
   }, 45_000);
 
   it("proves withdrawal and restoration with local Postgres", async () => {
-    const { stdout } = await run(postgres);
+    const { stdout } = await run({ ...postgres, GITHUB_STEP_SUMMARY: join(cwd, "summary") });
+    const summary = readFileSync(join(cwd, "summary"), "utf8");
+    for (const provider of ["logA", "witnessB"]) expect(summary).toContain(provider + " last list Content-Length");
+    expect(summary).not.toContain("drills/");
     const { requests } = JSON.parse(stdout);
     expect(Math.max(...Object.values<number>(requests))).toBeLessThan(2000);
     verifyCleanup();

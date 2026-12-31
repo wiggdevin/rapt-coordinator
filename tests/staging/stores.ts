@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { writeSync } from "node:fs";
+import { appendFileSync, writeSync } from "node:fs";
 import { readStorageConfig } from "../../src/config/index.js";
 import { TwoPhaseLedger, StorageUnavailableError, type CacheEvent, type PrimaryDurableHook } from "../../src/ledger/wal.js";
 import { B2WitnessStore, R2ObjectStore } from "../../src/storage/index.js";
@@ -16,6 +16,10 @@ export type Fault = {
   fired?: boolean;
 };
 
+const listings = {
+  logA: { length: "absent", encoding: "absent", paged: false },
+  witnessB: { length: "absent", encoding: "absent", paged: false },
+};
 export let failedResponse = "";
 export function resetResponse() { failedResponse = ""; }
 
@@ -57,6 +61,15 @@ export function transport(provider: keyof typeof requests, fault?: Fault, cleanu
       if (child) writeSync(1, provider === "logA" ? "A" : "B");
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(remaining)]);
       const response = await fetch(request, { signal });
+      const query = new URL(request.url).searchParams;
+      if (response.ok && (provider === "logA" || provider === "witnessB") && query.has("prefix")) {
+        const length = response.headers.get("content-length") ?? "absent";
+        const encoding = response.headers.get("content-encoding") ?? "absent";
+        const sample = listings[provider];
+        sample.length = /^\d{1,10}$|^absent$/.test(length) ? length : "other";
+        sample.encoding = ["absent", "identity", "gzip", "br", "deflate", "zstd"].includes(encoding) ? encoding : "other";
+        sample.paged ||= query.has("continuation-token") || query.has("version-id-marker");
+      }
       if (!response.ok && !(provider === "logA" && request.method === "GET" && response.status === 404)) {
         failedResponse = " " + provider + " HTTP " + response.status;
       }
@@ -150,4 +163,10 @@ export async function emptyPrefix(client: Pick<S3Client, "list" | "request">, pr
 export async function cleanup() {
   const outcomes = await Promise.allSettled([clean("logA"), clean("witnessB")]);
   for (const result of outcomes) if (result.status === "rejected") throw result.reason;
+}
+
+export function reportListings() {
+  if (env.GITHUB_STEP_SUMMARY) for (const [provider, data] of Object.entries(listings)) {
+    appendFileSync(env.GITHUB_STEP_SUMMARY, `${provider} last list Content-Length ${data.length}, Content-Encoding ${data.encoding}, continuation seen ${data.paged}.\n\n`);
+  }
 }
