@@ -839,6 +839,8 @@ export function defineDrill07(stores: StoreFactory): void {
     // Lose the pending proposal and deletion after settlement, before the next proposal.
     async function takeoverAfterTruncation() {
       const w = await buildBase();
+      const headBefore = await w.witness.peekHead();
+      const historyBefore = w.witness.history.length;
       const propose = w.ledger.proposeGrant.bind(w.ledger);
       let truncated = false;
       w.ledger.proposeGrant = async request => {
@@ -860,8 +862,6 @@ export function defineDrill07(stores: StoreFactory): void {
       expect(published).toBe("RecoveryFailClosedError");
       expect(await w.logA.keys("log/seq-")).toHaveLength(BASE_HEAD_SEQ - 2);
       expect(await w.coordinator.readLease()).not.toBeNull();
-      const headBefore = await w.witness.peekHead();
-      const historyBefore = w.witness.history.length;
       const takeover = await w
         .newCoordinator()
         .recoverOrEmergencyRollback({
