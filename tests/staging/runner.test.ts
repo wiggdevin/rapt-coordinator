@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { FakeShell } from "./fake-shell.js";
 import { FakeS3, testEnv } from "../storage/fakes.js";
 
 const tmp = () => mkdtempSync(resolve("node_modules/.provider-"));
@@ -19,9 +20,11 @@ afterAll(() => rmSync(build, { recursive: true, force: true }));
 
 let cwd: string;
 let fake: FakeS3;
+let shell: FakeShell;
 const prefix = "drills/123-2/providers/";
 let fail: "checkpoint" | "abort" | "cleanup" | undefined;
 const server = createServer(async (req, res) => {
+  if (req.headers["x-fixture-host"]) return shell.handle(req, res);
   const witness = req.url!.startsWith("/history-staging-abcdef");
   const path = req.url!.replace(/^\/(log|history)-staging-abcdef/, "/$1-staging");
   const url = (witness ? "https://witness.invalid" : "https://log.invalid") + path;
@@ -45,6 +48,7 @@ const server = createServer(async (req, res) => {
 beforeEach(async () => {
   cwd = tmp();
   fake = new FakeS3();
+  shell = new FakeShell();
   fail = undefined;
   fake.r2.set("drills/123-1/providers/keep", { body: "", etag: '"keep"' });
   fake.addVersion("drills/123-2/storage-drill/keep", "");
@@ -68,6 +72,8 @@ async function run(overrides = {}) {
     WAL_CHECKPOINT_PUBLIC_KEY_PEM: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
     SUITE: "all", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
     GITHUB_REF: "refs/heads/main", RUNNER_TEMP: cwd, GITHUB_OUTPUT: join(cwd, "out"),
+    VERCEL_PROJECT_ID: "prj_fixture", VERCEL_PRODUCTION_PROJECT_ID: "prj_other",
+    VERCEL_TEAM_ID: "team_fixture", VERCEL_TOKEN: "synthetic",
     FAKE_PORT: String((server.address() as AddressInfo).port), ...overrides,
   };
   for (const key of ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY"] as const) {
@@ -75,7 +81,7 @@ async function run(overrides = {}) {
   }
   return promisify(execFile)(process.execPath, [
     "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging/run.js"),
-  ], { env, timeout: 20_000 });
+  ], { env, timeout: 45_000 });
 }
 
 function verifyCleanup() {
@@ -87,10 +93,16 @@ function verifyCleanup() {
   }
 }
 
-it("recovers after process exit and submits the three proofs to the gate", async () => {
+it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", async initial => {
+  if (initial === "a") shell.delay = 5; // Four 750 ms intervals.
+  if (initial === "b") shell.target = shell.served = "b";
   const { stdout, stderr } = await run();
   expect(stderr).toBe("");
   const { requests, removed } = JSON.parse(stdout);
+  expect(shell.refused).toEqual(["GET", "POST"]);
+  expect(shell.conflicts).toBe(5);
+  expect(shell.served).toBe("a");
+  expect(requests.vercel).toBe(shell.calls);
   expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length);
   expect(requests.witnessB).toBe(fake.requests.filter(r => r.witness).length);
   expect(Math.max(requests.logA, requests.witnessB)).toBeLessThan(2000);
@@ -103,11 +115,11 @@ it("recovers after process exit and submits the three proofs to the gate", async
   verifyCleanup();
   const dir = join(cwd, "provider-proofs");
   const files = readdirSync(dir).filter(name => name.startsWith("drill-")).sort();
-  expect(files.map(name => name.slice(6, 8))).toEqual(["02", "06", "07"]);
+  expect(files.map(name => name.slice(6, 8))).toEqual(["01", "02", "06", "07"]);
   const proofs = [];
   for (const name of files) {
     const body = readFileSync(join(dir, name), "utf8");
-    expect(body).not.toMatch(/synthetic|staging|invalid|drills\//);
+    expect(body).not.toMatch(/fixture|dpl_|vercel\.app|synthetic|staging|\.invalid|drills\//);
     const proof = JSON.parse(body);
     proofs.push(proof);
     expect(proof).toMatchObject({ run_id: "123", attempt: "2", commit_sha: "a".repeat(40) });
@@ -127,26 +139,46 @@ it("recovers after process exit and submits the three proofs to the gate", async
   for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
 }, 30_000);
 
+it("requires a refusal and never retries a denial probe on conflict", async () => {
+  shell.refusal = 409;
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(shell.refused).toEqual(["GET", "POST"]);
+  expect(shell.served).toBe("a");
+  verifyCleanup();
+});
+
+it("restores a even if the response after moving the target to b fails", async () => {
+  shell.failAfterPromote = true;
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(shell.alias?.fromDeploymentId).toBe("dpl_b");
+  expect(shell.served).toBe("a");
+  expect(shell.target).toBe("a");
+  verifyCleanup();
+}, 30_000);
+
 it("cleans the entire provider prefix on drill failure", async () => {
   fail = "abort";
   await expect(run()).rejects.toMatchObject({ code: 1 });
   expect(fake.requests.some(req => req.witness && req.method === "DELETE")).toBe(true);
   verifyCleanup();
   expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
-});
+}, 30_000);
 it("refuses proof when cleanup cannot remove versions", async () => {
   fail = "cleanup";
   await expect(run()).rejects.toMatchObject({ code: 1 });
   expect(fake.versions.length).toBeGreaterThan(1);
   expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
-});
+}, 30_000);
 it.each([
+  { RUNNER_TEMP: "" }, { GITHUB_OUTPUT: " " },
   { WITNESS_B_BUCKET: "" }, { SUITE: "chaos" },
+  { VERCEL_PROJECT_ID: "prj_other" }, { VERCEL_TEAM_ID: "" },
   { RAPT_ENVIRONMENT: "production" }, { RAPT_STORE_PREFIX: "drills/123-1/" },
   { R2_BUCKET_WAL: "log-staging" }, { RAPT_LIVE_STAGING: "" },
 ])("refuses unsafe settings before making any requests", async settings => {
   await expect(run(settings)).rejects.toMatchObject({ code: 1 });
   expect(fake.requests).toHaveLength(0);
+  expect(shell.calls).toBe(0);
 });
 
 it.each([{ PGHOST: "remote.invalid" }, { GITHUB_ACTIONS: "true" }])("requires job-local Postgres", async settings => {

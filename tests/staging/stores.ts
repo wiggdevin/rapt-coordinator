@@ -15,7 +15,7 @@ export type Fault = {
   fired?: boolean;
 };
 
-export const requests = { logA: 0, witnessB: 0, postgres: 0 };
+export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0 };
 export const removed = { logA: 0, witnessB: 0 };
 export const started = Date.now();
 const child = process.argv[2] === "writer";
@@ -23,6 +23,7 @@ const env = process.env;
 
 export function guard() {
   requireStaging(env, env.RAPT_LIVE_STAGING === "1" ? "" : "disabled");
+  assert(env.RUNNER_TEMP?.trim() && env.GITHUB_OUTPUT?.trim());
   assert.equal(env.SUITE, "all");
   assert.equal(env.GITHUB_REF, "refs/heads/main");
   assert.match(env.GITHUB_SHA!, /^[0-9a-f]{40}$/);

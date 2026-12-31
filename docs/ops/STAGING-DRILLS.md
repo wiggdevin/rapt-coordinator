@@ -57,9 +57,16 @@ the required behavior. These two suites still use simulated providers.
   witness endpoint. No suite uses the database or callback URLs. **Live storage
   uses the witness endpoint**. Verify its host, region and bucket separately
   before dispatch. The job provides disposable Postgres 16 on loopback.
-- No current suite receives a Vercel credential. A future Vercel step must
-  supply `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_PRODUCTION_PROJECT_ID`
-  as secrets to the guard. Both IDs must start with `prj_` and differ exactly.
+- The provider step alone receives `VERCEL_TOKEN`, `VERCEL_PROJECT_ID`,
+  `VERCEL_TEAM_ID` and `VERCEL_PRODUCTION_PROJECT_ID` from staging secrets.
+  The step guards the IDs and scans its own proofs before upload. Use a token
+  limited to the disposable project. The production ID must be different.
+  Select the newest ready production deployment per `meta.shellVersion`
+  label a and b. Read `/version.json` only on the project's single verified
+  public domain. The drill checks invalid-token refusal before the coordinator
+  publishes b, verifies the live address, freezes on repeated conflicts and
+  publishes a again. After an interrupted job check that a is serving. A
+  subsequent run also restores a before proceeding if b is still live.
 - `RAPT_LIVE_STAGING=1` enables live storage. Confine writes and cleanup to
   `RAPT_STORE_PREFIX` (`drills/<run-id>-<attempt>/`). Until integration adds
   run-prefix cleanup, check for leftovers after interrupted runs, including
@@ -112,8 +119,9 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-The `all` job currently runs provider drills **02, 03, 05, 06 and 07** on R2 and B2, with disposable Postgres for 03 and 05.
-The gate reports five missing proofs even if all five pass. The runner
+The `all` job runs provider drills **01, 02, 03, 05, 06 and 07** on R2 and B2.
+Drill 01 also uses Vercel. Drills 03 and 05 use disposable Postgres.
+The gate reports four missing proofs even if all six pass. The runner
 uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
 It deletes objects and B2 versions and verifies both inventories before
 writing proof. After an interruption, check that prefix for leftovers.
