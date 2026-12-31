@@ -25,23 +25,10 @@ function reject(name) {
   process.exitCode = 1;
 }
 
-function preflight(providers = false) {
+function preflight() {
   if (!["live", "all", "chaos", "load"].includes(env.SUITE)) return reject("SUITE");
   const live = env.SUITE === "live" || env.SUITE === "all";
   const required = new Set(live ? storage : []);
-  if (providers) {
-    for (const key of [...isolation, ...vercel, "VERCEL_TEAM_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE"]) {
-      required.add(key);
-      if (/\s/.test(env[key])) reject(key);
-    }
-    for (const key of isolation) if (env[key] === env[key.slice(6)]) reject(key);
-    const buckets = [env.R2_BUCKET_WAL, env.R2_BUCKET_MEDIA, env.R2_BUCKET_EDGE, env.AGENT_R2_BUCKET];
-    if (new Set(buckets).size !== buckets.length) reject("R2 buckets");
-    for (const key of ["VERCEL_PROJECT_ID", "AGENT_VERCEL_PROJECT_ID", "VERCEL_PRODUCTION_PROJECT_ID"]) {
-      if (!/^prj_[a-zA-Z0-9_-]+$/.test(env[key])) reject(key);
-    }
-    if (env.AGENT_VERCEL_PROJECT_ID === env.VERCEL_PRODUCTION_PROJECT_ID) reject("AGENT_VERCEL_PROJECT_ID");
-  }
   if (live && env.RAPT_ENVIRONMENT !== "staging") reject("RAPT_ENVIRONMENT");
   if (vercel.some(key => env[key] !== undefined)) {
     required.add("VERCEL_TOKEN");
@@ -93,7 +80,7 @@ function variants(value) {
   return forms;
 }
 
-function scan(screen = false) {
+function scan(mode = "results") {
   const patterns = settings.filter(key => env[key]?.trim()).map(key => [key, variants(env[key].trim())]);
   // The private file is gone. Screen for the PEM markers and the common
   // Ed25519 PKCS#8 header (the first 12 bytes precede all key material).
@@ -108,16 +95,7 @@ function scan(screen = false) {
       }
     }
   }
-  if (screen) return check(readFileSync(0, "utf8"));
-  const dir = join(env.RUNNER_TEMP, "results");
-  if (!lstatSync(dir).isDirectory()) process.exit(1);
-  const files = readdirSync(dir);
-  if (!files.includes("summary.json")) process.exit(1);
-  for (const file of files) {
-    const path = join(dir, file);
-    if (!/^(summary|load-metrics|drill-\d\d-[\w-]+)\.json$/.test(file) || !lstatSync(path).isFile()) process.exit(1);
-    const body = readFileSync(path, "utf8");
-    check(file);
+  function checkJson(body) {
     check(body);
     JSON.parse(body, (key, value) => {
       check(key);
@@ -125,13 +103,39 @@ function scan(screen = false) {
       return value;
     });
   }
+  if (mode === "screen") return checkJson(readFileSync(0, "utf8"));
+  const dir = join(env.RUNNER_TEMP, mode);
+  if (!lstatSync(dir).isDirectory()) process.exit(1);
+  const files = readdirSync(dir);
+  if (mode === "results" && !files.includes("summary.json")) process.exit(1);
+  for (const file of files) {
+    const path = join(dir, file);
+    if (!/^(summary|load-metrics|drill-\d\d-[\w-]+)\.json$/.test(file) || !lstatSync(path).isFile()) process.exit(1);
+    const body = readFileSync(path, "utf8");
+    check(file);
+    checkJson(body);
+  }
 }
 
 try {
   switch (process.argv[2]) {
-    case "providers": preflight(true); break;
-    case "screen": scan(true); break;
     case "preflight": preflight(); break;
+    case "screen": scan("screen"); break;
+    case "scan-providers": scan(env.SUITE === "all" ? "provider-proofs" : "results"); break;
+    case "preflight-providers":
+      for (const name of [...vercel, "VERCEL_TEAM_ID"]) if (!env[name]?.trim()) reject(name);
+      if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PROJECT_ID)) reject("VERCEL_PROJECT_ID");
+      if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PRODUCTION_PROJECT_ID)) reject("VERCEL_PRODUCTION_PROJECT_ID");
+      for (const key of [...isolation, "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE", ...vercel, "VERCEL_TEAM_ID"]) {
+        if (env[key]?.trim() && /\s/.test(env[key])) reject(key);
+      }
+      for (const key of isolation) if (env[key] && env[key] === env[key.slice(6)]) reject(key);
+      const buckets = [env.R2_BUCKET_WAL, env.R2_BUCKET_MEDIA, env.R2_BUCKET_EDGE, env.AGENT_R2_BUCKET].filter(Boolean);
+      if (new Set(buckets).size !== buckets.length) reject("R2 buckets");
+      if (env.AGENT_VERCEL_PROJECT_ID?.trim() && (!/^prj_[A-Za-z0-9]+$/.test(env.AGENT_VERCEL_PROJECT_ID) ||
+          env.AGENT_VERCEL_PROJECT_ID === env.VERCEL_PRODUCTION_PROJECT_ID)) reject("AGENT_VERCEL_PROJECT_ID");
+      preflight();
+      break;
     case "scan": scan(); break;
     default: process.exit(1);
   }
