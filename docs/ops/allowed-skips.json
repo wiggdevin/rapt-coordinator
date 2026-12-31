@@ -1,0 +1,6 @@
+{
+  "tests/load/load-1k.test.ts": [
+    "load: burst (LOAD_BURST=1) 5000 customers keep every invariant",
+    "load: burst (LOAD_BURST=1) 10000 customers keep every invariant"
+  ]
+}

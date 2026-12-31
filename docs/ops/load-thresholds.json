@@ -1,0 +1,17 @@
+{
+  "scope": "simulated, in-memory; not the launch load target",
+  "minimum": {
+    "customers": 1000,
+    "synthetic_orders_per_hour": 42
+  },
+  "maximum": {
+    "invariant_violations": 0,
+    "duplicate_vendor_orders": 0,
+    "lost_acknowledged_writes": 0,
+    "withdrawal_resurrections": 0,
+    "grant_p95_ms": 5000,
+    "restriction_p95_ms": 5000,
+    "print_submit_p95_ms": 5000,
+    "entitlement_check_p95_ms": 5000
+  }
+}

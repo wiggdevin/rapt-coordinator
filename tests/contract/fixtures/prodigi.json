@@ -1,0 +1,9 @@
+{
+  "create": { "outcome": "Created", "order": { "status": { "stage": "InProgress", "issues": [] } } },
+  "replay": { "outcome": "AlreadyExists", "order": { "status": { "stage": "InProgress" } } },
+  "get": { "outcome": "Ok", "order": { "status": { "stage": "InProgress" } } },
+  "cancel": { "outcome": "Cancelled", "order": { "status": { "stage": "Cancelled" } } },
+  "list": { "outcome": "Ok", "orders": [] },
+  "notFound": { "status": 404, "body": { "outcome": "EntityNotFound" } },
+  "malformed": { "status": 500, "nonJson": true }
+}
