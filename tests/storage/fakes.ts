@@ -1,6 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createStoresFromEnv, type StorageEnvironment } from "../../src/config/index.js";
 import { sha256Hex } from "../../src/ledger/wal.js";
+
+const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString();
 
 export function testEnv() {
   return {
@@ -8,6 +10,7 @@ export function testEnv() {
     WITNESS_B_ENDPOINT: "https://witness.invalid", WITNESS_B_REGION: "test",
     R2_ACCESS_KEY_ID: "fixture", R2_SECRET_ACCESS_KEY: "fixture",
     WITNESS_B_ACCESS_KEY_ID: "fixture", WITNESS_B_SECRET_ACCESS_KEY: "fixture",
+    WAL_CHECKPOINT_LEDGER_ID: "test", WAL_CHECKPOINT_PUBLIC_KEY_PEM: publicKey,
     WAL_AES_GCM_KEY_HEX: randomBytes(32).toString("hex"),
   } satisfies StorageEnvironment;
 }
@@ -42,12 +45,16 @@ export class FakeS3 {
   conditionalB2Writes = 0;
   pageSize = 2;
   private serial = 0;
+  // Newest-first insertion keeps the distance from the end stable. Verify
+  // the candidate because fault injection can reorder or remove versions.
+  private readonly offsets = new Map<string, number>();
 
   addVersion(key: string, body: string, deleted = false) {
     // Opaque ids and millisecond ties deliberately disagree with insertion order.
     const n = this.serial++;
     const id = `v+${(n * 7 + 3) % 13}/${n}=`;
     const modified = new Date(Date.UTC(2026, 0, 1) + Math.floor(n * 0.75)).toISOString();
+    this.offsets.set(id, this.versions.length + 1);
     this.versions.unshift({ key, body, id, deleted, modified });
     return id;
   }
@@ -70,7 +77,10 @@ export class FakeS3 {
     const all = this.versions.filter((v) => v.key.startsWith(query.get("prefix") ?? ""))
       .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
     let start = 0;
-    if (query.has("key-marker") || query.has("version-id-marker")) {
+    if (query.has("key-marker") && !query.has("version-id-marker")) {
+      const first = all.findIndex(v => v.key > query.get("key-marker")!);
+      start = first < 0 ? all.length : first;
+    } else if (query.has("version-id-marker")) {
       start = all.findIndex((v) => v.key === query.get("key-marker") && v.id === query.get("version-id-marker")) + 1;
       if (!start) return error(400, "InvalidArgument");
     }
@@ -112,7 +122,9 @@ export class FakeS3 {
         const id = this.addVersion(key, await req.text());
         return new Response(null, { headers: { "x-amz-version-id": id } });
       }
-      const index = this.versions.findIndex((v) => v.key === key && (!versionId || versionId === v.id));
+      const candidate = this.versions.length - (this.offsets.get(versionId ?? "") ?? 0);
+      const index = this.versions[candidate]?.id === versionId && this.versions[candidate]?.key === key
+        ? candidate : this.versions.findIndex((v) => v.key === key && (!versionId || versionId === v.id));
       if (method === "DELETE") {
         if (!versionId) this.addVersion(key, "", true);
         else if (index !== -1) this.versions.splice(index, 1);

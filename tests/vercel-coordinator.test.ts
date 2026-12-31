@@ -1,3 +1,4 @@
+import { PlaintextTestCipher } from "./storage/plaintext.js";
 import { createStoresFromEnv } from "../src/config/index.js";
 import { releaseLease } from "../src/ledger/lease.js";
 import { fakeStores, runtime } from "./storage/fakes.js";
@@ -14,7 +15,7 @@ import {
   compareSemver,
 } from "../src/coordinator/vercel.js";
 import {
-  InMemoryObjectStore, PlaintextTestCipher, PreconditionFailedError,
+  InMemoryObjectStore, PreconditionFailedError,
   InMemoryWitnessStore, StorageUnavailableError,
   TwoPhaseLedger,
   sha256Hex,
@@ -734,4 +735,19 @@ it("skips abortGrant when recovery observes an existing ABORT", async () => {
   const abort = vi.spyOn(ledger, "abortGrant");
   expect((await recover()).status).toBe("rolled_back");
   expect(abort).not.toHaveBeenCalled();
+});
+
+it("skips a late ABORT between the mutex and sequence reads", async () => {
+  const { ledger, forward, recover } = publication();
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const abort = ledger.abortGrant.bind(ledger);
+  const find = ledger.findSequencedDecisionForOp.bind(ledger);
+  vi.spyOn(ledger, "findSequencedDecisionForOp").mockImplementationOnce(async id => {
+    await abort({ epoch: 1, op_id: id, ref_seq: 1 });
+    return find(id);
+  });
+  const repeated = vi.spyOn(ledger, "abortGrant");
+  expect((await recover()).status).toBe("rolled_back");
+  expect(repeated).not.toHaveBeenCalled();
 });

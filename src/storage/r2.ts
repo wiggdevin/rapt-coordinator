@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { type ConditionalObjectStore, PreconditionFailedError, RecoveryFailClosedError, StorageUnavailableError } from "../ledger/wal.js";
+import { type ConditionalObjectStore, PreconditionFailedError, StorageResponseError, StorageUnavailableError } from "../ledger/wal.js";
 import { ConditionalRequestConflictError, S3Client, type S3Options, type StorageRuntime } from "./s3.js";
 
-export class InvalidEtagError extends RecoveryFailClosedError { override name = "InvalidEtagError"; }
+export class InvalidEtagError extends StorageResponseError { override name = "InvalidEtagError"; }
 
 function etag(value: string | null): string {
   if (!value || !/^"[^"\s]+"$/.test(value)) throw new InvalidEtagError("Missing or invalid S3 ETag");
@@ -45,7 +45,9 @@ export class R2ObjectStore implements ConditionalObjectStore {
         else if (!uncertain && !attempt && error instanceof ConditionalRequestConflictError) continue;
         else if (!uncertain) throw error;
         // A definite rejection of a retry says nothing about the first attempt.
-        const check = await this.client.request("GET", key, { allowMissing: true });
+        const check = await this.client.request("GET", key, { allowMissing: true }).catch(() => {
+          throw uncertain;
+        });
         if (check.status === 404) continue; // Race an in-flight request with the same condition and ID.
         const current = etag(check.headers.get("etag"));
         if (check.headers.get("x-amz-meta-write-id") === id && check.body === body) return { body, etag: current };
