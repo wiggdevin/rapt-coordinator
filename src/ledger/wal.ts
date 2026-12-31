@@ -18,7 +18,7 @@ import { acquireReconcileLock } from "./lease.js";
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
 import type { CacheEvent } from "./cache.js";
 export type { CacheEvent, SerializedBaselineSnapshot };
-import { Checkpoints, type Checkpoint, type CheckpointKeys } from "./checkpoint.js";
+import { capture, serialize, Checkpoints, type Checkpoint, type CheckpointKeys } from "./checkpoint.js";
 export type { CheckpointKeys };
 import { mapReads } from "./parallel.js";
 import { decode, atSeq, height, checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, toWitness, type Prefix } from "./protocol.js";
@@ -190,6 +190,7 @@ export interface ReconstructedLedgerState {
 export class TwoPhaseLedger {
   private readonly reader: LogReader;
   private readonly checkpoints?: Checkpoints;
+  private audited?: { boundary: LogAEntry; base: Checkpoint };
   private active?: { boundary: LogAEntry; operations: Set<string> };
 
   constructor(
@@ -209,7 +210,7 @@ export class TwoPhaseLedger {
       if (!logA.listObjects || !witnessB.getHistoryFrom) throw new RecoveryFailClosedError("Checkpoint range support required");
       this.checkpoints = new Checkpoints(logA, options.cipher, options.checkpoints);
     }
-    this.reader = new LogReader(logA, witnessB, options.onCacheEvent);
+    this.reader = new LogReader(logA, witnessB, options.onCacheEvent, !!this.checkpoints);
   }
 
   private now(): Date {
@@ -320,7 +321,7 @@ export class TwoPhaseLedger {
         this.reader.witnessed(result);
       } catch (error) {
         if (!(error instanceof PreconditionFailedError)) throw error;
-        const current = await this.reader.read(true);
+        const current = await this.reader.read(true, false, next.seq);
         if (height(current.history) < next.seq) throw error;
         checkWitness(next, current.history.find(h => h.seq === next.seq)!);
       }
@@ -460,6 +461,7 @@ export class TwoPhaseLedger {
     checkIds(params.payload);
     const initial = await this.preflight(params.op_id);
     if (params.op_type === "BASELINE_CHECKPOINT") {
+      if (this.checkpoints) throw new RecoveryFailClosedError("Use writeBaselineCheckpoint for signed ledgers");
       parseBaseline(params.payload, (initial.entries.at(-1)?.seq ?? 0) + 1, height(initial.history));
     }
     return this.storeProposal(params, initial);
@@ -531,17 +533,7 @@ export class TwoPhaseLedger {
     if (cur.witnessedSeq !== cur.logASeq || cur.orphanedDecisions.size) {
       throw new RecoveryFailClosedError("Checkpoint requires witnessed prefix");
     }
-    const snapshot: SerializedBaselineSnapshot = {
-      checkpoint_seq: cur.witnessedSeq,
-      epoch: cur.epoch,
-      withdrawnEditions: [...cur.withdrawnEditions].sort(),
-      withdrawnCopies: [...cur.withdrawnCopies].sort(),
-      deletedOrders: [...cur.deletedOrders].sort(),
-      consumedApprovals: [...cur.consumedApprovals].sort(),
-      editions: [...cur.editions.values()],
-      batches: [...cur.batches.entries()],
-      credentialMappings: [...cur.credentialMappings.entries()],
-    };
+    const snapshot = serialize(cur);
     const params = { epoch: Math.max(epoch, cur.epoch), op_id: opId, op_type: "BASELINE_CHECKPOINT" as const };
     checkIds(params);
     parseBaseline(snapshot, cur.logASeq + 1, cur.witnessedSeq);
@@ -564,8 +556,8 @@ export class TwoPhaseLedger {
   }
 
   /**
-   * Scans BOTH `decisions/*.json` (for orphaned decisions whose sequenced entry never appended)
-   * AND `log/seq-*` (for unwitnessed COMMIT/ABORT entries), driving them forward to Log A + Witness B.
+   * Complete orphaned decisions and witness the tail. Signed ledgers discover
+   * candidates via pending markers and open proposals after a verified prefix.
    */
   async reconcilePendingDecisions(currentEpoch: number): Promise<{ drivenCommits: string[]; drivenAborts: string[] }> {
     const drivenCommits: string[] = [];
@@ -574,7 +566,7 @@ export class TwoPhaseLedger {
     let failure: unknown;
     const lock = await acquireReconcileLock(this.logA, () => this.now());
     try {
-      const initial = await this.readLedger();
+      const initial = await this.readLedger(false, true);
       // Validate every reference before appending any orphan. The chain and
       // each witnessed proposal digest were verified by readLedger.
       for (const dec of initial.state.orphanedDecisions.values()) {
@@ -642,7 +634,12 @@ export class TwoPhaseLedger {
 
   private async signedPrefix() {
     const checkpoints = this.checkpoints!;
-    const hint = await checkpoints.latest();
+    // Only the discovery object is optional. Reads of either authority
+    // below must propagate authentication and availability failures.
+    const hint = await checkpoints.latest().catch(() => {
+      this.reader.cache.report({ kind: "read", sequence: 0, size: 0 });
+      return undefined;
+    });
     if (!hint) return;
     const obj = await this.logA.get(entryKey(hint.proposal));
     if (!obj) throw new RecoveryFailClosedError("Checkpoint proposal missing");
@@ -668,7 +665,7 @@ export class TwoPhaseLedger {
     return { base, prefix, proposal, payload };
   }
 
-  private async readLedger(audit = false) {
+  private async readLedger(audit = false, reconciling = false) {
     if (this.checkpoints) {
       if (!audit) {
         let sequence = 0;
@@ -680,6 +677,13 @@ export class TwoPhaseLedger {
             this.active = { boundary: window.prefix.boundary!, operations: window.base.operations };
             return result;
           }
+          // Before the first published checkpoint, repair can start at
+          // the last fully verified state held by this same instance.
+          const prior = this.audited;
+          if (reconciling && prior) {
+            const prefix = await this.reader.suffix(prior.boundary);
+            return this.replay(false, { base: prior.base, prefix });
+          }
         } catch (error) {
           if (!(error instanceof RecoveryFailClosedError) || error instanceof StorageAuthError ||
               error instanceof StorageUnavailableError) throw error;
@@ -687,7 +691,13 @@ export class TwoPhaseLedger {
         }
       }
       this.active = undefined;
-      return this.replay();
+      const result = await this.replay();
+      const boundary = result.entries.at(-1);
+      if (boundary && boundary.seq === result.state.witnessedSeq && !result.state.orphanedDecisions.size) {
+        const base = capture(structuredClone(serialize(result.state)), result.entries);
+        this.audited = { boundary, base };
+      } else this.audited = undefined;
+      return result;
     }
     const { cache } = this.reader;
     const missingCache = await cache.prime(this.options.cipher);
@@ -708,7 +718,9 @@ export class TwoPhaseLedger {
       if (!id) throw new RecoveryFailClosedError("Malformed pending decision key");
       if (!base.operations.has(id)) candidates.add(decisionKey(id));
     }
-    // Always probe unresolved pre-checkpoint proposals, including older writers.
+    // Probe unresolved proposals on both sides of the boundary even if a
+    // pending marker was lost. Intent-only ABORTs still need registration.
+    for (const entry of entries) if (entry.kind === "PROPOSE") candidates.add(decisionKey(entry.op_id));
     for (const prop of base.open) candidates.add(decisionKey(prop.op_id));
     const decisions = await this.reader.cache.fetchAll([...keys].map(key => ({ key })));
     await mapReads([...candidates].filter(key => !keys.has(key)), async key => {
@@ -719,7 +731,7 @@ export class TwoPhaseLedger {
   }
 
   private async replay(missingCache = false, window?: {
-    prefix: Prefix; base: Checkpoint; proposal: LogAEntry; payload: Record<string, unknown>;
+    prefix: Prefix; base: Checkpoint; proposal?: LogAEntry; payload?: Record<string, unknown>;
   }) {
     const { cache } = this.reader;
     const { entries, history, boundary } = window?.prefix ?? await this.reader.read();
@@ -736,7 +748,7 @@ export class TwoPhaseLedger {
       decisionMap.set(record.op_id, { record, hash: sha256Hex(obj.body) });
     }
     const records = window ? [...window.base.open, ...entries] : entries;
-    const required = new Set(records.flatMap(e => e.payload_blob_key && e.seq !== window?.proposal.seq ? [e.payload_blob_key] : []));
+    const required = new Set(records.flatMap(e => e.payload_blob_key && e.seq !== window?.proposal?.seq ? [e.payload_blob_key] : []));
     const blobs = await cache.fetchAll(window ? [...required].map(key => ({ key })) :
       (await cache.inventory("payloads/")).filter(({ key }) => required.has(key)));
 
@@ -751,13 +763,19 @@ export class TwoPhaseLedger {
         if (proposals.has(e.op_id)) {
           throw new RecoveryFailClosedError(`Duplicate PROPOSE for op_id ${e.op_id} at seq ${e.seq}`);
         }
-        const payload = e.seq === window?.proposal.seq ? window.payload : await this.payload(e, blobs);
+        const payload = e.seq === window?.proposal?.seq ? window.payload! : await this.payload(e, blobs);
         if (e.op_type === "BASELINE_CHECKPOINT") {
-          const snapshot = e.seq === window?.proposal.seq ? window.base.snapshot :
-            this.checkpoints && payload.format === "rapt-checkpoint-v1"
-              ? (await this.checkpoints.load(payload, e, witnessedSeq)).snapshot
-              : parseBaseline(payload, e.seq, witnessedSeq);
-          baselines.set(e.op_id, snapshot);
+          if (e.seq === window?.proposal?.seq) {
+            baselines.set(e.op_id, window.base.snapshot);
+          } else if (this.checkpoints) {
+            const base = await this.checkpoints.load(payload, e, witnessedSeq);
+            const seq = base.snapshot.checkpoint_seq;
+            const anchor = seq === offset ? boundary : entries[seq - offset - 1];
+            if (base.head !== (seq === 0 ? GENESIS_HASH : anchor?.entry_hash)) {
+              throw new RecoveryFailClosedError("Signed baseline hash mismatch");
+            }
+            baselines.set(e.op_id, base.snapshot);
+          } else baselines.set(e.op_id, parseBaseline(payload, e.seq, witnessedSeq));
         }
         proposals.set(e.op_id, { entry: e, payload });
       } else if (e.kind === "COMMIT" || e.kind === "ABORT") {
@@ -811,29 +829,33 @@ export class TwoPhaseLedger {
     };
 
     // Find latest witnessed BASELINE_CHECKPOINT (if any) to hydrate state cleanly before incremental replay
-    let startIndex = 0;
+    let selected = window?.base.snapshot;
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i]!;
       if (e.kind === "COMMIT" && e.seq <= witnessedSeq && !aborts.has(e.op_id)) {
         const snap = baselines.get(e.op_id);
         if (snap) {
           if (missingCache) cache.missing(e.seq);
-          state.epoch = snap.epoch;
-          for (const ed of snap.withdrawnEditions) state.withdrawnEditions.add(ed);
-          for (const cp of snap.withdrawnCopies) state.withdrawnCopies.add(cp);
-          for (const ord of snap.deletedOrders) state.deletedOrders.add(ord);
-          for (const ap of snap.consumedApprovals) state.consumedApprovals.add(ap);
-          for (const ed of snap.editions) state.editions.set(ed.edition_id, ed);
-          for (const [bk, bv] of snap.batches) state.batches.set(bk, bv);
-          for (const [ck, cv] of snap.credentialMappings) state.credentialMappings.set(ck, cv);
-          // Replay strictly after the checkpoint's covered sequence (skipping already-applied ops <= checkpoint_seq)
-          if (snap.checkpoint_seq < offset) throw new RecoveryFailClosedError("Older baseline requires full replay");
-          startIndex = snap.checkpoint_seq - offset;
+          selected = snap;
           break;
         }
       }
     }
 
+    let startIndex = 0;
+    if (selected) {
+      const snap = selected;
+      if (snap.checkpoint_seq < offset) throw new RecoveryFailClosedError("Older baseline requires full replay");
+      startIndex = snap.checkpoint_seq - offset;
+      state.epoch = snap.epoch;
+      for (const ed of snap.withdrawnEditions) state.withdrawnEditions.add(ed);
+      for (const cp of snap.withdrawnCopies) state.withdrawnCopies.add(cp);
+      for (const ord of snap.deletedOrders) state.deletedOrders.add(ord);
+      for (const ap of snap.consumedApprovals) state.consumedApprovals.add(ap);
+      for (const ed of snap.editions) state.editions.set(ed.edition_id, ed);
+      for (const [bk, bv] of snap.batches) state.batches.set(bk, bv);
+      for (const [ck, cv] of snap.credentialMappings) state.credentialMappings.set(ck, cv);
+    }
     const withdrawnEditionAtSeq = new Map(window?.base.editions);
     const withdrawnCopyAtSeq = new Map(window?.base.copies);
 

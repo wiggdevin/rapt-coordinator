@@ -41,6 +41,10 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   await ledger.commitGrant({ op_id: "allow", epoch: 1, ref_seq: n + 1 });
   const warm = fake.requests.length;
   expect(warm).toBeLessThanOrEqual(20);
+  fake.requests.length = 0;
+  await ledger.reconcilePendingDecisions(1);
+  const beforeCheckpoint = fake.requests.length;
+  expect(beforeCheckpoint).toBeLessThanOrEqual(20);
   await ledger.writeBaselineCheckpoint(1, "baseline");
   await ledger.recordRestriction(restrict);
   fake.requests.length = 0;
@@ -62,7 +66,7 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   await cold.commitGrant({ op_id: "after", epoch: 1, ref_seq: n + 6 });
   const resumed = fake.requests.length;
   expect(resumed).toBeLessThanOrEqual(20);
-  console.info({ n, warm, recovery, idle, resumed });
+  console.info({ n, warm, beforeCheckpoint, recovery, idle, resumed });
 }, 180000);
 
 it("preserves open proposals, withdrawal precedence and historical retries across a checkpoint", async () => {
@@ -138,3 +142,82 @@ it("splits a snapshot larger than the read limit into authenticated content-addr
   }
   expect((await open().ledger.reconstruct()).batches.size).toBe(3);
 }, 30000);
+
+it("rejects missing committed segments even with an intact discovery index", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  fake.r2.delete([...fake.r2.keys()].find(k => k.includes("checkpoint-segments/"))!);
+  await expect(open().ledger.reconstruct()).rejects.toThrow("Invalid signed checkpoint");
+});
+
+it("falls back on an unavailable index but refuses a witness outage", async () => {
+  const { ledger, fake, open, events } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const fetch = fake.fetch;
+  fake.fetch = req => new URL(req.url).pathname.endsWith("/" + hint)
+    ? Promise.resolve(new Response(null, { status: 503 })) : fetch(req);
+  expect((await open().ledger.reconstruct()).withdrawnCopies.has("c")).toBe(true);
+  expect(events).toEqual([{ kind: "read", sequence: 0, size: 0 }]);
+  fake.fetch = fetch;
+  fake.unavailable = true;
+  await expect(open().ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+it("forbids unsigned checkpoints and requires a signing key only at issuance", async () => {
+  const { ledger, open, checkpoints } = setup();
+  const reader = open({ ...checkpoints, privateKey: undefined }).ledger;
+  await ledger.recordRestriction(restrict);
+  await expect(reader.writeBaselineCheckpoint(1, "base")).rejects.toThrow("signing key required");
+  await expect(ledger.proposeGrant({ ...grant, op_type: "BASELINE_CHECKPOINT" })).rejects.toThrow("writeBaselineCheckpoint");
+  expect((await reader.audit()).logASeq).toBe(1);
+});
+
+it("checks all versions across B2 page boundaries including the overlap key", async () => {
+  const { ledger, fake, witnessB } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.recordRestriction({ ...restrict, op_id: "second" });
+  const { key, body } = fake.versions[0]!;
+  fake.addVersion(key, body);
+  fake.addVersion(key, body);
+  await ledger.recordRestriction({ ...restrict, op_id: "third" });
+  expect((await witnessB.getHistoryFrom(2)).map(e => e.seq)).toEqual([2, 3]);
+  fake.addVersion(key, "fork");
+  await expect(witnessB.getHistoryFrom(2)).rejects.toThrow("fork");
+});
+
+it("finds an orphaned grant even if its pending marker was removed", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const { entry } = await ledger.proposeGrant(grant);
+  await ledger.writeAtomicDecision({ op_id: "allow", decision: "COMMIT", ref_seq: entry.seq });
+  fake.r2.delete("run/pending/allow.json");
+  expect((await open().ledger.reconstruct()).pendingLogACommits.has("allow")).toBe(true);
+});
+
+it("rejects simultaneous tail loss after learning a later witnessed height", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  await ledger.recordRestriction({ ...restrict, op_id: "last" });
+  const warm = open().ledger;
+  expect((await warm.reconstruct()).witnessedSeq).toBe(4);
+  fake.versions.shift();
+  fake.r2.delete("run/" + entryKey(4));
+  await expect(warm.reconstruct()).rejects.toThrow("regressed");
+  await expect(warm.proposeGrant(grant)).rejects.toThrow("regressed");
+});
+
+it("checks pre-boundary history in a full audit and before signing a new checkpoint", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.recordRestriction({ ...restrict, op_id: "second" });
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const warm = open().ledger;
+  await warm.reconstruct();
+  fake.addVersion(fake.versions.at(-1)!.key, "fork");
+  await expect(warm.audit()).rejects.toThrow("fork");
+  await expect(warm.writeBaselineCheckpoint(1, "next")).rejects.toThrow("fork");
+});

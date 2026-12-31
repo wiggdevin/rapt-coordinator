@@ -42,12 +42,16 @@ export class FakeS3 {
   conditionalB2Writes = 0;
   pageSize = 2;
   private serial = 0;
+  // Newest-first insertion keeps the distance from the end stable. Verify
+  // the candidate because fault injection can reorder or remove versions.
+  private readonly offsets = new Map<string, number>();
 
   addVersion(key: string, body: string, deleted = false) {
     // Opaque ids and millisecond ties deliberately disagree with insertion order.
     const n = this.serial++;
     const id = `v+${(n * 7 + 3) % 13}/${n}=`;
     const modified = new Date(Date.UTC(2026, 0, 1) + Math.floor(n * 0.75)).toISOString();
+    this.offsets.set(id, this.versions.length + 1);
     this.versions.unshift({ key, body, id, deleted, modified });
     return id;
   }
@@ -115,7 +119,9 @@ export class FakeS3 {
         const id = this.addVersion(key, await req.text());
         return new Response(null, { headers: { "x-amz-version-id": id } });
       }
-      const index = this.versions.findIndex((v) => v.key === key && (!versionId || versionId === v.id));
+      const candidate = this.versions.length - (this.offsets.get(versionId ?? "") ?? 0);
+      const index = this.versions[candidate]?.id === versionId && this.versions[candidate]?.key === key
+        ? candidate : this.versions.findIndex((v) => v.key === key && (!versionId || versionId === v.id));
       if (method === "DELETE") {
         if (!versionId) this.addVersion(key, "", true);
         else if (index !== -1) this.versions.splice(index, 1);

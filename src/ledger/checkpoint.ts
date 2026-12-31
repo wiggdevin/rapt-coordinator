@@ -4,7 +4,7 @@ import { LogAEntrySchema, type LogAEntry } from "../contract/jan-v1-contract.js"
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
 import { RecoveryFailClosedError } from "./errors.js";
 import { mapReads } from "./parallel.js";
-import { canonicalJson, sha256Hex, PreconditionFailedError, type ConditionalObjectStore, type PayloadCipher } from "./wal.js";
+import { canonicalJson, sha256Hex, PreconditionFailedError, type ConditionalObjectStore, type PayloadCipher, type ReconstructedLedgerState } from "./wal.js";
 
 /** The trust root and ledger identity are provisioned outside both stores. */
 export interface CheckpointKeys {
@@ -57,6 +57,35 @@ function invalid(): never {
   throw new RecoveryFailClosedError("Invalid signed checkpoint");
 }
 
+export function serialize(cur: ReconstructedLedgerState): SerializedBaselineSnapshot {
+  return {
+    checkpoint_seq: cur.witnessedSeq,
+    epoch: cur.epoch,
+    withdrawnEditions: [...cur.withdrawnEditions].sort(),
+    withdrawnCopies: [...cur.withdrawnCopies].sort(),
+    deletedOrders: [...cur.deletedOrders].sort(),
+    consumedApprovals: [...cur.consumedApprovals].sort(),
+    editions: [...cur.editions.values()],
+    batches: [...cur.batches.entries()],
+    credentialMappings: [...cur.credentialMappings.entries()],
+  };
+}
+
+export function capture(snapshot: SerializedBaselineSnapshot, entries: LogAEntry[]): Checkpoint {
+  const open = new Map<string, LogAEntry>();
+  const editions = new Map<string, number>();
+  const copies = new Map<string, number>();
+  const operations = new Set<string>();
+  for (const e of entries) {
+    operations.add(e.op_id);
+    if (e.kind === "PROPOSE") open.set(e.op_id, e);
+    if (e.kind === "COMMIT" || e.kind === "ABORT") open.delete(e.op_id);
+    if (e.op_type === "WITHDRAW_EDITION") editions.set(String(e.payload?.edition_id), e.seq);
+    if (e.op_type === "WITHDRAW_COPY") copies.set(String(e.payload?.copy_id), e.seq);
+  }
+  return { snapshot, head: entries.at(-1)?.entry_hash ?? "0".repeat(64), open: [...open.values()], editions, copies, operations };
+}
+
 export class Checkpoints {
   readonly #keys: CheckpointKeys;
   constructor(private readonly log: ConditionalObjectStore, private readonly cipher: PayloadCipher, keys: CheckpointKeys) {
@@ -98,17 +127,7 @@ export class Checkpoints {
   async prepare(snapshot: SerializedBaselineSnapshot, entries: LogAEntry[], op_id: string, epoch: number) {
     const { privateKey, ledgerId } = this.#keys;
     if (!privateKey) throw new RecoveryFailClosedError("Checkpoint signing key required");
-    const open = new Map<string, LogAEntry>();
-    const editions = new Map<string, number>();
-    const copies = new Map<string, number>();
-    const operations = new Set<string>();
-    for (const e of entries) {
-      operations.add(e.op_id);
-      if (e.kind === "PROPOSE") open.set(e.op_id, e);
-      if (e.kind === "COMMIT" || e.kind === "ABORT") open.delete(e.op_id);
-      if (e.op_type === "WITHDRAW_EDITION") editions.set(String(e.payload?.edition_id), e.seq);
-      if (e.op_type === "WITHDRAW_COPY") copies.set(String(e.payload?.copy_id), e.seq);
-    }
+    const { open, editions, copies, operations } = capture(snapshot, entries);
     const data = Buffer.from(JSON.stringify({ snapshot, operations: [...operations], open: [...open.values()],
       editions: [...editions], copies: [...copies] }));
     const chunks: string[] = [];

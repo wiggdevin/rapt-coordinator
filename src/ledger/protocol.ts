@@ -73,7 +73,7 @@ export class LogReader {
   private knownHead?: WitnessHead;
 
   constructor(private readonly log: ConditionalObjectStore, private readonly witness: WitnessStore,
-    onCacheEvent?: (event: CacheEvent) => void) {
+    onCacheEvent?: (event: CacheEvent) => void, private readonly enforceHighWater = false) {
     this.cache = new LedgerCache(log, witness, onCacheEvent);
   }
 
@@ -85,10 +85,23 @@ export class LogReader {
     if (!this.knownHead || head.seq > this.knownHead.seq) this.knownHead = { ...head };
   }
 
+  private checkProgress(previous: WitnessHead | undefined, history: WitnessHead[]) {
+    if (!this.enforceHighWater || !previous) return;
+    const first = history[0]?.seq ?? 1;
+    if (previous.seq < first) return; // A newer signed boundary supersedes this record.
+    const observed = history[previous.seq - first];
+    if (observed?.seq !== previous.seq || observed.head_hash !== previous.head_hash) {
+      throw new RecoveryFailClosedError("Witness B regressed behind verified head");
+    }
+  }
+
   // Inclusive overlap proves that neither store lost the verified boundary.
   async suffix(boundary: LogAEntry): Promise<Prefix> {
     if (!this.witness.getHistoryFrom || !this.log.listObjects) throw new RecoveryFailClosedError("Range reads unavailable");
+    const previous = this.knownHead;
     const history = await this.witness.getHistoryFrom(boundary.seq);
+    this.checkProgress(previous, history);
+    if (!history.length) throw new RecoveryFailClosedError("Witness B checkpoint missing");
     checkWitness(boundary, history[0]!);
     const items = await this.log.listObjects("log/seq-", boundary.seq > 1 ? entryKey(boundary.seq - 1) : undefined);
     if (items[0]?.key !== entryKey(boundary.seq)) throw new RecoveryFailClosedError("Log A checkpoint missing");
@@ -107,6 +120,7 @@ export class LogReader {
 
   async read(incremental = false, restricting = false, verifyFrom = Infinity): Promise<Prefix> {
     // Legacy head-only witnesses authenticate the full previous-hash chain.
+    const previous = this.knownHead;
     let unavailable = false;
     let history: WitnessHead[];
     let head: WitnessHead | null | undefined;
@@ -127,6 +141,7 @@ export class LogReader {
       incremental = false;
       head = this.knownHead;
     }
+    if (!unavailable) this.checkProgress(previous, history);
     if (head) this.witnessed(head);
     const cached = this.prefix;
     const prior = incremental ? cached : [];
