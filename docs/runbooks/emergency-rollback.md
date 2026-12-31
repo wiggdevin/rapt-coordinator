@@ -190,8 +190,9 @@ on any uncertainty.
   lease if a reinstatement makes that target incompatible. A replacement after
   settlement starts a new takeover with a new witnessed epoch.
 
-For both idle and settled rollbacks, changing the deployment requires a signed
-`targetAuthorization`. Sign purpose `takeover-target`, project, held intent ID,
+Leases with `dispatch.context.kind` equal to `emergency` never allow target
+replacement. For other idle or settled rollbacks, changing the deployment
+requires a signed `targetAuthorization`. Sign purpose `takeover-target`, project, held intent ID,
 `intent.expected_epoch`, **next** lease generation, confirmed live source,
 replacement deployment and shell version, primary availability, expiry and
 nonce. The source after success is the old target. The protected

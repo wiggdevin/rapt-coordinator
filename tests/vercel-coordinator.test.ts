@@ -1506,6 +1506,14 @@ it("stops before the rollback POST when ownership changes during pointer reversi
   expect(f.provider.rollbackCalls).toEqual([]);
 });
 
+it("stops a promotion takeover if the alias changes during pointer reversion", async () => {
+  const f = await heldMutation("PROMOTE");
+  f.primary.revertEditionPointersBeforeShellRollback = async () => { f.provider.lastAliasRequest!.requestedAt++; };
+  await expect(f.recover(f.primary)).rejects.toThrow(/Rollback baseline changed/);
+  expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("EPOCH_WITNESSED");
+  expect(f.provider.rollbackCalls).toEqual([]);
+});
+
 it("stops before retrying when ownership changes during 409 backoff", async () => {
   const f = await heldMutation("PROMOTE");
   f.provider.rollback409Count = 1;
@@ -1708,6 +1716,18 @@ it("refuses a pointer proposal through the reinstatement entry point", async () 
   expect(await f.ledger.getDecision("edition")).toBeNull();
 });
 
+it.each(["epoch", "ref_seq", "missing proposal"])("requires a matching reinstatement proposal (%s)", async fault => {
+  const { coord, ledger } = publication();
+  const { entry } = await ledger.proposeGrant({
+    op_id: "restore", op_type: "REINSTATE_EDITION", epoch: 1, payload: { edition_id: "ed" },
+  });
+  const op_id = fault === "missing proposal" ? "missing" : entry.op_id;
+  await expect(coord.commitReinstatement({
+    op_id, epoch: fault === "epoch" ? 2 : 1, ref_seq: fault === "ref_seq" ? entry.seq + 1 : entry.seq,
+  })).rejects.toThrow(/Matching reinstatement proposal required/);
+  expect(await ledger.getDecision(op_id)).toBeNull();
+});
+
 function reinstateBeforeEpoch(ledger: TwoPhaseLedger) {
   const record = ledger.recordRestriction.bind(ledger);
   vi.spyOn(ledger, "recordRestriction").mockImplementationOnce(async request => {
@@ -1897,11 +1917,59 @@ describe("takeover target authorization", () => {
         fault === "alias drift" ? /baseline changed/ : /authorization rejected/;
       await expect(retry(request)).rejects.toThrow(error);
       expect(await f.coord.readLease()).toEqual(held);
-      expect((await f.ledger.reconstruct()).epoch).toBe(before.epoch);
+      expect(await f.ledger.reconstruct()).toMatchObject({ epoch: before.epoch, logASeq: before.logASeq });
       expect(f.revert).toHaveBeenCalledOnce();
       expect(f.send).toHaveBeenCalledOnce();
     },
   );
+
+  it("recovers the original settlement if a signed replacement stops before the final lease write", async () => {
+    const f = await takeover();
+    f.provider.rollbackOutcome = "failed";
+    await expect(f.recover(f.primary)).rejects.toThrow("outcome=failed");
+    const original = (await f.coord.readLease())!.lease;
+    const request = await f.choice();
+    const write = f.logA.putIfMatch.bind(f.logA);
+    vi.spyOn(f.logA, "putIfMatch").mockImplementation(async (key, body, etag) => {
+      if (key === SHELL_LEASE_KEY && JSON.parse(body).intent?.target_deployment_id === "dpl-C") {
+        vi.mocked(f.logA.putIfMatch).mockRestore();
+        throw new Error("final write interrupted");
+      }
+      return write(key, body, etag);
+    });
+    await expect(f.retry(request)).rejects.toThrow("final write interrupted");
+    const interim = await f.coord.readLease();
+    expect(interim?.lease).toMatchObject({
+      lease_generation: original.lease_generation + 1, intent: original.intent, dispatch: original.dispatch,
+    });
+    const state = await f.ledger.reconstruct();
+    expect(state.epoch).toBe(3);
+    expect(state.witnessedSeq).toBe(state.logASeq);
+    await expect(f.retry(request)).rejects.toThrow(/authorization rejected/);
+    expect(await f.coord.readLease()).toEqual(interim);
+    f.provider.rollbackOutcome = "succeeded";
+    await expect(f.retry(await f.choice())).resolves.toMatchObject({ newEpoch: 3, productionDeploymentId: "dpl-C" });
+    expect(f.provider.rollbackCalls).toEqual(["dpl-A", "dpl-C"]);
+    expect(f.revert.mock.calls).toEqual([[2], [3]]);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("rejects target authorization when releasing a completed retargeted rollback", async () => {
+    const f = await takeover();
+    await f.interrupt();
+    f.send.mockImplementationOnce(async (...args) => {
+      await FakeVercelApiClient.prototype.rollback.call(f.provider, ...args);
+      throw new Error("lost reply");
+    });
+    await expect(f.retry(await f.choice())).rejects.toThrow("lost reply");
+    const held = await f.coord.readLease();
+    expect(held?.lease.intent.intent_id).toMatch(/^retarget-/);
+    const request = await f.choice();
+    await expect(f.retry(request)).rejects.toThrow(/Completed rollback needs no replacement/);
+    expect(await f.coord.readLease()).toEqual(held);
+    await expect(f.retry({ ...request, targetAuthorization: undefined })).resolves.toMatchObject({ status: "rolled_back" });
+    expect(f.send).toHaveBeenCalledOnce();
+  });
 
   it("requires renewal if a post-settlement choice expires during pointer reversion", async () => {
     const f = await takeover();
@@ -2582,7 +2650,7 @@ describe("standalone emergency rollback", () => {
     expect(await f.coord.readLease()).toBeNull();
   });
 
-  it.each(["pointer reversion", "conflict retry"])("checks reinstatement during %s before emergency dispatch", async phase => {
+  it.each(["pointer reversion", "final provider read", "conflict retry"])("checks reinstatement during %s before emergency dispatch", async phase => {
     const f = emergency();
     await f.forward("2.0.0");
     await withdrawEdition(f.ledger);
@@ -2590,6 +2658,14 @@ describe("standalone emergency rollback", () => {
     const send = vi.spyOn(f.provider, "rollback");
     if (phase === "pointer reversion") {
       f.primary.revertEditionPointersBeforeShellRollback = epoch => reinstateEdition(f.ledger, epoch);
+    } else if (phase === "final provider read") {
+      f.primary.revertEditionPointersBeforeShellRollback = async epoch => {
+        const read = f.provider.getSettlementInfo.bind(f.provider);
+        vi.spyOn(f.provider, "getSettlementInfo").mockImplementationOnce(async (...args) => {
+          await reinstateEdition(f.ledger, epoch);
+          return read(...args);
+        });
+      };
     } else {
       send.mockImplementationOnce(async () => {
         await reinstateEdition(f.ledger, 2);
@@ -2597,7 +2673,7 @@ describe("standalone emergency rollback", () => {
       });
     }
     await expect(f.run()).rejects.toBeInstanceOf(IncompatibleShellError);
-    expect(send).toHaveBeenCalledTimes(phase === "pointer reversion" ? 0 : 1);
+    expect(send).toHaveBeenCalledTimes(phase === "conflict retry" ? 1 : 0);
     expect(f.provider.productionDeploymentId).toBe("dpl-B");
     if (phase === "conflict retry") {
       expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({ phase: "REJECTED", refusals: [409] });

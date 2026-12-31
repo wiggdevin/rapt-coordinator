@@ -285,6 +285,30 @@ describe("Prodigi REST v4", () => {
     expect((await adapter.lookupByVendorId(order.id, job.client_order_id))?.shipments).toEqual(event.shipments);
   });
 
+  it("keeps the 30-second callback claim after a failed vendor read", async () => {
+    const webhookSecret = randomUUID();
+    const token = createHmac("sha256", webhookSecret).update(JSON.stringify(["prodigi", order.merchantReference, 1])).digest("hex");
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(json({}, 503)).mockResolvedValueOnce(json({ outcome: "Ok", order }));
+    let now = 0, availableAt = 0;
+    const claimCallback = vi.fn(async (id: string) => {
+      if (id !== order.id || now < availableAt) return false;
+      availableAt = now + 30_000;
+      return true;
+    });
+    const adapter = new ProdigiFulfillmentAdapter({ apiKey: randomUUID(), webhookSecret, fetchImpl, claimCallback,
+      callbackBinding: async () => ({ generation: 1, vendorOrderId: order.id }) });
+    const verify = () => adapter.verifyWebhook(JSON.stringify({ data: { order } }), token);
+    await expect(verify()).rejects.toMatchObject({ status: 503 });
+    expect(claimCallback).toHaveBeenCalledExactlyOnceWith(order.id);
+    expect(claimCallback).toHaveBeenCalledBefore(fetchImpl);
+    now = 29_999;
+    await expect(verify()).rejects.toThrow("callback_throttled");
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    now = 30_000;
+    await expect(verify()).resolves.toMatchObject({ vendor_order_id: order.id });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it("caps Retry-After and bodies, refuses redirects, wrong 404s and invalid JSON without echoes", async () => {
     const { adapter, fetchImpl } = setup();
     for (const value of ["99999999", "Tue, 01 Jan 2999 00:00:00 GMT"]) {
