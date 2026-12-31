@@ -20,7 +20,9 @@ function report(failure: unknown) {
   const error = cleanupFailed ? failure.cause : failure;
   const classes = [AssertionError, StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError];
   const kind = classes.find(type => error instanceof type)?.name ?? "Error";
-  const detail = edgeChildDiagnostic(error) ?? kind + failedResponse;
+  const version = "Unsupported Node.js version for storage";
+  const detail = error instanceof RecoveryFailClosedError && error.message === version
+    ? version : edgeChildDiagnostic(error) ?? kind + failedResponse;
   const prefix = "Provider drill failed: " + stage + " ";
   const line = prefix + detail + "\n" + (cleanupFailed ? prefix + "edge cleanup failed\n" : "");
   // The writer's stderr is discarded. Only this fixed diagnostic reaches the parent.

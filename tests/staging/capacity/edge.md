@@ -1,6 +1,7 @@
 # Timed edge scans
 
-With Node 22.18+ set `RAPT_ENVIRONMENT` to `staging` and `EDGE_BASE_URL` to
+Use Node 22 (22.23.0 or later) or 24 (24.17.0 or later).
+Set `RAPT_ENVIRONMENT` to `staging` and `EDGE_BASE_URL` to
 the public HTTPS staging bucket prefix. Run
 `node tests/staging/capacity/edge.mjs report.json v2/head.json`. The last
 argument is the head path relative to that prefix, with shards in its sibling
