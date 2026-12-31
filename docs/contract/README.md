@@ -1,8 +1,30 @@
-# January contract 1.0.0
+# January contract 1.1.0
+
+## Changes in 1.1.0
+
+The provisional Prodigi schemas now retain optional quote `items[].unitCost`,
+order `shipments`, `created`, nullable `lastUpdated`, order-level `issues`
+and list `hasMore`. These additions follow the print adapter and its tests.
+The sandbox quote includes a unit price. The lifecycle capture records the
+date keys and an empty shipment list. Populated shipments, date values,
+order warnings, pagination and quote-only warnings still need live checks.
+The core records are unchanged.
+
+A `CreatedWithIssues` quote response needs a warning at the top level or on
+at least one quote. A missing or null top-level list becomes an empty array
+so existing callers can still iterate it. Warnings remain on their own quotes.
+Check the selected option before ordering. Item prices must use the summary
+currency. The adapter additionally requires USD and checks the totals.
+
+Shipment status is `Cancelled`, `Processing` or `Shipped`. Carrier and tracking
+data can be absent or null. Treat tracking URLs as untrusted input. The adapter
+filters cancelled shipments, checks URLs and validates the effective event
+time from `lastUpdated` or `created`. A page with `hasMore` set to true cannot prove
+a unique order match.
 
 ## Stability boundary
 
-Import `CONTRACT_VERSION` from `@rapt/coordinator/contract`. The 1.0.0
+Import `CONTRACT_VERSION` from `@rapt/coordinator/contract`. The stability
 promise covers that subpath's **runtime schemas and exported TypeScript types**
 for the following core records, including the fields and enums they use.
 
@@ -98,7 +120,7 @@ Keep generic forbidden responses distinct.
 Prodigi v4.0 wire responses are separate from the normalized print jobs and
 events. **Prodigi callbacks carry no signature.** Authenticate the callback
 token and reconcile the order with the provider before trusting a transition.
-The existing adapter's HMAC assumption is outside this contract.
+The adapter authenticates a callback URL token and fetches the current order.
 
 The [Prodigi v4 reference](https://www.prodigi.com/print-api/docs/v4/)
 uses lower camel case in its outcome tables and PascalCase in its examples.
@@ -159,9 +181,85 @@ and these [event types](https://docs.stripe.com/api/events/types?api-version=202
 ## Release consumption
 
 A matching version tag on a commit reachable from main builds the ESM JavaScript
-and declarations. The release includes `rapt-coordinator-1.0.0.tgz` and
+and declarations. The release includes `rapt-coordinator-1.1.0.tgz` and
 `SHA256SUMS`. Pin the exact asset URL from the versioned GitHub Release.
 Check the downloaded bytes with `sha256sum --check SHA256SUMS`. Commit the
 exact URL and npm-generated lockfile integrity in the consumer. Run
 `npm ci --ignore-scripts` with that lockfile. Never replace an asset for an
 existing version. A URL alone does not enforce immutability.
+
+## Package exports
+
+The root includes every export from `./contract`. Its section lists the additional names.
+Classes appear once under runtime exports.
+
+### `./contract`
+
+Runtime
+
+- `ApprovalEnvelopeSchema`, `BundleEnvelopeSchema`, `CONTRACT_VERSION`
+- `DecisionMutexSchema`, `DecisionValueSchema`, `DeletionReceiptSchema`
+- `ExternalCopyStatusSchema`, `ExternalShellLeaseSchema`, `GrantingOpTypeSchema`
+- `LogAEntrySchema`, `LogEntryKindSchema`, `NonEmptyString`
+- `PlayEntitlementResponseSchema`, `PrintAddressSchema`, `PrintEventSchema`
+- `PrintFulfillmentModeSchema`, `PrintJobSchema`, `RestrictingOpTypeSchema`
+- `Sha256Hex`, `ShellMutationIntentSchema`, `VercelAliasRequestSchema`
+- `WitnessHeadSchema`, `WitnessRecordSchema`
+
+Type-only
+
+- `ApprovalEnvelope`, `BundleEnvelope`, `DecisionMutex`
+- `DecisionValue`, `DeletionReceipt`, `ExternalCopyStatus`
+- `ExternalShellLease`, `GrantingOpType`, `LogAEntry`
+- `LogEntryKind`, `PlayEntitlementResponse`, `PrintAddress`
+- `PrintEvent`, `PrintFulfillmentMode`, `PrintJob`
+- `RestrictingOpType`, `ShellMutationIntent`, `VercelAliasRequest`
+- `WitnessHead`, `WitnessRecord`
+
+### `./contract/provisional`
+
+Runtime
+
+- `EditionPointerSchema`, `EditionStatusSchema`, `ProdigiActionsSchema`
+- `ProdigiCancelResponseSchema`, `ProdigiErrorSchema`, `ProdigiMoneySchema`
+- `ProdigiOrderResponseSchema`, `ProdigiOrdersListSchema`, `ProdigiQuoteResponseSchema`
+- `STRIPE_API_VERSION`, `SignedEdgeManifestSchema`, `StripeChargeSchema`
+- `StripeCheckoutSessionSchema`, `StripeDisputeSchema`, `StripeEventSchema`
+- `StripeRefundSchema`, `VercelInvalidTokenSchema`, `VercelProjectSchema`
+- `VercelSettlementRequestSchema`, `prodigiMinorUnits`
+
+Type-only
+
+- `EditionPointer`, `EditionStatus`, `ProdigiActions`
+- `ProdigiCancelResponse`, `ProdigiError`, `ProdigiMoney`
+- `ProdigiOrderResponse`, `ProdigiOrdersList`, `ProdigiQuoteResponse`
+- `SignedEdgeManifest`, `StripeCharge`, `StripeCheckoutSession`
+- `StripeDispute`, `StripeEvent`, `StripeRefund`
+- `VercelInvalidToken`, `VercelProject`, `VercelSettlementRequest`
+
+### `.`
+
+Runtime
+
+- `AesGcmPayloadCipher`, `HttpVercelApiClient`, `InMemoryObjectStore`
+- `InMemoryWitnessStore`, `IncompatibleShellError`, `MAX_OBJECT_BYTES`
+- `PRODIGI_SKU_US_BLANK_ENVELOPE`, `PayloadDecryptionError`, `PlaintextTestCipher`
+- `PreconditionFailedError`, `PrimaryHookError`, `ProdigiFulfillmentAdapter`
+- `PublicationRejectedError`, `ReconcileBusyError`, `RecoveryFailClosedError`
+- `RevokedTokenError`, `SHELL_LEASE_KEY`, `SerializedShellCoordinator`
+- `SettlementFreezeError`, `StorageAuthError`, `StorageSizeError`
+- `StorageUnavailableError`, `TwoPhaseLedger`, `VERCEL_STALE_JOB_MS`
+- `canonicalJson`, `checkSize`, `compareSemver`
+- `decisionKey`, `defaultProdigiSku`, `prepareProdigi`
+- `prodigiStatus`, `sha256Hex`, `usdCents`
+
+Type-only
+
+- `CacheEvent`, `ConditionalObjectStore`, `PayloadCipher`
+- `PayloadContext`, `PrimaryDurableHook`, `PrimaryPublicationAdapter`
+- `PrintCancelResult`, `PrintFulfillmentAdapter`, `PrintOrderResult`
+- `PrintQuote`, `PrintVendorDeletionResult`, `ProdigiAdapterConfig`
+- `ProdigiDeletionDispatch`, `ReconstructedEdition`, `ReconstructedLedgerState`
+- `SerializedBaselineSnapshot`, `SettlementResult`, `Shipment`
+- `StoredObject`, `VercelApiClient`, `VercelProjectSettlementInfo`
+- `WitnessStore`
