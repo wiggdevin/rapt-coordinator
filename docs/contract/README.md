@@ -24,9 +24,16 @@ Import new provider wire schemas and their types from
 explicitly promotes them. The legacy `VercelAliasRequestSchema` stays on
 `./contract` to read persisted shell intents.
 
-The flat `SignedEdgeManifestSchema` and `SignedEdgeManifest` type are available
-only from `./contract/provisional`. Each flat manifest key must match its
-entry's `edition_id`. The publisher in `rapt-private` owns the edge manifest
+The flat manifest schemas and their types are available only from
+`./contract/provisional`.
+
+- `EditionStatusSchema` and `EditionStatus`
+- `EditionPointerSchema` and `EditionPointer`
+- `SignedEdgeManifestSchema` and `SignedEdgeManifest`
+
+Each flat manifest key must match its entry's `edition_id`.
+The publisher does not emit this flat format today.
+The publisher in `rapt-private` owns the edge manifest
 wire format, which uses a signed head and content-addressed shards. That wire
 format will enter the core in a later minor version.
 

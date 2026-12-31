@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { boundedRecord } from "./validation.js";
-import { EditionPointerSchema, NonEmptyString, Sha256Hex, VercelAliasRequestSchema } from "./jan-v1-contract.js";
+import {
+  NonEmptyString, PrintJobSchema, Sha256Hex, VercelAliasRequestSchema, WitnessRecordSchema,
+} from "./jan-v1-contract.js";
 
 export * from "./stripe.js";
 export * from "./prodigi.js";
@@ -42,9 +44,27 @@ export const VercelInvalidTokenSchema = z.discriminatedUnion("status", [
 ]);
 export type VercelInvalidToken = z.infer<typeof VercelInvalidTokenSchema>;
 
-const Timestamp = EditionPointerSchema.shape.updated_at;
+const HttpsUrl = PrintJobSchema.shape.artwork_url;
+const Timestamp = WitnessRecordSchema.shape.updated_at;
 
-/** Edge-published signed entitlement & tombstone manifest (keeps Plane C off public scan hot path). */
+export const EditionStatusSchema = z.enum(["active", "withdrawn"]);
+export type EditionStatus = z.infer<typeof EditionStatusSchema>;
+
+export const EditionPointerSchema = z.object({
+  edition_id: NonEmptyString,
+  design_id: NonEmptyString,
+  bundle_sha256: Sha256Hex,
+  bundle_url: HttpsUrl,
+  min_shell_version: NonEmptyString,
+  generic_public: z.boolean(),
+  status: EditionStatusSchema,
+  publication_rev: z.number().int().safe().nonnegative(),
+  release_epoch: z.number().int().safe().nonnegative(),
+  updated_at: Timestamp,
+});
+export type EditionPointer = z.infer<typeof EditionPointerSchema>;
+
+/** provisional (superseded flat shape) — signed entitlement and tombstone manifest. */
 export const SignedEdgeManifestSchema = z.object({
   manifest_version: z.literal(1),
   ledger_seq: z.number().int().safe().nonnegative(),

@@ -145,7 +145,7 @@ it("accepts offsets only at print boundaries and requires HTTPS and uppercase co
 
 it("rejects whitespace and controls in raw HTTPS URLs", () => {
   const url = "https://example.invalid/";
-  const accepts = (suffix: string) => core.EditionPointerSchema.shape.bundle_url.safeParse(url + suffix).success;
+  const accepts = (suffix: string) => core.PrintJobSchema.shape.artwork_url.safeParse(url + suffix).success;
   expect(accepts("a%20b")).toBe(true);
   for (const suffix of ["\r\nX-Injected: 1", "a\tb", "a b", "a\n", "\u00a0", "\0", "\x7f", "\u0085"]) {
     expect(accepts(suffix)).toBe(false);
@@ -154,7 +154,7 @@ it("rejects whitespace and controls in raw HTTPS URLs", () => {
 
 it("bounds URLs and identifiers", () => {
   const url = "https://example.invalid/";
-  expect(core.EditionPointerSchema.shape.bundle_url.safeParse(url.padEnd(8193, "a")).success).toBe(false);
+  expect(core.PrintJobSchema.shape.artwork_url.safeParse(url.padEnd(8193, "a")).success).toBe(false);
   expect(core.NonEmptyString.safeParse("a".repeat(513)).success).toBe(false);
 });
 

@@ -23,23 +23,6 @@ export const BundleEnvelopeSchema = z.object({
 });
 export type BundleEnvelope = z.infer<typeof BundleEnvelopeSchema>;
 
-export const EditionStatusSchema = z.enum(["active", "withdrawn"]);
-export type EditionStatus = z.infer<typeof EditionStatusSchema>;
-
-export const EditionPointerSchema = z.object({
-  edition_id: NonEmptyString,
-  design_id: NonEmptyString,
-  bundle_sha256: Sha256Hex,
-  bundle_url: HttpsUrl,
-  min_shell_version: NonEmptyString,
-  generic_public: z.boolean(),
-  status: EditionStatusSchema,
-  publication_rev: z.number().int().safe().nonnegative(),
-  release_epoch: z.number().int().safe().nonnegative(),
-  updated_at: Timestamp,
-});
-export type EditionPointer = z.infer<typeof EditionPointerSchema>;
-
 export const PlayEntitlementResponseSchema = z.object({
   allowed: z.boolean(),
   reason: z.enum(["active", "withdrawn_edition", "withdrawn_copy", "expired_personalization", "unavailable"]),
