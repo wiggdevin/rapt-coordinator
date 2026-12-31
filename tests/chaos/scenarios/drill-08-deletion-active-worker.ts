@@ -30,6 +30,7 @@
  * version and multipart listing APIs, the recurring orphan scanner, a real Prodigi deletion
  * ticket being closed by the vendor, and the AI vendor's deletion confirmation.
  */
+import { StorageUnavailableError } from "../../../src/ledger/errors.js";
 import { createHmac, randomBytes } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -43,7 +44,6 @@ import { ProdigiFulfillmentAdapter } from "../../../src/print/prodigi.js";
 import {
   ChaosWorld,
   DrillStore,
-  InjectedFault,
   StoreFactory,
   auditLedger,
   auditViolations,
@@ -633,7 +633,7 @@ async function* deletionWorker(
       await env.world.primary.finalizeRestriction("DELETE_ORDER", payload, restriction.entry.seq);
       durable = true;
     } catch (err) {
-      if (!(err instanceof InjectedFault)) throw err;
+      if (!(err instanceof StorageUnavailableError)) throw err;
       yield "blocked";
     }
   }

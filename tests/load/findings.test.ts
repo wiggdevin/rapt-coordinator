@@ -29,6 +29,7 @@ import {
 } from "../chaos/support/index.js";
 import { LoadConfig, runLoad } from "./harness.js";
 import { PlaintextTestCipher } from "../chaos/support/plaintext-cipher.js";
+import { keepCapabilities } from "../chaos/support/stores.js";
 
 const fixtureCipher = () =>
   new AesGcmPayloadCipher(createHash("sha256").update("rapt-load-findings-fixture").digest(), "staging");
@@ -38,7 +39,12 @@ class PausingStore implements ConditionalObjectStore {
   constructor(
     private readonly inner: ConditionalObjectStore,
     private readonly before: (op: string, key: string) => Promise<void> | void,
-  ) {}
+  ) {
+    keepCapabilities(this, inner, (name, args, call) => {
+      if (name !== "listObjects") return call();
+      return Promise.resolve(before("list", String(args[0]))).then(call);
+    });
+  }
   async get(key: string): Promise<StoredObject | null> {
     await this.before("get", key);
     return this.inner.get(key);

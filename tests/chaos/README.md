@@ -23,15 +23,15 @@ exist yet, and these runs contact no provider.
 | Drill | Scenario | Tests | Unresolved |
 |---|---|---|---|
 | 1 | Vercel settlement and crash: promote, rollback, `?rollbackInfo=true`, timeout, 409, stale job, revoked token | 85 | 3 |
-| 2 | WAL, takeover and pre-PROPOSE crash, with a crash sweep over store writes | 36 | 5 |
-| 3 | Concurrent WithdrawEdition at every publication state | 34 | 0 |
-| 4 | Ops-offline litmus: standalone emergency rollback and incompatible shell refusal | 27 | 4 |
-| 5 | Primary DB destruction and baseline reconstruction | 15 | 0 |
+| 2 | WAL, takeover and pre-PROPOSE crash, with a crash sweep over store writes | 41 | 5 |
+| 3 | Concurrent WithdrawEdition at every publication state | 35 | 0 |
+| 4 | Ops-offline litmus: standalone emergency rollback and incompatible shell refusal | 28 | 4 |
+| 5 | Primary DB destruction and baseline reconstruction | 16 | 0 |
 | 6 | Aborted reinstatement under an advancing witness | 29 | 0 |
-| 7 | Truncated Log A behind Witness B stays fail-closed | 34 | 0 |
-| 8 | Deletion during an active Mode B worker, receipts, Prodigi faults | 29 | 0 |
+| 7 | Truncated Log A behind Witness B stays fail-closed | 37 | 0 |
+| 8 | Deletion during an active Mode B worker, receipts, Prodigi faults | 30 | 0 |
 | 9 | Agent isolation negative test and credential hygiene scan | 37 | 0 |
-| 10 | Credential resolution, scan matrix and off-host restore | 13 | 0 |
+| 10 | Credential resolution, scan matrix and off-host restore | 14 | 0 |
 
 ## Support layer (`support/`)
 
@@ -74,7 +74,7 @@ required before selling:
 | Drill | Still needs |
 |---|---|
 | 1, 4 | Real Vercel behaviour, request timeouts, and Plane A actually powered off. |
-| 2, 5, 6, 7 | Real R2/B2 semantics (quoted ETags, listing, B2 version history), a real database, a signed recovery artifact (`src/` has no signing). |
+| 2, 5, 6, 7 | Real R2/B2 semantics (quoted ETags, listing, B2 version history), a real database, signed checkpoints with provisioned keys (drill 5 proves them on in-memory stores only). |
 | 8 | The real Mode B and deletion workers in `rapt-private`, real grant expiry, a real Prodigi deletion ticket. The fence here is a reference model. |
 | 9 | Cloud consoles, bucket IAM, the print vault, real Vercel token scopes, the Component 6 endpoints. |
 | 10 | Every physical scan, a real non-Vercel static host, production keys, and the published edge manifest format. |

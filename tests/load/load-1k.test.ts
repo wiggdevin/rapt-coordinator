@@ -124,6 +124,8 @@ describe("load: multi-seed concurrency soak", () => {
       for (const seed of [101, 202, 303, 404, 505]) {
         const report = await runLoad({ ...soak, seed });
         rows.push({
+          label: report.label,
+          store: "in-memory",
           seed,
           ok: report.ok,
           runtimeMs: report.runtimeMs,
@@ -138,6 +140,7 @@ describe("load: multi-seed concurrency soak", () => {
         expectInvariants(report);
       }
       console.log(
+        `${rows[0]!.label} (store: in-memory)\n` +
         rows
           .map(
             (r) =>
@@ -147,7 +150,7 @@ describe("load: multi-seed concurrency soak", () => {
           )
           .join("\n"),
       );
-      recordEvidence("load-soak", { runs: rows });
+      recordEvidence("load-soak", { label: rows[0]!.label, store: "in-memory", runs: rows });
     },
     600_000,
   );

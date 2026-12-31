@@ -14,6 +14,7 @@
  *
  * Guarantees `src/` does not yet meet are registered with `unresolved(...)`.
  */
+import { StorageUnavailableError } from "../../../src/ledger/errors.js";
 import { ReconcileBusyError } from "../../../src/ledger/errors.js";
 import { describe, expect, it } from "vitest";
 import { ApprovalEnvelope, ExternalShellLeaseSchema } from "../../../src/contract/jan-v1-contract.js";
@@ -54,7 +55,7 @@ import {
   stateDigest,
   unresolved,
 } from "../support/index.js";
-import { peekHeldLease } from "../support/stores.js";
+import { keepCapabilities, peekHeldLease } from "../support/stores.js";
 
 export function defineDrill02(stores: StoreFactory): void {
   const EDITION = "edition-fixture-1";
@@ -316,7 +317,9 @@ export function defineDrill02(stores: StoreFactory): void {
   /** Store proxy with awaitable hooks, to land another process's work between two exact writes. */
   class HookedStore implements ConditionalObjectStore {
     afterPut: ((key: string, body: string) => Promise<void>) | null = null;
-    constructor(private readonly inner: ConditionalObjectStore) {}
+    constructor(private readonly inner: ConditionalObjectStore) {
+      keepCapabilities(this, inner);
+    }
     get(key: string): Promise<StoredObject | null> {
       return this.inner.get(key);
     }
@@ -698,7 +701,7 @@ export function defineDrill02(stores: StoreFactory): void {
       // While B is down nothing can be reconstructed (fail closed) and the takeover cannot proceed.
       await expect(world.newLedger().reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
       const snapshot = [...(await world.logA.snapshot())];
-      await expect(takeover(world)).rejects.toBeInstanceOf(InjectedFault);
+      await expect(takeover(world)).rejects.toBeInstanceOf(StorageUnavailableError);
       expect([...(await world.logA.snapshot())].filter(([key]) => key !== RECONCILE_LOCK_KEY)).toEqual(snapshot);
       expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
       expect(await reconcileLockHeld(world)).toBe(false);

@@ -36,6 +36,7 @@ import { ChaosWorld, PROJECT_ID, TOKENS, makeApproval, makePrintJob, makeWorld, 
 import { LedgerAudit, auditLedger, resolvePlay, stateDigest } from "../chaos/support/invariants.js";
 import { FakePrimaryDb } from "../chaos/support/primary.js";
 import { StoreFactory, inMemoryStores, seededRandom } from "../chaos/support/stores.js";
+import { keepCapabilities } from "../chaos/support/stores.js";
 
 // ---------------------------------------------------------------------------------------------
 // Configuration and report types
@@ -396,7 +397,12 @@ class CountingStore implements ConditionalObjectStore {
   constructor(
     private readonly inner: ConditionalObjectStore,
     private readonly meter: TripMeter,
-  ) {}
+  ) {
+    keepCapabilities(this, inner, (_name, _args, call) => {
+      meter.bump();
+      return call();
+    });
+  }
 
   get(key: string): Promise<StoredObject | null> {
     this.meter.bump();
@@ -436,7 +442,15 @@ class CountingWitness implements WitnessStore {
   constructor(
     private readonly inner: WitnessStore,
     private readonly meter: TripMeter,
-  ) {}
+  ) {
+    keepCapabilities(this, inner, (name, _args, call) => {
+      // The version cache methods are in memory: no round trip.
+      if (name.endsWith("Versions")) return call();
+      meter.bump();
+      if (name !== "commitBatch") return call();
+      return recordingFailure({ store: "witness", op: "commitHead", key: "head" }, async () => call());
+    });
+  }
 
   getHead(): Promise<WitnessHead | null> {
     this.meter.bump();

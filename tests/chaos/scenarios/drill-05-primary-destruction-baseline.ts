@@ -9,6 +9,7 @@
  * of the Witness B head and a brand-new TwoPhaseLedger. Nothing from the destroyed primary and
  * no in-memory state of the original process is reused.
  */
+import { StorageUnavailableError } from "../../../src/ledger/errors.js";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { GrantingOpType, RestrictingOpType, WitnessHead } from "../../../src/contract/jan-v1-contract.js";
@@ -27,7 +28,6 @@ import type {
 } from "../../../src/ledger/wal.js";
 import {
   FakePrimaryDb,
-  InjectedFault,
   ManualClock,
   auditLedger,
   auditViolations,
@@ -43,6 +43,21 @@ import {
   stateDigest,
 } from "../support/index.js";
 import type { DrillStore, DrillWitness, StoreFactory } from "../support/index.js";
+import { InMemoryObjectStore, InMemoryWitnessStore, type CheckpointKeys } from "../../../src/ledger/wal.js";
+import { generateKeyPairSync } from "node:crypto";
+
+/** The source's in-memory stores plus the two range reads signed checkpoints require. */
+class RangeLog extends InMemoryObjectStore {
+  async listObjects(prefix: string, startAfter?: string): Promise<{ key: string }[]> {
+    return (await this.list(prefix)).filter((key) => !startAfter || key > startAfter).map((key) => ({ key }));
+  }
+}
+
+class RangeWitness extends InMemoryWitnessStore {
+  async getHistoryFrom(first: number): Promise<WitnessHead[]> {
+    return (await this.getHistory()).slice(first - 1);
+  }
+}
 
 export function defineDrill05(stores: StoreFactory): void {
   const ED = {
@@ -248,7 +263,7 @@ export function defineDrill05(stores: StoreFactory): void {
       // --- Disaster: the primary database is gone. ---
       w.primary.destroy();
       await expect(w.primary.validatePreconditions(makeApproval({ edition_id: ED.alpha }))).rejects.toBeInstanceOf(
-        InjectedFault,
+        StorageUnavailableError,
       );
       expect(w.primary.pointers.size).toBe(0);
       expect(w.primary.withdrawnEditions.size).toBe(0);
@@ -460,7 +475,7 @@ export function defineDrill05(stores: StoreFactory): void {
       let calls = 0;
       w.witness.commitHead = async (head: WitnessHead) => {
         calls += 1;
-        if (calls === 2) throw new InjectedFault("Witness B commit lost");
+        if (calls === 2) throw new StorageUnavailableError("Witness B commit lost");
         return realCommitHead(head);
       };
       await expect(w.ledger.writeBaselineCheckpoint(1, "op-ckpt-lost")).rejects.toBeInstanceOf(RecoveryFailClosedError);
@@ -558,6 +573,46 @@ export function defineDrill05(stores: StoreFactory): void {
       expect(resolvePlay(restored, { editionId: ED.delta })).toEqual({ allowed: true, reason: "active" });
       expect([...restored.pendingLogACommits]).toEqual(["op-ckpt-unwitnessed"]);
       count("restores_verified");
+    });
+
+    // Signed checkpoints need range listing and ranged witness history, which the chaos fakes do not
+    // offer, so this case runs on the source's in-memory stores with those two methods added.
+    it("a signed checkpoint recovers with only the public key, and refuses another key or an altered segment", async () => {
+      const log = new RangeLog();
+      const witness = new RangeWitness();
+      const cipher = new AesGcmPayloadCipher(randomBytes(32), "staging", "drill-05-signed");
+      const keys = { ledgerId: "drill-05", ...generateKeyPairSync("ed25519") };
+      const open = (checkpoints: CheckpointKeys) => new TwoPhaseLedger(log, witness, { cipher, checkpoints });
+      const writer = open(keys);
+      const prop = await writer.proposeGrant({
+        epoch: 1,
+        op_id: "signed-publish",
+        op_type: "EDITION_POINTER_SET",
+        payload: pointerPayload(ED.alpha),
+      });
+      await writer.commitGrant({ epoch: 1, op_id: "signed-publish", ref_seq: prop.entry.seq });
+      const checkpoint = await writer.writeBaselineCheckpoint(1, "signed-checkpoint");
+      expect(checkpoint.snapshot.checkpoint_seq).toBeGreaterThan(0);
+      await writer.recordRestriction({
+        epoch: 1,
+        op_id: "signed-withdraw",
+        op_type: "WITHDRAW_EDITION",
+        payload: { edition_id: ED.alpha },
+      });
+      const segments = (await log.list("checkpoint-segments/"));
+      expect(segments.length).toBeGreaterThan(0);
+
+      const recovery: CheckpointKeys = { ledgerId: keys.ledgerId, publicKey: keys.publicKey };
+      const restored = await open(recovery).reconstruct();
+      expect(restored.withdrawnEditions.has(ED.alpha)).toBe(true);
+
+      const otherKey = { ledgerId: keys.ledgerId, publicKey: generateKeyPairSync("ed25519").publicKey };
+      await expect(open(otherKey).reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
+
+      const segment = (await log.get(segments[0]!))!;
+      await log.putIfMatch(segments[0]!, segment.body.slice(0, -4) + "AAAA", segment.etag);
+      await expect(open(recovery).reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
+      count("signed_restores_verified");
     });
 
     it("the full chain is still validated: damage before the checkpoint boundary fails closed", async () => {

@@ -11,6 +11,7 @@
  * ops-side primary hook and no Studio. The release token is revoked at power-off, so any call
  * that still tried to use ops credentials would be denied by the provider fake.
  */
+import { StorageUnavailableError } from "../../../src/ledger/errors.js";
 import { describe, expect, it } from "vitest";
 import { ExternalShellLease, ExternalShellLeaseSchema, LogAEntry } from "../../../src/contract/jan-v1-contract.js";
 import {
@@ -31,7 +32,6 @@ import {
 } from "../../../src/ledger/wal.js";
 import {
   ChaosWorld,
-  InjectedFault,
   LedgerAudit,
   PROJECT_ID,
   PlayReason,
@@ -280,7 +280,15 @@ function planeCPrimaryAdapter(world: ChaosWorld, observed: RevertObservation[]):
 async function standaloneRollback(
   world: ChaosWorld,
   planeC: PlaneC,
-  options: { target: string; primaryUp: boolean; primary?: PrimaryPublicationAdapter; holderId?: string; token?: string },
+  options: {
+    target: string;
+    primaryUp: boolean;
+    primary?: PrimaryPublicationAdapter;
+    /** An adapter that is still wired although its database is down. */
+    unavailablePrimary?: PrimaryPublicationAdapter;
+    holderId?: string;
+    token?: string;
+  },
 ) {
   const state = await planeC.ledger.reconstruct();
   return planeC.coordinator.recoverOrEmergencyRollback({
@@ -290,7 +298,7 @@ async function standaloneRollback(
     rollbackTargetDeploymentId: options.target,
     rollbackTargetShellVersion: SHELL_VERSIONS[options.target] ?? "0.0.0",
     primaryDbRecovered: options.primaryUp,
-    primary: options.primaryUp ? (options.primary ?? planeCPrimaryAdapter(world, [])) : undefined,
+    primary: options.primaryUp ? (options.primary ?? planeCPrimaryAdapter(world, [])) : options.unavailablePrimary,
     activeEditionMinShellVersions: activeMinShellVersions(state),
     pollIntervalMs: 0,
     retryBackoffMs: 0,
@@ -397,9 +405,21 @@ export function defineDrill04(stores: StoreFactory): void {
 
   describe("Drill 4: standalone emergency rollback with Plane A off", () => {
     it.each([
-      { primary: "down", primaryUp: false },
-      { primary: "up", primaryUp: true },
-    ])("primary DB $primary: rolls the shell back to a compatible target using only Plane C", async ({ primaryUp }) => {
+      { primary: "down", primaryUp: false, wired: false },
+      { primary: "down with its adapter still wired", primaryUp: false, wired: true },
+      { primary: "up", primaryUp: true, wired: false },
+    ])("primary DB $primary: rolls the shell back to a compatible target using only Plane C", async ({ primaryUp, wired }) => {
+      const refused: string[] = [];
+      const refuse = async (name: string): Promise<never> => {
+        refused[refused.length] = name;
+        throw new Error("primary database unavailable");
+      };
+      const unavailablePrimary: PrimaryPublicationAdapter = {
+        validatePreconditions: () => refuse("validatePreconditions"),
+        activatePointerAndConsumeApproval: () => refuse("activatePointerAndConsumeApproval"),
+        isPointerActivatedAndApprovalConsumed: () => refuse("isPointerActivatedAndApprovalConsumed"),
+        revertEditionPointersBeforeShellRollback: () => refuse("revertEditionPointersBeforeShellRollback"),
+      };
       const world = await buildFleet(stores);
       const before = await scanMatrix(world);
       await startInflightRelease(world, "shell-settled-pre-propose");
@@ -411,8 +431,10 @@ export function defineDrill04(stores: StoreFactory): void {
         target: "dpl-B",
         primaryUp,
         primary: planeCPrimaryAdapter(world, observed),
+        unavailablePrimary: wired ? unavailablePrimary : undefined,
       });
 
+      expect(refused, "a primary marked as not recovered is never called").toEqual([]);
       expect(res).toEqual({ status: "rolled_back", opId: INFLIGHT_OP, newEpoch: 2, productionDeploymentId: "dpl-B" });
       expect(world.vercel.productionDeploymentId).toBe("dpl-B");
       expect(world.vercel.lastAliasRequest).toMatchObject({
@@ -742,7 +764,7 @@ export function defineDrill04(stores: StoreFactory): void {
           pollIntervalMs: 0,
           retryBackoffMs: 0,
         }),
-      ).rejects.toBeInstanceOf(InjectedFault);
+      ).rejects.toBeInstanceOf(StorageUnavailableError);
 
       expect(standaloneMutations(world, planeC)).toEqual([]);
       expect(world.vercel.productionDeploymentId).toBe("dpl-C");
@@ -771,7 +793,7 @@ export function defineDrill04(stores: StoreFactory): void {
       world.witness.failNextCommits(1);
 
       await expect(standaloneRollback(world, planeC, { target: "dpl-B", primaryUp: false })).rejects.toBeInstanceOf(
-        InjectedFault,
+        StorageUnavailableError,
       );
       expect(standaloneMutations(world, planeC)).toEqual([]);
       expect((await leaseOf(world))).toMatchObject({ lease_generation: 2, holder_id: "holder-release" });

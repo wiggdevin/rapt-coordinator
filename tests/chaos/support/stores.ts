@@ -318,20 +318,20 @@ export class ChaosWitnessStore implements DrillWitness {
 
   async getHead(): Promise<WitnessHead | null> {
     await interleavePause(this.options);
-    if (this.unavailable) throw new InjectedFault("Witness B unavailable");
+    if (this.unavailable) throw new StorageUnavailableError("Witness B unavailable");
     if (this.failReads > 0) {
       this.failReads -= 1;
-      throw new InjectedFault("Witness B read failed");
+      throw new StorageUnavailableError("Witness B read failed");
     }
     return this.head;
   }
 
   async commitHead(next: WitnessHead): Promise<WitnessHead> {
     await interleavePause(this.options);
-    if (this.unavailable) throw new InjectedFault("Witness B unavailable");
+    if (this.unavailable) throw new StorageUnavailableError("Witness B unavailable");
     if (this.failCommits > 0) {
       this.failCommits -= 1;
-      throw new InjectedFault("Witness B commit lost");
+      throw new StorageUnavailableError("Witness B commit lost");
     }
     const parsed = WitnessHeadSchema.parse(next);
     if (this.head && parsed.seq < this.head.seq) {
@@ -342,7 +342,7 @@ export class ChaosWitnessStore implements DrillWitness {
     this.history.push(parsed);
     if (this.failCommitsAfterApply > 0) {
       this.failCommitsAfterApply -= 1;
-      throw new InjectedFault("Witness B commit applied but ack lost");
+      throw new StorageUnavailableError("Witness B commit applied but ack lost");
     }
     return parsed;
   }
@@ -388,4 +388,35 @@ export const inMemoryStores: StoreFactory = {
 export async function peekHeldLease(store: Pick<DrillStore, "peek">) {
   const raw = await store.peek("locks/shell-mutation.json");
   return raw && JSON.parse(raw.body).state !== "released" ? raw : null;
+}
+
+/** Optional store and witness methods that a decorator must not drop, or a real store takes other ledger paths. */
+const OPTIONAL_CAPABILITIES = [
+  "listObjects",
+  "getRecord",
+  "getHistoryFrom",
+  "getHistory",
+  "commitBatch",
+  "exportVersions",
+  "resetVersions",
+  "primeVersions",
+];
+
+/**
+ * Expose on `wrapper` every optional method `inner` has. `around` sees each forwarded call, to
+ * count or pause it; synchronous methods stay synchronous as long as `around` returns `call()`.
+ */
+export function keepCapabilities<W extends object>(
+  wrapper: W,
+  inner: object,
+  around: (name: string, args: unknown[], call: () => unknown) => unknown = (_name, _args, call) => call(),
+): W {
+  const source = inner as Record<string, unknown>;
+  const target = wrapper as Record<string, unknown>;
+  for (const name of OPTIONAL_CAPABILITIES) {
+    const method = source[name];
+    if (typeof method !== "function" || typeof target[name] === "function") continue;
+    target[name] = (...args: unknown[]) => around(name, args, () => method.apply(inner, args));
+  }
+  return wrapper;
 }

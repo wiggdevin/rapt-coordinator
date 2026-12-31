@@ -52,7 +52,7 @@ import {
   stateDigest,
   unresolved,
 } from "../support/index.js";
-import { peekHeldLease } from "../support/stores.js";
+import { keepCapabilities, peekHeldLease } from "../support/stores.js";
 
 export function defineDrill03(stores: StoreFactory): void {
   const EDITION = "edition-fixture-1";
@@ -109,7 +109,9 @@ export function defineDrill03(stores: StoreFactory): void {
     constructor(
       private readonly inner: ConditionalObjectStore,
       private readonly hooks: Hooks,
-    ) {}
+    ) {
+      keepCapabilities(this, inner);
+    }
     get(key: string): Promise<StoredObject | null> {
       return this.inner.get(key);
     }
@@ -136,7 +138,16 @@ export function defineDrill03(stores: StoreFactory): void {
     constructor(
       private readonly inner: WitnessStore,
       private readonly hooks: Hooks,
-    ) {}
+    ) {
+      // A batch commit is a witness commit too, so the hook counts it.
+      keepCapabilities(this, inner, async (name, _args, call) => {
+        if (name !== "commitBatch") return call();
+        const committed = await call();
+        this.commits += 1;
+        await this.hooks.afterWitnessCommit?.(this.commits);
+        return committed;
+      });
+    }
     getHead(): Promise<WitnessHead | null> {
       return this.inner.getHead();
     }

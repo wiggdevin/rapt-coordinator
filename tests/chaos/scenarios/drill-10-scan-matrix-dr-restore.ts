@@ -63,6 +63,7 @@ import {
   stateDigest,
 } from "../support/index.js";
 import { PlaintextTestCipher } from "../support/plaintext-cipher.js";
+import { serialize } from "../../../src/ledger/checkpoint.js";
 
 const DRILL = "drill-10-scan-matrix-dr-restore";
 
@@ -529,6 +530,43 @@ export function defineDrill10(stores: StoreFactory): void {
       expect(truth.editions.get(ED.generic)?.publication_rev).toBe(2);
       expect(truth.batches.has("batch-fixture-1")).toBe(true);
       expect(auditViolations(await auditLedger(h.w.logA, await h.w.witness.peekHead()))).toEqual([]);
+    });
+
+    // A restore that replayed from genesis would give the same answers as one that used the
+    // checkpoint, so this checkpoint differs from the log in two ways only a hydrated restore shows.
+    it("the restore starts at the latest checkpoint: covered entries are not replayed, later ones are", async () => {
+      const h = await buildHistory();
+      const { w } = h;
+      const current = await w.ledger.reconstruct();
+      const snapshot = serialize(current);
+      const omitted = snapshot.editions.find((e) => e.edition_id === ED.personal)!;
+      snapshot.editions = [
+        ...snapshot.editions.filter((e) => e !== omitted),
+        { ...omitted, edition_id: "edition-checkpoint-marker" },
+      ];
+      const prop = await w.ledger.proposeGrant({
+        epoch: current.epoch,
+        op_id: "checkpoint-marker",
+        op_type: "BASELINE_CHECKPOINT",
+        payload: snapshot as unknown as Record<string, unknown>,
+      });
+      const commit = await w.ledger.commitGrant({ epoch: current.epoch, op_id: "checkpoint-marker", ref_seq: prop.entry.seq });
+      expect(commit.witnessed).toBe(true);
+      await w.ledger.recordRestriction({
+        epoch: current.epoch,
+        op_id: "delete-after-checkpoint",
+        op_type: "DELETE_ORDER",
+        payload: { order_id: "order-after-checkpoint" },
+      });
+
+      const restoredLogA = stores.restore(await w.logA.snapshot());
+      const restoredWitness = await w.witness.clone();
+      await destroyOriginalPlane(w);
+      const restored = await host(h, restoredLogA, restoredWitness).reconstruct();
+
+      expect(restored.editions.has("edition-checkpoint-marker"), "the snapshot was hydrated").toBe(true);
+      expect(restored.editions.has(ED.personal), "covered entries were not replayed").toBe(false);
+      expect(restored.deletedOrders.has("order-after-checkpoint"), "later entries were replayed").toBe(true);
     });
 
     it("restores identical state with the original plane destroyed and zero external calls", async () => {
