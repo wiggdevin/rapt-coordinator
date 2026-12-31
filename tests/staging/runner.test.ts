@@ -116,6 +116,16 @@ it.each(["providers", "all"])("recovers after process exit and verifies both sto
   }
   const digest = createHash("sha256").update(JSON.stringify(proofs)).digest("hex");
   expect(readFileSync(join(cwd, "out"), "utf8")).toBe("digest=" + digest + "\n");
+  if (SUITE === "all") {
+    const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+    const result = providerEvidence(cwd, {
+      GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+      PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: digest,
+    }, () => {});
+    expect(result.accepted).toEqual(proofs.map(proof => proof.drill));
+    expect(result.issues).toHaveLength(10 - proofs.length);
+    for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
+  }
   console.info("Fake S3 counts", { requests, removed });
 }, 30_000);
 

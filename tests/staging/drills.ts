@@ -103,4 +103,4 @@ async function truncate() {
   return { witness_ahead: true, recovery_blocked: true, grant_blocked: true };
 }
 
-export const drills = { [takeover]: recover, [aborted]: reinstate, [truncated]: truncate };
+export const drills = { [takeover]: recover, [truncated]: truncate, [aborted]: reinstate };
