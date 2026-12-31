@@ -10,13 +10,23 @@ date keys and an empty shipment list. Populated shipments, date values,
 order warnings, pagination and quote-only warnings still need live checks.
 The core records are unchanged.
 
+The parser keeps each well-formed new field and treats malformed or
+oversized additions as absent, preserving replies accepted by 1.0.0.
+Shipments and quote items are limited to 256 entries per list. An unreadable
+entry keeps its position as an empty object. Timestamps, shipment IDs,
+carrier names and tracking numbers allow up to 512 characters each.
+Tracking URLs allow up to 8,192 characters.
+
 A `CreatedWithIssues` quote response needs a warning at the top level or on
 at least one quote. A missing or null top-level list becomes an empty array
 so existing callers can still iterate it. Warnings remain on their own quotes.
-Check the selected option before ordering. Item prices must use the summary
+Callers must check `quotes[].issues` as well as the top-level `issues`.
+Check the selected option before ordering. A unit price in a different
+currency from the summary is omitted. The summaries must still agree on
 currency. The adapter additionally requires USD and checks the totals.
 
-Shipment status is `Cancelled`, `Processing` or `Shipped`. Carrier and tracking
+The parser keeps `Cancelled`, `Processing` and `Shipped` shipment statuses.
+An unknown status leaves the rest of that shipment intact. Carrier and tracking
 data can be absent or null. Treat tracking URLs as untrusted input. The adapter
 filters cancelled shipments, checks URLs and validates the effective event
 time from `lastUpdated` or `created`. A page with `hasMore` set to true cannot prove
@@ -124,7 +134,7 @@ The adapter authenticates a callback URL token and fetches the current order.
 
 The [Prodigi v4 reference](https://www.prodigi.com/print-api/docs/v4/)
 uses lower camel case in its outcome tables and PascalCase in its examples.
-The provisional schemas accept both spellings and preserve the supplied case.
+The provisional schemas accept both observed or documented spellings and preserve the supplied case.
 The [order lifecycle capture](../probes/prodigi-sandbox-order-lifecycle.json)
 and [quote and error capture](../probes/vercel-prodigi-stripe-readonly.json)
 show which forms the sandbox actually returned.

@@ -1,7 +1,9 @@
+import type { z } from "zod";
+import { CONTRACT_VERSION } from "../../src/contract/jan-v1-contract.js";
 import { expect, expectTypeOf, it } from "vitest";
 import {
   ProdigiCancelResponseSchema, ProdigiErrorSchema, ProdigiOrderResponseSchema,
-  ProdigiOrdersListSchema, ProdigiQuoteResponseSchema, type ProdigiMoney,
+  ProdigiOrdersListSchema, ProdigiQuoteResponseSchema, type ProdigiMoney, type ProdigiQuoteResponse,
 } from "../../src/contract/provisional.js";
 import fixtures from "./fixtures/prodigi.json" with { type: "json" };
 
@@ -27,11 +29,6 @@ it("keeps optional item prices as decimal money in the summary currency", () => 
   const parsed = ProdigiQuoteResponseSchema.parse({ outcome: "Created", quotes: [quote] });
   expect(parsed.quotes[0]).toEqual(quote);
   expectTypeOf(parsed.quotes[0]?.items?.[1]?.unitCost).toEqualTypeOf<ProdigiMoney | undefined>();
-  for (const unitCost of [{ ...money, amount: 2.25 }, { ...money, currency: "GBP" }]) {
-    expect(ProdigiQuoteResponseSchema.safeParse({
-      outcome: "Created", quotes: [{ costSummary, items: [{ unitCost }] }],
-    }).success).toBe(false);
-  }
 });
 
 it.each(["CreatedWithIssues", "createdWithIssues"])("accepts %s with warnings on a later quote only", outcome => {
@@ -66,8 +63,90 @@ it("retains order timestamps, warnings, shipment details and pagination", () => 
     expect(result).toEqual(list);
     expectTypeOf(result.hasMore).toEqualTypeOf<boolean | undefined>();
   }
-  expect(ProdigiOrdersListSchema.safeParse({ ...fixtures.list, hasMore: "false" }).success).toBe(false);
-  for (const patch of [{ shipments: [{ status: "New" }] }, { created: 1 }, { lastUpdated: false }, { issues: [{}] }]) {
-    expect(ProdigiOrderResponseSchema.safeParse({ outcome: "Ok", order: { ...order, ...patch } }).success).toBe(false);
-  }
+});
+
+it("compiles as a generic Zod quote schema with a literal contract version", () => {
+  const schema: z.ZodType<ProdigiQuoteResponse> = ProdigiQuoteResponseSchema;
+  expectTypeOf<typeof CONTRACT_VERSION>().toEqualTypeOf<"1.1.0">();
+  expect(schema.parse({ outcome: "CreatedWithIssues", quotes: [{ costSummary, issues }] }).issues).toEqual([]);
+});
+
+const compatible = "accepted by 1.0.0, accepted by 1.1.0";
+const tooLong = "x".repeat(513);
+it.each([
+  ["null shipments", { shipments: null }],
+  ["null creation time", { created: null }],
+  ["numeric creation time", { created: 1 }],
+  ["boolean update time", { lastUpdated: false }],
+  ["issue without a code", { issues: [{}] }],
+  ["long creation time", { created: tooLong }],
+  ["long update time", { lastUpdated: tooLong }],
+  ["too many shipments", { shipments: Array(257).fill({ status: "Shipped" }) }],
+] as const)(compatible + " — order with %s", (_, patch) => {
+  const parsed = ProdigiOrderResponseSchema.parse({ outcome: "Ok", order: { ...order, ...patch } });
+  expect(parsed.order).toStrictEqual(order);
+});
+
+it.each([
+  ["lowercase status", { status: "shipped" }],
+  ["unknown status", { status: "New" }],
+  ["missing status", {}],
+  ["null id", { id: null }],
+  ["null cancelled", { cancelled: null }],
+  ["string carrier", { carrier: "unknown" }],
+  ["long id", { id: tooLong }],
+] as const)(compatible + " — shipment with %s", (_, patch) => {
+  const tracking = { number: "sample" };
+  const shipments = [{ ...patch, tracking }, { status: "Processing" }];
+  const parsed = ProdigiOrderResponseSchema.parse({ outcome: "Ok", order: { ...order, shipments } });
+  expect(parsed.order.shipments).toStrictEqual([{ tracking }, { status: "Processing" }]);
+});
+
+it.each([{ shipments: null }, { shipments: [{ status: "cancelled" }] }])(compatible + " — cancelled order with $shipments", ({ shipments }) => {
+  const cancelled = { ...order, status: { stage: "Cancelled" }, shipments };
+  const parsed = ProdigiCancelResponseSchema.parse({ outcome: "Cancelled", order: cancelled });
+  expect(parsed.order?.shipments).toEqual(shipments === null ? undefined : [{}]);
+});
+
+it.each([null, "false"])(compatible + " — page with hasMore %j", hasMore => {
+  expect(ProdigiOrdersListSchema.parse({ ...fixtures.list, hasMore }).hasMore).toBeUndefined();
+});
+
+it(compatible + " — page with one unreadable shipment", () => {
+  const valid = { status: "Shipped" };
+  const orders = [{ ...order, shipments: [null, valid] }, order];
+  const page = ProdigiOrdersListSchema.parse({ outcome: "Ok", hasMore: true, orders });
+  expect(page.orders).toEqual([{ ...order, shipments: [{}, valid] }, order]);
+  expect(page.hasMore).toBe(true);
+});
+
+it.each([
+  ["null items", null, undefined],
+  ["too many items", Array(257).fill({}), undefined],
+  ["null unit cost", [{ unitCost: null }], [{}]],
+  ["numeric amount", [{ unitCost: { ...money, amount: 2.25 } }], [{}]],
+  ["five decimals", [{ unitCost: { ...money, amount: "1.12345" } }], [{}]],
+  ["different currency", [{ unitCost: { ...money, currency: "GBP" } }, { unitCost: money }], [{}, { unitCost: money }]],
+] as const)(compatible + " — quote with %s", (_, items, expected) => {
+  const parsed = ProdigiQuoteResponseSchema.parse({ outcome: "Created", quotes: [{ costSummary, items }] });
+  expect(parsed.quotes[0]?.items).toStrictEqual(expected);
+  expect(parsed.quotes[0]?.costSummary).toEqual(costSummary);
+});
+
+it("retains values at each bound and omits only oversized shipment fields", () => {
+  const short = "x".repeat(512);
+  const url = "x".repeat(8192);
+  const shipment = { id: short, carrier: { name: short }, tracking: { number: short, url } };
+  const shipments = Array(256).fill(shipment);
+  shipments[0] = { id: short, carrier: { name: tooLong }, tracking: { number: tooLong, url } };
+  shipments[1] = { tracking: { number: short, url: url + "x" } };
+  const result = ProdigiOrderResponseSchema.parse({ outcome: "Ok", order: { ...order, created: short, lastUpdated: short, shipments } });
+  expect(result.order).toMatchObject({ created: short, lastUpdated: short });
+  expect(result.order.shipments).toHaveLength(256);
+  expect(result.order.shipments?.[0]).toEqual({ id: short, carrier: {}, tracking: { url } });
+  expect(result.order.shipments?.[1]).toEqual({ tracking: { number: short } });
+  expect(result.order.shipments?.[2]).toEqual(shipment);
+  const items = Array(256).fill({ unitCost: money });
+  const quote = ProdigiQuoteResponseSchema.parse({ outcome: "Ok", quotes: [{ costSummary, items }] });
+  expect(quote.quotes[0]?.items).toEqual(items);
 });

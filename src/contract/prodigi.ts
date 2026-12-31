@@ -6,20 +6,37 @@ const Issue = z.object({ errorCode: Text });
 const Issues = z.array(Issue).max(256);
 // Outcome tables use lower camel case, while examples and sandbox replies use PascalCase.
 const Ok = z.enum(["Ok", "ok"]);
+
+// 1.0 ignored these fields. Keep the parser's typed input/output symmetric
+// while recovering locally from unrecognized additions in vendor replies.
+function optionalField<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>): z.ZodType<T | undefined> {
+  return schema.optional().catch(undefined) as z.ZodType<T | undefined>;
+}
+
+function omitUndefined<T extends object>(value: T) {
+  for (const key in value) if (value[key] === undefined) delete value[key];
+  return value;
+}
+
+const ShortString = z.string().max(512);
 const Shipment = z.object({
-  id: z.string().optional(),
-  status: z.enum(["Cancelled", "Processing", "Shipped"]),
-  cancelled: z.boolean().optional(),
-  carrier: z.object({ name: z.string().nullish() }).nullish(),
-  tracking: z.object({ number: z.string().nullish(), url: z.string().nullish() }).nullish(),
-});
+  id: optionalField(ShortString),
+  status: optionalField(z.enum(["Cancelled", "Processing", "Shipped"])),
+  cancelled: optionalField(z.boolean()),
+  carrier: optionalField(z.object({ name: optionalField(ShortString.nullable()) }).transform(omitUndefined).nullable()),
+  tracking: optionalField(z.object({
+    number: optionalField(ShortString.nullable()),
+    url: optionalField(z.string().max(8192).nullable()),
+  }).transform(omitUndefined).nullable()),
+}).transform(omitUndefined);
+
 const Order = z.object({
   id: Text,
   merchantReference: Text.nullish(),
-  created: z.string().optional(),
-  lastUpdated: z.string().nullish(),
-  issues: Issues.nullish(),
-  shipments: z.array(Shipment).optional(),
+  created: optionalField(ShortString),
+  lastUpdated: optionalField(ShortString.nullable()),
+  issues: optionalField(Issues.nullable()),
+  shipments: optionalField(z.array(Shipment.catch(() => ({}))).max(256)),
   status: z.object({
     stage: Text,
     issues: Issues.nullish(),
@@ -33,11 +50,11 @@ export const ProdigiOrderResponseSchema = z.discriminatedUnion("outcome", [
     outcome: z.enum(["Created", "created", "CreatedWithIssues", "createdWithIssues",
       "AlreadyExists", "alreadyExists", ...Ok.options]),
     issues: Issues.nullish(),
-    order: Order,
+    order: Order.transform(omitUndefined),
   }),
   z.object({
     outcome: z.enum(["OnHold", "onHold"]),
-    order: Order.partial({ status: true }),
+    order: Order.partial({ status: true }).transform(omitUndefined),
   }),
 ]);
 export type ProdigiOrderResponse = z.infer<typeof ProdigiOrderResponseSchema>;
@@ -46,11 +63,12 @@ export type ProdigiOrderResponse = z.infer<typeof ProdigiOrderResponseSchema>;
 export const ProdigiCancelResponseSchema = z.discriminatedUnion("outcome", [
   z.object({
     outcome: z.enum(["Cancelled", "cancelled"]),
-    order: Order.extend({ status: Order.shape.status.extend({ stage: z.enum(["Cancelled", "cancelled"]) }) }),
+    order: Order.extend({ status: Order.shape.status.extend({ stage: z.enum(["Cancelled", "cancelled"]) }) })
+      .transform(omitUndefined),
   }),
   z.object({
     outcome: z.enum(["FailedToCancel", "failedToCancel", "ActionNotAvailable", "actionNotAvailable", "NotCancellable"]),
-    order: Order.nullish(),
+    order: Order.transform(omitUndefined).nullish(),
   }),
 ]);
 export type ProdigiCancelResponse = z.infer<typeof ProdigiCancelResponseSchema>;
@@ -58,8 +76,8 @@ export type ProdigiCancelResponse = z.infer<typeof ProdigiCancelResponseSchema>;
 /** @provisional unverified-live */
 export const ProdigiOrdersListSchema = z.object({
   outcome: Ok,
-  orders: z.array(Order).max(1000),
-  hasMore: z.boolean().optional(),
+  orders: z.array(Order.transform(omitUndefined)).max(1000),
+  hasMore: optionalField(z.boolean()),
 });
 export type ProdigiOrdersList = z.infer<typeof ProdigiOrdersListSchema>;
 
@@ -97,11 +115,17 @@ const Summary = z.object({
   totalCost: ProdigiMoneySchema.optional(),
   totalTax: ProdigiMoneySchema.optional(),
 });
+const QuoteItem = z.object({ unitCost: optionalField(ProdigiMoneySchema) });
 const Quotes = z.array(z.object({
   shipmentMethod: Text.optional(),
   costSummary: Summary,
-  items: z.array(z.object({ unitCost: ProdigiMoneySchema.optional() })).optional(),
+  items: optionalField(z.array(QuoteItem.catch(() => ({}))).max(256)),
   issues: Issues.nullish(),
+}).transform(quote => {
+  for (const item of quote.items ?? []) {
+    if (item.unitCost?.currency !== quote.costSummary.items.currency) delete item.unitCost;
+  }
+  return omitUndefined(quote);
 })).max(256);
 
 /** @provisional unverified-live — a warning can leave no usable quote. */
@@ -110,7 +134,7 @@ export const ProdigiQuoteResponseSchema = z.discriminatedUnion("outcome", [
   z.object({
     outcome: z.enum(["CreatedWithIssues", "createdWithIssues"]),
     // Keep the 1.0 output type for consumers that iterate the top-level array.
-    issues: Issues.nullish().transform(value => value ?? []),
+    issues: Issues.nullish().transform(value => value ?? []) as z.ZodType<z.infer<typeof Issues>>,
     quotes: Quotes,
   }),
 ]).refine(({ outcome, issues, quotes }) =>
@@ -119,9 +143,8 @@ export const ProdigiQuoteResponseSchema = z.discriminatedUnion("outcome", [
   "CreatedWithIssues requires at least one warning",
 ).refine(({ quotes }) => {
   const currency = quotes[0]?.costSummary.items.currency;
-  return quotes.every(({ costSummary, items }) =>
-    Object.values(costSummary).every(money => !money || money.currency === currency) &&
-    !items?.some(item => item.unitCost && item.unitCost.currency !== currency));
+  return quotes.every(({ costSummary }) =>
+    Object.values(costSummary).every(money => !money || money.currency === currency));
 }, "Mixed quote currencies");
 export type ProdigiQuoteResponse = z.infer<typeof ProdigiQuoteResponseSchema>;
 
