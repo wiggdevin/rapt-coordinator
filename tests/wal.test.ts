@@ -284,3 +284,48 @@ describe.each([
     expect(state.withdrawnEditions.has("date-book-v1")).toBe(true); // Newer withdrawal MUST win!
   });
 });
+
+describe("offline emergency rollback epoch", () => {
+  const request = { epoch: 1, op_id: "epoch-inc-emergency", primaryDbRecovered: false as const };
+
+  it.each([
+    { primaryDbRecovered: undefined }, { primaryDbRecovered: true }, { epoch: 0 },
+    { op_type: "WITHDRAW_EDITION" }, { decision: "COMMIT" }, { kind: "COMMIT" },
+    { payload: { new_epoch: 2 } },
+  ])("accepts only an explicit offline epoch request, rejecting %j", async fields => {
+    const { logA, witnessB } = memoryStores();
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
+    await expect(ledger.recordOfflineRollbackEpoch({ ...request, ...fields } as typeof request)).rejects.toThrow();
+    expect(await ledger.reconstruct()).toMatchObject({ logASeq: 0, witnessedSeq: 0 });
+  });
+
+  it("witnesses exactly one rollback epoch and keeps the primary hook installed for ordinary restrictions", async () => {
+    const { logA, witnessB } = memoryStores();
+    const calls: string[] = [];
+    const ledger = new TwoPhaseLedger(logA, witnessB, {
+      cipher: new PlaintextTestCipher(),
+      primaryHook: {
+        async markPendingDurable(op) {
+          expect((await ledger.reconstruct()).logASeq).toBe(1);
+          calls.push("pending " + op);
+        },
+        async finalizeRestriction(op, _, seq) {
+          expect((await ledger.reconstruct()).witnessedSeq).toBe(seq);
+          calls.push("final " + op);
+        },
+      },
+    });
+    const result = await ledger.recordOfflineRollbackEpoch(request);
+    expect(result).toMatchObject({
+      witnessed: true,
+      entry: { seq: 1, kind: "RESTRICT", op_type: "EPOCH_INCREMENT", epoch: 1,
+        payload: { new_epoch: 1, reason: "emergency_rollback" } },
+    });
+    expect((await ledger.recordOfflineRollbackEpoch(request)).entry.seq).toBe(1);
+    expect(calls).toEqual([]);
+    await ledger.recordRestriction({
+      epoch: 2, op_type: "EPOCH_INCREMENT", op_id: "online", payload: { new_epoch: 2, reason: "emergency_rollback" },
+    });
+    expect(calls).toEqual(["pending EPOCH_INCREMENT", "final EPOCH_INCREMENT"]);
+  });
+});
