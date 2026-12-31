@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("c05313ab36725331158a854ccd1adf9d7ab21fa706f381a08f6a27c3f91e4b8d");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("d903bb6a982c70b9f6decdab218e65b4316706b91e154b1aa9d562c95598c803");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -95,11 +95,25 @@ it.each([
   expect(() => checkConfiguration(names, pkg, workflow.replace(original, changed))).toThrow();
 });
 
-it("forwards only the guarded staging marker and nine storage secrets", () => {
+it("limits isolation secrets to all-suite providers and screening", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
   const secrets = Object.keys(storage);
-  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(9);
+  const provider = workflow.split("env: &providers")[1]!.split("run:")[0]!;
+  expect(provider.startsWith(mapped.trimEnd())).toBe(true);
+  const extra = [
+    "AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKET",
+    "AGENT_WITNESS_B_ACCESS_KEY_ID", "AGENT_WITNESS_B_SECRET_ACCESS_KEY", "AGENT_WITNESS_B_BUCKET",
+    "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID", "VERCEL_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_PRODUCTION_PROJECT_ID",
+    "VERCEL_TEAM_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE",
+  ];
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(2 * secrets.length + extra.length);
+  for (const key of extra) {
+    expect(provider).toContain(key + ": ${{ inputs.suite == 'all' && secrets." + key + " || '' }}");
+    expect(mapped).not.toContain(key + ":");
+    writeFileSync(join(cwd, "results/summary.json"), JSON.stringify({ value: "synthetic-value" }));
+    expect(run("scan", { [key]: "synthetic-value" }, false)).toBe(key);
+  }
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
@@ -109,8 +123,8 @@ it("forwards only the guarded staging marker and nine storage secrets", () => {
   for (const key of Object.keys(generated)) expect(workflow).not.toContain("secrets." + key);
   const liveStep = workflow.split("id: live")[1]!.split("- name: Ten chaos")[0]!;
   expect(liveStep).toContain("env: *storage");
-  expect(workflow.split("id: providers")[1]!.split("id: live")[0]).toContain("env: *storage");
-  expect(workflow.split("id: scan")[1]).toContain("env: *storage");
+  expect(workflow.split("id: providers")[1]!.split("id: live")[0]).toContain("env: &providers");
+  expect(workflow.split("id: scan")[1]).toContain("env: *providers");
   expect(workflow.split("id: chaos")[1]!.split("id: gate")[0]).not.toMatch(/secrets\.|\*storage/);
 });
 

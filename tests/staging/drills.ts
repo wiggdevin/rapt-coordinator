@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { AuditFencedError } from "../../src/ledger/audit-fence.js";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
 import { decisionKey, SupersededByEpochError } from "../../src/ledger/wal.js";
+import { isolation, isolationName } from "./isolation.js";
 import { open, requests, type Fault } from "./stores.js";
 
 const takeover = "drill-02-wal-takeover-crash";
@@ -45,6 +46,8 @@ async function verifyHead(drill: string, seq: number, kind: string) {
 // finish the grant exactly once, including after another cold restart.
 async function recover() {
   const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, "writer"], {
+    env: Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+      !/^(AGENT_|VERCEL_|R2_BUCKET_(MEDIA|EDGE))/.test(name))),
     stdio: ["ignore", "pipe", "ignore"], timeout: 180_000, killSignal: "SIGKILL",
   });
   let valid = true;
@@ -122,4 +125,4 @@ async function truncate() {
   return { witness_ahead: true, recovery_blocked: true, grant_blocked: true };
 }
 
-export const drills = { [takeover]: recover, [truncated]: truncate, [aborted]: reinstate };
+export const drills = { [takeover]: recover, [truncated]: truncate, [aborted]: reinstate, [isolationName]: isolation };

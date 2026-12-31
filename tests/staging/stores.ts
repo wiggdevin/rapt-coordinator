@@ -15,8 +15,8 @@ export type Fault = {
   fired?: boolean;
 };
 
-export const requests = { logA: 0, witnessB: 0 };
-export const removed = { logA: 0, witnessB: 0 };
+export const requests = { logA: 0, witnessB: 0, media: 0, edgeStorage: 0, vercel: 0 };
+export const removed = { logA: 0, witnessB: 0, media: 0, edgeStorage: 0 };
 export const started = Date.now();
 const child = process.argv[2] === "writer";
 const env = process.env;
@@ -39,7 +39,7 @@ function config(drill = "") {
 
 // Count every actual attempt including retries. The child emits one byte
 // synchronously per fetch so even a deliberate process exit preserves counts.
-function transport(provider: Provider, fault?: Fault, cleanup = false) {
+export function transport(provider: keyof typeof requests, fault?: Fault, cleanup = false) {
   return {
     fetch: async (request: Request) => {
       const match = fault && !fault.fired && fault.provider === provider && fault.method === request.method &&
@@ -78,8 +78,12 @@ export function open(drill: string, fault?: Fault) {
 
 async function clean(provider: Provider) {
   const { r2, b2 } = config();
+  const client = new S3Client(provider === "witnessB" ? b2 : r2, transport(provider, undefined, true));
+  await emptyPrefix(client, provider);
+}
+
+export async function emptyPrefix(client: S3Client, provider: keyof typeof removed) {
   const versions = provider === "witnessB";
-  const client = new S3Client(versions ? b2 : r2, transport(provider, undefined, true));
   const objects = await client.list("", versions);
   let failed = false;
   for (const { key, versionId } of objects) {

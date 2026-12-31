@@ -76,7 +76,31 @@ jobs:
         id: providers
         if: inputs.suite == 'all'
         timeout-minutes: 10
-        env: *storage
+        env: &providers
+          RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}
+          R2_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_ACCESS_KEY_ID || '' }}
+          R2_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_SECRET_ACCESS_KEY || '' }}
+          WITNESS_B_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_ACCESS_KEY_ID || '' }}
+          WITNESS_B_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_SECRET_ACCESS_KEY || '' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
+          R2_BUCKET_WAL: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_BUCKET_WAL || '' }}
+          WITNESS_B_ENDPOINT: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_ENDPOINT || '' }}
+          WITNESS_B_BUCKET: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_BUCKET || '' }}
+          WITNESS_B_REGION: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_REGION || '' }}
+          AGENT_R2_ACCESS_KEY_ID: ${{ inputs.suite == 'all' && secrets.AGENT_R2_ACCESS_KEY_ID || '' }}
+          AGENT_R2_SECRET_ACCESS_KEY: ${{ inputs.suite == 'all' && secrets.AGENT_R2_SECRET_ACCESS_KEY || '' }}
+          AGENT_R2_BUCKET: ${{ inputs.suite == 'all' && secrets.AGENT_R2_BUCKET || '' }}
+          AGENT_WITNESS_B_ACCESS_KEY_ID: ${{ inputs.suite == 'all' && secrets.AGENT_WITNESS_B_ACCESS_KEY_ID || '' }}
+          AGENT_WITNESS_B_SECRET_ACCESS_KEY: ${{ inputs.suite == 'all' && secrets.AGENT_WITNESS_B_SECRET_ACCESS_KEY || '' }}
+          AGENT_WITNESS_B_BUCKET: ${{ inputs.suite == 'all' && secrets.AGENT_WITNESS_B_BUCKET || '' }}
+          AGENT_VERCEL_TOKEN: ${{ inputs.suite == 'all' && secrets.AGENT_VERCEL_TOKEN || '' }}
+          AGENT_VERCEL_PROJECT_ID: ${{ inputs.suite == 'all' && secrets.AGENT_VERCEL_PROJECT_ID || '' }}
+          VERCEL_TOKEN: ${{ inputs.suite == 'all' && secrets.VERCEL_TOKEN || '' }}
+          VERCEL_PROJECT_ID: ${{ inputs.suite == 'all' && secrets.VERCEL_PROJECT_ID || '' }}
+          VERCEL_PRODUCTION_PROJECT_ID: ${{ inputs.suite == 'all' && secrets.VERCEL_PRODUCTION_PROJECT_ID || '' }}
+          VERCEL_TEAM_ID: ${{ inputs.suite == 'all' && secrets.VERCEL_TEAM_ID || '' }}
+          R2_BUCKET_MEDIA: ${{ inputs.suite == 'all' && secrets.R2_BUCKET_MEDIA || '' }}
+          R2_BUCKET_EDGE: ${{ inputs.suite == 'all' && secrets.R2_BUCKET_EDGE || '' }}
         run: |
           export RAPT_LIVE_STAGING=1
           source docs/ops/live-settings.sh load
@@ -127,7 +151,7 @@ jobs:
       - name: Check artifacts for sensitive values
         id: scan
         if: "!cancelled() && steps.guard.outcome == 'success'"
-        env: *storage
+        env: *providers
         run: |
           if [[ "$SUITE" == live || "$SUITE" == all ]]; then
             source docs/ops/live-settings.sh remove

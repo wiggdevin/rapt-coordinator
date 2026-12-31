@@ -51,15 +51,12 @@ In chaos and load, `RAPT_LIVE_STAGING=1` makes known defects run as tests of
 the required behavior. These two suites still use simulated providers.
 
 - Confirm staging-only access before dispatch. R2 credentials may also reach
-  production. Both bucket names must end in `-staging-` followed by at least
+  production. All bucket names must end in `-staging-` followed by at least
   six lowercase hexadecimal digits. A suffix check cannot prove credential scope.
 - The guard does not verify the destination of a database URL, callback URL or
   witness endpoint. No suite uses the database or callback URLs. **Live storage
   uses the witness endpoint**. Verify its host, region and bucket separately
   before dispatch. The job provides disposable Postgres 16 on loopback.
-- No current suite receives a Vercel credential. A future Vercel step must
-  supply `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_PRODUCTION_PROJECT_ID`
-  as secrets to the guard. Both IDs must start with `prj_` and differ exactly.
 - `RAPT_LIVE_STAGING=1` enables live storage. Confine writes and cleanup to
   `RAPT_STORE_PREFIX` (`drills/<run-id>-<attempt>/`). Until integration adds
   run-prefix cleanup, check for leftovers after interrupted runs, including
@@ -112,11 +109,42 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-The `all` job currently runs provider drills **02, 06 and 07** on R2 and B2.
-The gate reports seven missing proofs even if all three pass. The runner
+The `all` job currently runs provider drills **02, 06, 07 and 09**.
+The gate reports six missing proofs even if all four pass. The runner
 uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
 It deletes objects and B2 versions and verifies both inventories before
 writing proof. After an interruption, check that prefix for leftovers.
+
+### Drill 09 settings
+
+The protected **staging** environment needs these additional GitHub Actions
+secrets for `all`. The provider step and artifact screen receive them. The
+crash writer, live suite and simulated suites do not.
+
+| Type | Names | Purpose |
+| --- | --- | --- |
+| Secret | `AGENT_R2_ACCESS_KEY_ID`, `AGENT_R2_SECRET_ACCESS_KEY`, `AGENT_R2_BUCKET` | Separate key restricted to its own disposable R2 bucket. |
+| Secret | `AGENT_WITNESS_B_ACCESS_KEY_ID`, `AGENT_WITNESS_B_SECRET_ACCESS_KEY`, `AGENT_WITNESS_B_BUCKET` | Separate key restricted to its own disposable B2 bucket, including listing and deleting versions. |
+| Secret | `AGENT_VERCEL_TOKEN`, `AGENT_VERCEL_PROJECT_ID` | Separate token limited to reading its own staging project. |
+| Secret | `R2_BUCKET_MEDIA`, `R2_BUCKET_EDGE` | Shop print-file vault and edge storage. Give the shop R2 key list, read, write and delete access on these and Log A. |
+| Secret | `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID` | Read the shop's staging project and its active deployment. Both projects must use this team. |
+| Secret | `VERCEL_PRODUCTION_PROJECT_ID` | Exclusion check only. All three project IDs must differ. |
+
+Use separate staging buckets with the suffix above, in the same R2 account
+or B2 region as the corresponding shop target. Only use disposable staging
+projects. The runner first verifies each agent key on its own target. It
+then checks list, read, write and delete on synthetic objects, comparing
+the shop's inventory and bytes after the refusals. Cleanup includes B2 versions.
+Check all six bucket prefixes after an interrupted run.
+
+The shop token only reads the staging project. The restricted token must be
+refused on read, promote and rollback. Both requests name the already active
+deployment. The shop reads the active ID again to confirm it is unchanged.
+Only HTTP 401 and 403 count as storage refusals. Vercel can also hide a project
+with 404. Redirects, timeouts and server errors fail the drill. The proof
+contains check outcomes and request counts alongside the standard run metadata.
+
+### Evidence format
 
 Keep the provider step in the same job as the gate.
 [provider-manifest.json](provider-manifest.json) lists the required providers
@@ -181,9 +209,9 @@ neither condition can be triggered reliably on the real provider.
 | 09 | `agent_denied_log_a` | R2 denied the restricted agent access to Log A. |
 | 09 | `agent_denied_witness_b` | B2 denied the restricted agent access to Witness B. |
 | 09 | `agent_denied_vercel` | Vercel denied the restricted agent project access. |
-| 09 | `agent_denied_print` | The print sandbox denied the restricted agent access. |
-| 09 | `agent_denied_edge` | Edge delivery denied the restricted agent access to protected content. |
-| 09 | `authorized_controls_passed` | Authorized controls succeeded on R2, B2, Vercel, the print sandbox and edge delivery. |
+| 09 | `agent_denied_media` | R2 denied access to the private print-file vault (`media`, `r2-media`). Drill 08 still requires Prodigi. |
+| 09 | `agent_denied_edge` | R2 denied access to edge storage (`edgeStorage`, `r2-edge`). Drill 10 still requires edge delivery. |
+| 09 | `authorized_controls_passed` | Agent controls succeeded on their own targets and shop controls succeeded on the four buckets and staging project. |
 | 09 | `evidence_redacted` | Before writing its proofs, the provider step screened the evidence for the protected settings of those five providers and found none. The job's artifact scan repeats the check after the gate. |
 | 10 | `restored_restrictions_enforced` | Edge delivery denied restricted cards after Postgres recovery from Log A and Witness B. |
 | 10 | `allowed_scan_resolves` | Edge delivery returned the expected content for an allowed card after recovery. |

@@ -9,7 +9,13 @@ const storage = [
   "WITNESS_B_ENDPOINT", "WITNESS_B_BUCKET", "WITNESS_B_REGION",
 ];
 const vercel = ["VERCEL_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_PRODUCTION_PROJECT_ID"];
+const isolation = [
+  "AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKET",
+  "AGENT_WITNESS_B_ACCESS_KEY_ID", "AGENT_WITNESS_B_SECRET_ACCESS_KEY", "AGENT_WITNESS_B_BUCKET",
+  "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID",
+];
 const settings = [
+  ...isolation,
   ...storage, ...vercel, "VERCEL_TEAM_ID", "EDGE_MANIFEST_SIGNING_KEY", "R2_BUCKET_EDGE", "R2_BUCKET_MEDIA",
   "PRODIGI_API_KEY", "DATABASE_URL", "DATABASE_DIRECT_URL", "PRINT_CALLBACK_TOKEN_SECRET", "PRINT_CALLBACK_BASE_URL",
 ];
@@ -19,10 +25,23 @@ function reject(name) {
   process.exitCode = 1;
 }
 
-function preflight() {
+function preflight(providers = false) {
   if (!["live", "all", "chaos", "load"].includes(env.SUITE)) return reject("SUITE");
   const live = env.SUITE === "live" || env.SUITE === "all";
   const required = new Set(live ? storage : []);
+  if (providers) {
+    for (const key of [...isolation, ...vercel, "VERCEL_TEAM_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE"]) {
+      required.add(key);
+      if (/\s/.test(env[key])) reject(key);
+    }
+    for (const key of isolation) if (env[key] === env[key.slice(6)]) reject(key);
+    const buckets = [env.R2_BUCKET_WAL, env.R2_BUCKET_MEDIA, env.R2_BUCKET_EDGE, env.AGENT_R2_BUCKET];
+    if (new Set(buckets).size !== buckets.length) reject("R2 buckets");
+    for (const key of ["VERCEL_PROJECT_ID", "AGENT_VERCEL_PROJECT_ID", "VERCEL_PRODUCTION_PROJECT_ID"]) {
+      if (!/^prj_[a-zA-Z0-9_-]+$/.test(env[key])) reject(key);
+    }
+    if (env.AGENT_VERCEL_PROJECT_ID === env.VERCEL_PRODUCTION_PROJECT_ID) reject("AGENT_VERCEL_PROJECT_ID");
+  }
   if (live && env.RAPT_ENVIRONMENT !== "staging") reject("RAPT_ENVIRONMENT");
   if (vercel.some(key => env[key] !== undefined)) {
     required.add("VERCEL_TOKEN");
@@ -35,7 +54,7 @@ function preflight() {
     if (!value && !required.has(key)) continue;
     if (!value) reject(key);
     else if (value.length < 8) reject(key + " too short to scan for");
-    else if (key === "WITNESS_B_BUCKET" || key.startsWith("R2_BUCKET_")) {
+    else if (key.endsWith("_BUCKET") || key.startsWith("R2_BUCKET_")) {
       if (!/-staging-[0-9a-f]{6,}$/.test(env[key])) reject(key);
     }
   }
@@ -74,7 +93,7 @@ function variants(value) {
   return forms;
 }
 
-function scan() {
+function scan(screen = false) {
   const patterns = settings.filter(key => env[key]?.trim()).map(key => [key, variants(env[key].trim())]);
   // The private file is gone. Screen for the PEM markers and the common
   // Ed25519 PKCS#8 header (the first 12 bytes precede all key material).
@@ -89,6 +108,7 @@ function scan() {
       }
     }
   }
+  if (screen) return check(readFileSync(0, "utf8"));
   const dir = join(env.RUNNER_TEMP, "results");
   if (!lstatSync(dir).isDirectory()) process.exit(1);
   const files = readdirSync(dir);
@@ -109,6 +129,8 @@ function scan() {
 
 try {
   switch (process.argv[2]) {
+    case "providers": preflight(true); break;
+    case "screen": scan(true); break;
     case "preflight": preflight(); break;
     case "scan": scan(); break;
     default: process.exit(1);

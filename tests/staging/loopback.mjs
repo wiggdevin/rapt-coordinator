@@ -7,8 +7,12 @@ globalThis.fetch = (req, init) => {
   for (const name of ["if-match", "if-none-match", "x-amz-meta-write-id"]) {
     if (req.headers.has(name)) headers.set(name, req.headers.get(name));
   }
+  // Forward a role label only. Neither a signature nor a bearer value leaves the fixture.
+  const auth = req.headers.get("authorization") ?? "";
+  const agent = auth === "Bearer fixture-agent" || auth.includes("Credential=fixture-agent/");
+  headers.set("x-fixture-role", agent ? "agent" : "shop");
   const path = url.pathname + url.search;
   return send("http://127.0.0.1:" + process.env.FAKE_PORT + path, {
-    method: req.method, headers, body: req.body, duplex: "half", signal: init.signal, redirect: "error",
+    method: req.method, headers, body: req.body, duplex: "half", signal: init.signal, redirect: req.redirect,
   });
 };
