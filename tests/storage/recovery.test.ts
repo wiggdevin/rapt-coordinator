@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
-import { entryKey, toWitness } from "../../src/ledger/protocol.js";
+import { checkEpoch, entryKey, toWitness } from "../../src/ledger/protocol.js";
 import {
   canonicalJson, decisionKey, PlaintextTestCipher, PreconditionFailedError, RecoveryFailClosedError,
   sha256Hex, StorageUnavailableError, TwoPhaseLedger, type CacheEvent,
@@ -604,7 +604,7 @@ it.each(["cache", "authority"])("handles malformed restriction schema in the %s 
 });
 
 it.each([
-  ...[null, 0, -5, 1.5, "", "2", 2 ** 53].map(new_epoch => ["EPOCH_INCREMENT", { new_epoch }] as const),
+  ...[null, 0, -5, 1.5, "", "2"].map(new_epoch => ["EPOCH_INCREMENT", { new_epoch }] as const),
   ["WITHDRAW_EDITION", {}], ["WITHDRAW_COPY", { copy_id: 1 }], ["DELETE_ORDER", { order_id: null }],
 ] as const)("rejects a malformed pre-checkpoint %s payload (%#)", async (op_type, payload) => {
   const { ledger, fake, open } = fixture();
@@ -616,7 +616,6 @@ it.each([
     const object = fake.r2.get(entryKey(seq))!;
     const { entry_hash, ...fields } = JSON.parse(object.body);
     if (seq === 1) Object.assign(fields, { op_type, payload });
-    if ("new_epoch" in payload && payload.new_epoch === 2 ** 53) fields.epoch = 2 ** 53;
     fields.prev_hash = prev_hash;
     prev_hash = sha256Hex(canonicalJson(fields));
     const entry = { ...fields, entry_hash: prev_hash };
@@ -626,4 +625,10 @@ it.each([
   }
   for (const key of fake.r2.keys()) if (key.startsWith("checkpoints/")) fake.r2.delete(key);
   await expect(open().reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+it("rejects an unsafe epoch increment before comparing it with the enclosing epoch", () => {
+  const unsafe = Number.MAX_SAFE_INTEGER + 1;
+  expect(() => checkEpoch({ op_type: "EPOCH_INCREMENT", epoch: unsafe, payload: { new_epoch: unsafe } }))
+    .toThrow(RecoveryFailClosedError);
 });
