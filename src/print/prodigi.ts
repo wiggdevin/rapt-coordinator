@@ -142,8 +142,9 @@ function permittedAsset(asset: URL) {
   });
 }
 
+const orderId = z.string().regex(/^[A-Za-z0-9_-]{1,120}$/);
 function validId(id: string) {
-  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new PrintFailure("validation");
+  if (!orderId.safeParse(id).success) throw new PrintFailure("validation");
   return id;
 }
 
@@ -215,8 +216,9 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   }
 
   async submit(job: PrintJob, idempotencyKey: string, context?: PrintRequest): Promise<PrintOrderResult> {
-    if (!idempotencyKey.trim()) throw new PrintFailure("validation");
+    validId(idempotencyKey);
     const { sku, recipient: r, client_order_id: ref, artwork_url, copies } = prepareProdigi(job);
+    validId(ref);
     const asset = URL.parse(artwork_url);
     if (!asset || !permittedAsset(asset)) throw new PrintFailure("validation");
     const data = await this.request("/orders", {
@@ -234,10 +236,11 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   }
 
   async lookup(clientOrderId: string, context?: PrintRequest) {
-    const data = await this.request("/orders?merchantReferences=" + encodeURIComponent(clientOrderId), undefined, context);
+    const ref = validId(clientOrderId);
+    const data = await this.request("/orders?merchantReferences=" + encodeURIComponent(ref), undefined, context);
     const { orders, hasMore } = parse(z.object({ outcome: ok, orders: z.array(identity), hasMore: z.boolean().optional() }), data);
     if (hasMore || orders.length > 1) throw new PrintFailure("order_mismatch");
-    return orders[0] ? recover(orders[0], clientOrderId) : null;
+    return orders[0] ? recover(orders[0], ref) : null;
   }
 
   private async fetchOrder(id: string, context?: PrintRequest) {
@@ -253,6 +256,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   }
 
   async lookupByVendorId(id: string, clientOrderId: string, context?: PrintRequest) {
+    validId(clientOrderId);
     const order = await this.fetchOrder(id, context);
     return order ? result(order, clientOrderId) : null;
   }
@@ -300,7 +304,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     let body: unknown;
     try { body = JSON.parse(rawBody); } catch { throw new PrintFailure("invalid_callback"); }
     const payload = z.object({ data: z.object({ order: z.object({
-      id: z.string().min(1), merchantReference: z.string().min(1),
+      id: orderId, merchantReference: orderId,
     }) }) }).safeParse(body);
     if (!payload.success) throw new PrintFailure("invalid_callback");
     const { id, merchantReference: ref } = payload.data.data.order;
@@ -312,7 +316,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     if (!binding || !matches.some(Boolean)) throw new PrintFailure("invalid_callback");
     if (binding.vendorOrderId === null) throw new PrintFailure("callback_pending");
     if (binding.vendorOrderId !== id) throw new PrintFailure("invalid_callback");
-    if (!await this.config.claimCallback?.(id)) throw new PrintFailure("callback_throttled");
+    if (!this.config.claimCallback) throw new PrintFailure("callback_throttled");
     const order = await this.fetchOrder(id);
     if (!order) throw new PrintFailure("order_mismatch");
     const { status, shipments, attention, warning } = result(order, ref);
@@ -328,7 +332,9 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     };
     const fields = [event, shipments, attention, ...(warning ? [warning] : [])];
     const event_id = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
-    return { ...parse(PrintEventSchema, { ...event, event_id }), shipments, attention, warning };
+    const verified = parse(PrintEventSchema, { ...event, event_id });
+    if (!await this.config.claimCallback(id)) throw new PrintFailure("callback_throttled");
+    return { ...verified, shipments, attention, warning };
   }
 
   async requestDeletion(vendorOrderId: string): Promise<PrintVendorDeletionResult> {
