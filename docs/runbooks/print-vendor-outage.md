@@ -23,9 +23,9 @@
   at once and never restore it.
 - `stats()` shows `pending`, `active`, `retrying`, `dead`, `redriveConflicts`,
   `stuck` and `oldestPendingSeconds`. Dead jobs are rows named `print_dead` in
-  `print_queue.job`. The reason is in `source_output`. A job that dies by queue
-  expiry or lost heartbeat does not call `onError`. Reading either needs the live
-  database, and no protected inspection exists yet.
+  `print_queue.job`. The reason is in `source_output`. Check `dead` in `stats()`
+  for dead jobs. Reading `stats()` or
+  these rows needs the live database, and no protected inspection exists yet.
 
 ## Safe to do
 
@@ -36,12 +36,11 @@ frozen and escalate. See
 1. **Block first.** Nothing may print for an order with a withdrawal, refund,
    dispute or deletion. If you cannot tell which orders are affected, hold them
    all. Revoke artwork access for a withdrawn or deleting order. Keep each
-   request durably, and do not acknowledge it until it is saved. The code cannot
-   hold one order yet: the queue has no hold, and the private order store behind
-   `canSubmit` is not written. Escalate at once. The only pause the code offers
-   is to shut down every worker ([during the outage](#queue-during-the-outage)).
-   An order the vendor already holds can still print, so have a person ask the
-   vendor to cancel it.
+   request durably, and do not acknowledge it until it is saved. Do not try to
+   hold one order in the queue. To pause printing, shut down every worker
+   ([during the outage](#queue-during-the-outage)). Escalate at once. An order
+   the vendor already holds can still print, so have a person ask the vendor to
+   cancel it.
 2. Do not submit, retry or redrive anything by hand. Keep each job and its
    idempotency key.
 
@@ -53,19 +52,20 @@ A protected print operation does not exist yet. These are requirements on it:
   production, and a healthy sandbox `quote(job)` proves nothing about production.
 - Before anything that can make the vendor print, verify that the order is paid,
   eligible and the current generation, with no withdrawal, refund, dispute or
-  deletion hold. The `canSubmit` contract names only payment, deletion and
-  generation. The other holds must be added to it.
+  deletion hold. `canSubmit` must refuse on each of these. Do not take its
+  answer alone as proof.
 - Never `submit` a queued order by hand. Redrive the queued job.
-- An empty or incomplete `lookup` alone does not prove that the vendor has no
-  order. An on-hold order can be invisible to it. Keep the original vendor,
-  request body, artwork identity and idempotency key.
-- The Prodigi `lookup` reports an unreadable state as `accepted` with
-  `attention: "unknown_status"` and never returns `failed`. The Cardly `lookup`
-  can return `failed`. Check the real status with the vendor.
-- `cancel()` can return `cancelled: false` without throwing. The operator must
-  see `cancelled: true` before treating the order as cancelled. It can also throw
-  on an HTTP error or an order Prodigi cannot find. Cardly cancellation is
-  manual.
+- Do not take an empty or incomplete `lookup` alone as proof that the vendor has
+  no order. Keep the original vendor, request body, artwork identity and
+  idempotency key.
+- If a `lookup` shows `attention: "unknown_status"`, treat the order's status
+  as unknown. Check the real status with the vendor.
+- To learn whether an order failed, ask the vendor, not only a Prodigi
+  `lookup`.
+- The operator must see `cancelled: true` from `cancel()` before treating the
+  order as cancelled. Treat `cancelled: false` as not cancelled. `cancel()` can
+  also throw on an HTTP error or an order Prodigi cannot find. Cardly
+  cancellation is manual.
 
 US direct gift mail cannot go through Prodigi, whose direct mail is UK only. It
 fails as `configuration` or `validation` unless the Cardly fallback is set up,
@@ -74,35 +74,29 @@ which needs both `PRINT_FALLBACK_VENDOR=cardly` and a Cardly adapter.
 ## Queue: during the outage
 
 - **To stop all printing,** every worker process must be shut down (each awaits
-  `queue.stop()` as it exits). Calling `stop()` from any other process pauses
-  nothing. No protected workflow stops or starts workers, so escalate. While they
+  `queue.stop()` as it exits). Do not call `stop()` from any other process as a
+  pause. No protected workflow stops or starts workers, so escalate. While they
   are stopped, cancellations and deletion requests also wait, and the 8-hour and
   21-day clocks keep running. A person must take each urgent cancellation and
   deletion to the vendor meanwhile.
-- **Do not wait on an on-hold cancel.** If Prodigi answers 404 for an order
-  flagged `on_hold` or `unknown_status`, `print.cancel` stays in `retry` until 21
-  days after acceptance with no `onError`, then dies as
-  `reconcile_horizon_exceeded`, and the card can print meanwhile. No protected
-  inspection lists these jobs (rows in `print_work`), so escalate, and have a
-  person ask Prodigi to cancel each such order.
-- **A held order keeps the workers down.** Queued and retrying jobs include
-  `print.submit`, and `canSubmit` does not yet cover withdrawal, refund or
-  dispute holds. While any held, withdrawn or deleting order could still have a
-  queued submit, every worker must stay shut down, or that submit can print.
-  No protected workflow stops workers, so escalate at once and say so.
+- **Do not wait on an on-hold cancel.** For an order flagged `on_hold` or
+  `unknown_status`, do not take a `print.cancel` job in `retry` as a cancel. No
+  protected inspection lists these jobs (rows in `print_work`), so escalate, and
+  have a person ask Prodigi to cancel each such order.
+- **A held order keeps the workers down.** While any held, withdrawn or deleting
+  order could still have a queued or retrying `print.submit`, every worker must
+  stay shut down. No protected workflow stops workers, so escalate at once and
+  say so.
 - Do not cancel or delete jobs: cancellation and vendor deletion depend on the
   queue's retries. Network errors, 5xx, a 409 `InProgress` reply,
   `uncertain_create` (an unreadable reply to a submit) and unexpected errors
-  (`internal`) back off from 2 seconds up to 1 hour, 20 times, which is at least
-  about 10 hours. A longer outage starts dead-lettering. A 429 spends no retries
-  and raises no `onError`: the job is deferred.
-- **Exception:** a 500 with a body that is not JSON gets one retry only if the
-  job has not retried before. Otherwise it dead-letters at once as `http_500`. It
-  can be an outage or a bad order.
+  (`internal`) are retried for at least about 10 hours. A longer outage starts
+  dead-lettering. A 429 defers the job. Check `stats()` to see
+  that jobs are moving.
+- **Exception:** a 500 with a body that is not JSON can dead-letter early as
+  `http_500`. It can be an outage or a bad order.
 - A 429, or another error with `Retry-After`, pauses the whole vendor for up to 1
-  hour (60 seconds for a 429 with no header). The job that got a 429 and the jobs
-  held by the pause use no retries. A job that got another error with
-  `Retry-After` uses one.
+  hour.
 
 ## Queue: redrive
 
@@ -124,7 +118,7 @@ and escalate. The steps below are requirements on that workflow.
 | `configuration`, `missing_dispatcher` | Setup, including a missing API key, a disabled or removed Cardly fallback, or a Cardly test-mode reply | Configure it. After a test-mode reply to a submit, check Cardly first. |
 | `vendor_attention`, `unknown_status`, `order_mismatch` | The vendor order needs a person | Resolve it with the vendor. |
 | `unresolved_acceptance` | Cleanup or a poll found no order for 8 hours | Check the vendor by hand. |
-| `reconcile_horizon_exceeded` | Still open after 21 days. On `print.cancel`: the on-hold or unknown-status order never appeared | Resolve it with the vendor. The final status must then be recorded in the private order store. A redriven poll does not ask the vendor and fails while the stored order is open. A redriven cancel does ask. |
+| `reconcile_horizon_exceeded` | Still open after 21 days. On `print.cancel`: the on-hold or unknown-status order never appeared | Resolve it with the vendor. Record the final status in the private order store before you redrive `print.reconcile`. |
 
 2. Before a `print.submit` redrive, verify that the order is paid, eligible and
    the current generation, with no withdrawal, refund, dispute or deletion hold.
@@ -137,10 +131,9 @@ and escalate. The steps below are requirements on that workflow.
    looks the order up before it posts.
 6. Redrive `print.cancel` first, because the card may be about to print. For an
    order needing attention that passes step 2, redrive `print.reconcile`
-   **before** `print.submit`. If submit goes first, redriving the dead reconcile
-   job returns `0` and moves it from `dead` to `redriveConflicts`, and it can
-   never be redriven. A live poll normally covers it. If none exists, a new
-   `print.reconcile` must be enqueued.
+   **before** `print.submit`, never after. If a reconcile redrive returns `0`
+   and the job shows in `redriveConflicts`, do not retry it. A live poll
+   normally covers it. If none exists, a new `print.reconcile` must be enqueued.
 
 ## Never safe
 
@@ -153,15 +146,13 @@ and escalate. The steps below are requirements on that workflow.
   submitting without a `lookup` first.
 - Treating a timeout or an empty `lookup` as "the vendor got nothing".
 - In the queue:
-  - Raising the order generation to retry a failed or uncertain submit. It makes
-    a new key and can print a second card.
-  - Deleting or purging rows in `print_queue.job`. They stop replays.
+  - Raising the order generation to retry a failed or uncertain submit.
+  - Deleting or purging rows in `print_queue.job`.
   - Using pg-boss's own redrive on `print_dead` without a task filter. It moves
     up to 1,000 jobs.
   - Calling `enqueue` to restart a dead submit, cancel or vendor deletion. It
     returns `false`.
-  - Using `queue.cancel()` to hold an order. A cancelled one-shot job can never
-    be queued again for that generation.
+  - Using `queue.cancel()` to hold an order. It cannot be undone.
   - Switching an order to another vendor after a timeout, or redriving an
     uncertain Cardly submit without checking by hand. The fallback is not an
     outage failover.
@@ -173,18 +164,15 @@ and escalate. The steps below are requirements on that workflow.
 - Exactly one vendor order per `client_order_id`. Check in the vendor dashboard.
   (`lookup` throws `order_mismatch` if it finds more than one.)
 - In `stats()`, `pending`, `retrying` and `dead` fall, `stuck` is 0, and every
-  `redriveConflicts` job is accounted for. `oldestPendingSeconds` reads 0 while a
-  vendor pause holds jobs, so it proves nothing alone.
+  `redriveConflicts` job is accounted for. Do not take `oldestPendingSeconds`
+  alone as proof.
 - The private order store shows the vendor order ID, the expected status and no
-  attention flag or `warning`. A completed job row alone is not proof: a deferred
-  job leaves a `completed` row while a new row does the work, submit completes
-  quietly for deleted, unpaid, stale or refused orders, and a completed cancel
-  can hold a refusal.
+  attention flag or `warning`. A completed job row alone is not proof. Check the
+  result of each completed cancel for a refusal.
 - Before printing reopens, every withdrawal, refund, dispute and deletion that
   arrived is in force, with its primary finalization verified, and the required
   ledger checks pass. Every cancellation and vendor deletion is confirmed or
-  still tracked as outstanding. No worker restarts while a queued `print.submit`
-  could still reach the vendor for an order that is held, withdrawn or being
-  deleted.
+  still tracked as outstanding. No worker restarts while any held,
+  withdrawn or deleting order still has a queued or retrying `print.submit`.
 
 Code: `src/print/`, `src/queue/`. Integration: `docs/print/README.md`.
