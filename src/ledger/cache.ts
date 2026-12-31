@@ -33,7 +33,7 @@ export class LedgerCache {
   constructor(private readonly store: ConditionalObjectStore, private readonly witness: WitnessStore,
     private readonly onEvent?: (event: CacheEvent) => void) {}
 
-  private report(event: CacheEvent) {
+  report(event: CacheEvent) {
     // A failed alert must not affect durability or recovery.
     try { void Promise.resolve(this.onEvent?.(event)).catch(() => {}); } catch {}
   }

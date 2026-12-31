@@ -1,0 +1,157 @@
+import { sign, verify, type KeyObject } from "node:crypto";
+import { z } from "zod";
+import { LogAEntrySchema, type LogAEntry } from "../contract/jan-v1-contract.js";
+import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
+import { RecoveryFailClosedError } from "./errors.js";
+import { mapReads } from "./parallel.js";
+import { canonicalJson, sha256Hex, PreconditionFailedError, type ConditionalObjectStore, type PayloadCipher } from "./wal.js";
+
+/** The trust root and ledger identity are provisioned outside both stores. */
+export interface CheckpointKeys {
+  readonly ledgerId: string;
+  readonly publicKey: KeyObject;
+  readonly privateKey?: KeyObject;
+}
+
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const manifest = z.object({
+  format: z.literal("rapt-checkpoint-v1"),
+  ledgerId: z.string().min(1),
+  op_id: z.string().min(1),
+  epoch: z.number().int().safe().nonnegative(),
+  checkpoint_seq: z.number().int().safe().nonnegative(),
+  head: digest,
+  chunks: z.array(digest).min(1),
+  signature: z.string(),
+}).strict();
+
+const positions = z.array(z.tuple([z.string(), z.number().int().safe().positive()]));
+const image = z.object({
+  snapshot: z.record(z.unknown()),
+  operations: z.array(z.string()),
+  open: z.array(LogAEntrySchema),
+  editions: positions,
+  copies: positions,
+}).strict();
+
+export interface Checkpoint {
+  snapshot: SerializedBaselineSnapshot;
+  operations: Set<string>;
+  open: LogAEntry[];
+  editions: Map<string, number>;
+  copies: Map<string, number>;
+  head: string;
+}
+
+const hint = z.object({
+  proposal: z.number().int().positive().safe(),
+  commit: z.number().int().positive().safe(),
+  hash: digest,
+}).strict();
+const hintKey = "checkpoint-index/latest.json";
+const chunkKey = (hash: string) => "checkpoint-segments/" + hash;
+const chunkContext = (op_id: string, epoch: number, index: number) =>
+  ({ op_id, epoch, op_type: "CHECKPOINT_SEGMENT_" + index });
+
+function invalid(): never {
+  throw new RecoveryFailClosedError("Invalid signed checkpoint");
+}
+
+export class Checkpoints {
+  readonly #keys: CheckpointKeys;
+  constructor(private readonly log: ConditionalObjectStore, private readonly cipher: PayloadCipher, keys: CheckpointKeys) {
+    if (!keys.ledgerId.trim() || keys.publicKey.type !== "public" || keys.publicKey.asymmetricKeyType !== "ed25519" ||
+        (keys.privateKey && (keys.privateKey.type !== "private" || keys.privateKey.asymmetricKeyType !== "ed25519"))) invalid();
+    this.#keys = { ...keys };
+  }
+
+  // Register before the irrevocable mutex. A crash between these writes
+  // leaves a harmless candidate. Remove it only after witnessing the decision.
+  async track(id: string) {
+    try { await this.log.putIfAbsent("pending/" + id + ".json", "pending"); }
+    catch (error) { if (!(error instanceof PreconditionFailedError)) throw error; }
+  }
+
+  async retire(id: string) {
+    const key = "pending/" + id + ".json";
+    const marker = await this.log.get(key);
+    if (marker) await this.log.deleteIfMatch(key, marker.etag);
+  }
+
+  async latest() {
+    const obj = await this.log.get(hintKey);
+    if (!obj) return;
+    try { return hint.parse(JSON.parse(obj.body)); } catch { return invalid(); }
+  }
+
+  async publish(proposal: number, commit: LogAEntry) {
+    const body = canonicalJson({ proposal, commit: commit.seq, hash: commit.entry_hash });
+    const old = await this.log.get(hintKey);
+    if (!old) await this.log.putIfAbsent(hintKey, body);
+    else {
+      let previous;
+      try { previous = hint.parse(JSON.parse(old.body)); } catch { /* replace a broken hint */ }
+      if (!previous || previous.commit < commit.seq) await this.log.putIfMatch(hintKey, body, old.etag);
+    }
+  }
+
+  async prepare(snapshot: SerializedBaselineSnapshot, entries: LogAEntry[], op_id: string, epoch: number) {
+    const { privateKey, ledgerId } = this.#keys;
+    if (!privateKey) throw new RecoveryFailClosedError("Checkpoint signing key required");
+    const open = new Map<string, LogAEntry>();
+    const editions = new Map<string, number>();
+    const copies = new Map<string, number>();
+    const operations = new Set<string>();
+    for (const e of entries) {
+      operations.add(e.op_id);
+      if (e.kind === "PROPOSE") open.set(e.op_id, e);
+      if (e.kind === "COMMIT" || e.kind === "ABORT") open.delete(e.op_id);
+      if (e.op_type === "WITHDRAW_EDITION") editions.set(String(e.payload?.edition_id), e.seq);
+      if (e.op_type === "WITHDRAW_COPY") copies.set(String(e.payload?.copy_id), e.seq);
+    }
+    const data = Buffer.from(JSON.stringify({ snapshot, operations: [...operations], open: [...open.values()],
+      editions: [...editions], copies: [...copies] }));
+    const chunks: string[] = [];
+    // Two base64 encodings (binary slice, then AES envelope) still fit below 4 MiB.
+    const size = 2 * 1024 * 1024;
+    for (let i = 0; i < data.length; i += size) {
+      const body = this.cipher.encrypt(JSON.stringify(data.subarray(i, i + size).toString("base64")), chunkContext(op_id, epoch, chunks.length));
+      if (Buffer.byteLength(body) > 4 * 1024 * 1024) invalid();
+      const hash = sha256Hex(body);
+      const key = chunkKey(hash);
+      try { await this.log.putIfAbsent(key, body); } catch (error) {
+        if (!(error instanceof PreconditionFailedError) || (await this.log.get(key))?.body !== body) throw error;
+      }
+      chunks.push(hash);
+    }
+    const fields = { format: "rapt-checkpoint-v1", ledgerId, op_id, epoch,
+      checkpoint_seq: snapshot.checkpoint_seq, head: entries.at(-1)?.entry_hash ?? "0".repeat(64), chunks };
+    const bytes = Buffer.from(canonicalJson(fields));
+    const signature = sign(null, bytes, privateKey);
+    if (!verify(null, bytes, this.#keys.publicKey, signature)) invalid();
+    return { ...fields, signature: signature.toString("base64") };
+  }
+
+  async load(payload: unknown, proposal: LogAEntry, witnessedSeq: number): Promise<Checkpoint> {
+    const parsed = manifest.safeParse(payload);
+    if (!parsed.success) invalid();
+    const { signature, ...fields } = parsed.data;
+    const { op_id, epoch, chunks, head, checkpoint_seq } = fields;
+    if (fields.ledgerId !== this.#keys.ledgerId || op_id !== proposal.op_id || epoch !== proposal.epoch ||
+        checkpoint_seq >= proposal.seq || checkpoint_seq > witnessedSeq ||
+        !verify(null, Buffer.from(canonicalJson(fields)), this.#keys.publicKey, Buffer.from(signature, "base64"))) invalid();
+    const parts = await mapReads(chunks, async (hash, index) => {
+      const obj = await this.log.get(chunkKey(hash));
+      if (!obj || Buffer.byteLength(obj.body) > 4 * 1024 * 1024 || sha256Hex(obj.body) !== hash) invalid();
+      const text = this.cipher.decrypt(obj.body, chunkContext(op_id, epoch, index));
+      try { return Buffer.from(JSON.parse(text) as string, "base64"); } catch { return invalid(); }
+    });
+    try {
+      const restored = image.parse(JSON.parse(Buffer.concat(parts).toString("utf8")));
+      const snapshot = parseBaseline(restored.snapshot, proposal.seq, witnessedSeq);
+      if (snapshot.checkpoint_seq !== checkpoint_seq) invalid();
+      return { snapshot, head, operations: new Set(restored.operations), open: restored.open,
+        editions: new Map(restored.editions), copies: new Map(restored.copies) };
+    } catch { return invalid(); }
+  }
+}
