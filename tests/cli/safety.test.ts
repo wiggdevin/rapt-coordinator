@@ -125,6 +125,7 @@ describe("output", () => {
     expect(report.findings.total).toBe(53);
     expect(report.findings.rows).toHaveLength(50);
     expect(report.summary.join("\n")).toContain("FINDING and 43 more");
+    expect(report.summary.filter((line) => line.startsWith("FINDING "))).toHaveLength(11);
   });
 });
 
@@ -153,6 +154,7 @@ describe("the live target", () => {
     ["with an empty prefix that was not confirmed", { RAPT_OPS_PREFIX_IS_ROOT: "" }, "Set RAPT_STORE_PREFIX"],
     ["with a prefix and the root flag", { RAPT_STORE_PREFIX: "a/" }, "Set RAPT_STORE_PREFIX"],
     ["with a payload key", { WAL_AES_GCM_KEY_HEX: "0".repeat(64) }, "Unset WAL_AES_GCM_KEY_HEX"],
+    ["with a payload key label", { WAL_AES_GCM_KEY_ID: "label" }, "Unset WAL_AES_GCM_KEY_ID"],
     ["with historical keys", { WAL_AES_GCM_HISTORICAL_KEYS_JSON: "{}" }, "Unset WAL_AES_GCM_HISTORICAL_KEYS_JSON"],
     ["with an anchor that is not one", { RAPT_OPS_LEDGER_ANCHOR: "CUSTOMER" }, "RAPT_OPS_LEDGER_ANCHOR takes SEQ:HASH"],
   ])("is refused %s, before any request", async (_name, change, message) => {

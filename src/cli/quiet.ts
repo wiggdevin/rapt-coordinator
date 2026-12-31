@@ -9,5 +9,3 @@ export const stderr = process.stderr.write.bind(process.stderr);
 const nothing = () => true;
 process.stdout.write = nothing;
 process.stderr.write = nothing;
-process.removeAllListeners("warning");
-process.on("warning", () => {});

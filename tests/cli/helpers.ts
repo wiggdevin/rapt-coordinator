@@ -56,9 +56,6 @@ export function workflow(w: World, change: Env = {}): Env {
   } = w.env;
   const first = w.fake.r2.get(targets.RAPT_STORE_PREFIX + entryKey(1));
   return {
-    // Required by the runtime once PR 9 is merged, and already set by its fakes. Ignored before that.
-    WAL_CHECKPOINT_LEDGER_ID: "ledger-id-marker",
-    WAL_CHECKPOINT_PUBLIC_KEY_PEM: CHECKPOINT_PUBLIC_KEY,
     ...targets,
     ...(!targets.RAPT_STORE_PREFIX && { RAPT_OPS_PREFIX_IS_ROOT: "true" }),
     RAPT_OPS_R2_ACCESS_KEY_ID: "log-key-id-marker",

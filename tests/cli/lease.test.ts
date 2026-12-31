@@ -203,6 +203,11 @@ describe("a COMMIT blocks rollback and release", () => {
     await blocked(w, "commit_requires_primary_confirmation");
   });
 
+  it("while the lease is still young", async () => {
+    const w = await held({ acquired_at: minutesAgo(1) }, { op_id: "publish-1", started_at: minutesAgo(1) });
+    await blocked(w, "commit_requires_primary_confirmation");
+  });
+
   it("when it is older than the lease, which is escalated", async () => {
     const w = await held({}, { op_id: "publish-1", started_at: minutesAgo(-1) });
     const report = await blocked(w, "unclear");

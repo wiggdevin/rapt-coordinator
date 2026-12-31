@@ -102,7 +102,7 @@ export async function replay(ctx: Context, out: Collector, walk?: Walk): Promise
     out.data.replay = null;
     if (classify(error).code === "checkpoint_invalid") {
       try {
-        // PR 9 writes these before it commits a signed checkpoint.
+        // The ledger writes these before it commits a signed checkpoint.
         if ((await ctx.logA.list("checkpoint-segments/")).length) {
           out.unknown("replay_signed_checkpoint");
           out.say("replay: not possible here, the ledger has signed checkpoints and this tool takes no key for them");
@@ -266,7 +266,7 @@ function moved(before: string[] | null, after: string[] | null) {
 }
 
 export async function pending(ctx: Context, _options: Options, out: Collector) {
-  // PR 9 writes these before a decision. Their names carry operation IDs.
+  // The ledger writes these before a decision. Their names carry operation IDs.
   const before = await listNames(ctx, "pending/", out);
   const walk = await steady(ctx, out, (attempt) => walkLedger(ctx, attempt));
   const orphaned = !walk.complete ? null : walk.orphans

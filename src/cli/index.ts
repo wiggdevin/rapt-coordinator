@@ -108,8 +108,8 @@ async function checkTarget(context: Context, anchor: Anchor | null, out: Collect
 }
 
 /**
- * PR 9 leaves this object when a check has failed, and refuses to publish until a
- * full audit passes. Before PR 9 it never exists.
+ * The ledger leaves this object when a check has failed, and refuses to publish
+ * until a full audit passes.
  */
 const AUDIT_FENCE_KEY = "audit/fence.json";
 

@@ -95,7 +95,7 @@ describe("work left half done", () => {
     expect(report.data.verdict).toBe("ledger_fail_closed");
   });
 
-  it("counts the markers PR 9 writes", async () => {
+  it("counts the markers the ledger writes", async () => {
     const w = await healthy();
     w.set("pending/publish-1.json", "pending");
     w.set("pending/publish-7.json", "pending");

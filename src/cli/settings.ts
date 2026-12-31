@@ -47,7 +47,7 @@ const CREDENTIALS = [
   "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY",
 ] as const;
 const PAYLOAD_KEYS = ["WAL_AES_GCM_KEY_HEX", "WAL_AES_GCM_KEY_ID", "WAL_AES_GCM_HISTORICAL_KEYS_JSON"] as const;
-// Public values that the runtime requires outside local once PR 9 is merged. Before that they are ignored.
+// Public values that the runtime requires outside local, to know which ledger and whose checkpoints.
 const CHECKPOINT = ["WAL_CHECKPOINT_LEDGER_ID", "WAL_CHECKPOINT_PUBLIC_KEY_PEM"] as const;
 const SIGNING_KEY = "WAL_CHECKPOINT_PRIVATE_KEY_PEM";
 /** Local mode refuses all of these, so a live setting is never half used. */
@@ -82,7 +82,7 @@ function required(env: Env, name: string): string {
 /** The runtime's message, rebuilt from its fixed words and a setting name this file knows. */
 function settingsError(error: unknown, rename: (name: string) => string) {
   const match = error instanceof Error
-    // PR 9 ends a bucket mismatch with the word it found in the name. That part is not repeated.
+    // A bucket mismatch ends with the word the runtime found in the name. That part is not repeated.
     ? /^(Missing|Invalid|Environment mismatch for) ([A-Z0-9_]+(?: and [A-Z0-9_]+)?)(?: contains [a-z]+)?$/
       .exec(error.message) : null;
   const names = match?.[2]!.split(" and ") ?? [];

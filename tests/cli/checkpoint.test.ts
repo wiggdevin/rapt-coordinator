@@ -1,6 +1,6 @@
 /**
- * What the signed checkpoints of PR 9 ask of the CLI: two public settings, the
- * audit fence and a replay it cannot make. Each holds before that PR and after it.
+ * What signed checkpoints ask of the CLI: two public settings, the audit fence
+ * and a replay it cannot make.
  */
 import { describe, expect, it, vi } from "vitest";
 import { run, type CommandName } from "../../src/cli/index.js";
@@ -41,6 +41,15 @@ describe("the checkpoint settings", () => {
       WAL_CHECKPOINT_LEDGER_ID: "ledger-id-marker", WAL_CHECKPOINT_PUBLIC_KEY_PEM: CHECKPOINT_PUBLIC_KEY,
     });
     expect(JSON.stringify(report)).not.toMatch(/ledger-id-marker|PUBLIC KEY/);
+  });
+
+  it("hands the loader each credential under its own name", async () => {
+    const w = await healthy();
+    await run(["ledger", "head"], workflow(w), { ...runtime, fetch: w.fake.fetch });
+    expect(loaded.at(-1)).toMatchObject({
+      R2_ACCESS_KEY_ID: "log-key-id-marker", R2_SECRET_ACCESS_KEY: "log-secret-marker",
+      WITNESS_B_ACCESS_KEY_ID: "witness-key-id-marker", WITNESS_B_SECRET_ACCESS_KEY: "witness-secret-marker",
+    });
   });
 
   it("hands the loader nothing for a variable the workflow left empty", async () => {
