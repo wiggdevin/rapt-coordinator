@@ -68,7 +68,9 @@ body.
 1. The lease from the real store, by `coordinator.readLease()`: `holder_id`,
    `token_id` and, from `intent`: `op_id`, `intent_id`, `action`,
    `prev_deployment_id`, `target_deployment_id`, `prev_last_alias_request`,
-   `expected_epoch`. A `null` from a fresh in-memory store proves nothing.
+   `expected_epoch`. Record `lease_generation` and, for a takeover, the dispatch
+   phase, refusals, epoch sequence, epoch operation ID and shell version.
+   A `null` from a fresh in-memory store proves nothing.
 2. A `reconstruct()` from a fresh reader that succeeds. A signed ledger also
    needs a full `audit()` from a fresh reader. If either fails, go to
    [witness fork or gap](witness-fork-or-gap.md). Finish both, and compare with
@@ -87,8 +89,10 @@ body.
    deployment after `failed` or `skipped`. Confirm the production
    deployment in all three cases.
 
-If these disagree, or delivery cannot be established, keep the locks and escalate
-for human verification. Do not resend, change production by hand or release on
+For an idle takeover, confirm the [recorded dispatch evidence](emergency-rollback.md#compatibility-retry)
+and unchanged baseline in place of a matching rollback job. If the evidence
+disagrees or delivery remains uncertain, keep the locks and escalate for human
+verification. Do not resend, change production by hand or release on
 elapsed time, a missing request, a provider rejection or a storage error.
 
 ### Find your row
@@ -101,11 +105,12 @@ escalate.
 | Matching request still pending | The job is running | Wait, read again. Elapsed time settles nothing. |
 | `COMMIT` decision, primary not activated | Published in the ledger only | [Complete it](#a-commit-the-primary-has-not-activated) before any rollback or release. |
 | `COMMIT` witnessed, primary activated, production on the target | Published. Only the release was lost | If the release is good, no takeover, which would roll it back: only the [release](#manual-release-last-resort). If it is bad, do not release: keep the lease for [emergency rollback](emergency-rollback.md). |
-| A rollback that succeeded but kept its lease | Only the release was lost | No second takeover. Only the [release](#manual-release-last-resort). |
+| A rollback that succeeded but kept its lease | Production is on the target | If it remains compatible, only the [release](#manual-release-last-resort) is left. If a reinstated edition needs a newer shell, keep the lease for a [compatible takeover](emergency-rollback.md#compatibility-retry). |
 | Matching promote succeeded, no `COMMIT` | An unpublished shell is live | The takeover in [emergency rollback](emergency-rollback.md). If the publication failed with `Stale epoch`, do not run it: keep frozen and escalate. |
 | Matching promote failed or was skipped, production still on `prev_deployment_id`, no `COMMIT` | Nothing changed in production | Seal and verify the `ABORT`, then the [release](#manual-release-last-resort). |
 | Matching rollback failed or was skipped | The takeover did not roll back | The [emergency rollback](emergency-rollback.md) takeover again, once production is confirmed unchanged. |
-| No matching request: never accepted, repeated 409, rejected, crash before the call, or a reversion inside the publication | The intent cannot be settled | **Do not clear this yourself.** Keep the locks. Human verification. No resend and no release. |
+| Takeover at `EPOCH_WITNESSED` or `REJECTED` with only definite 401, 403 or 409 refusals | No send is outstanding. Pointers may have reverted. | Keep the lease. Verify the witnessed epoch and baseline, then use [compatibility retry](emergency-rollback.md#compatibility-retry) for a signed compatible replacement. |
+| No matching request and no proof of an idle takeover | The intent cannot be settled | **Do not clear this yourself.** Keep the locks. Human verification. No resend and no release. |
 
 A takeover (`recoverOrEmergencyRollback`) is a production rollback. Never run
 one only to clear a lease.
@@ -190,9 +195,9 @@ intent) stay held until the last step.
 
 Before reinstating a withdrawn edition, confirm that no shell lease is held
 and that the live shell meets or exceeds the edition's minimum shell version.
-In the same rollback call, the coordinator checks all active editions' minimum
-versions again after the epoch is witnessed and before it reverts pointers or
-changes the shell.
+The coordinator checks active minimums before pointer reversion and every
+rollback send. A compatibility refusal keeps the lease for a compatible
+target. Never withdraw an edition to finish a takeover.
 
 A later publication needs a **new** `opId` and `intentId`. Never reuse an
 aborted `opId`.

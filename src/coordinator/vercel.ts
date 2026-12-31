@@ -1,4 +1,7 @@
-import { EmergencyRollbackAuthorizationSchema, type EmergencyRollbackAuthorization } from "./emergency.js";
+import {
+  EmergencyRollbackAuthorizationSchema, type EmergencyRollbackAuthorization,
+  TakeoverTargetAuthorizationSchema, type TakeoverTargetAuthorization,
+} from "./emergency.js";
 import {
   ApprovalEnvelope,
   ApprovalEnvelopeSchema,
@@ -244,6 +247,8 @@ type Recovery = {
   retryBackoffMs?: number;
 };
 
+type TakeoverRecovery = Recovery & { targetAuthorization?: TakeoverTargetAuthorization };
+
 function tokenLabel(id: string, token: string) {
   return id === token ? "unlabelled" : id;
 }
@@ -265,6 +270,7 @@ function checkRollbackMinimums(
 }
 
 interface CoordinatorOptions {
+  verifyTakeoverTargetAuthorization?: (authorization: Readonly<TakeoverTargetAuthorization>) => Promise<boolean>;
   verifyEmergencyAuthorization?: (authorization: Readonly<EmergencyRollbackAuthorization>) => Promise<boolean>;
 }
 
@@ -660,12 +666,45 @@ export class SerializedShellCoordinator {
     return { status: "cancelled" as const, opId: intent.op_id };
   }
 
-  private async resumeTakeover(existing: Held, params: Recovery) {
-    const { intent, dispatch } = existing.lease;
+  private async resumeTakeover(existing: Held, params: TakeoverRecovery) {
+    const { intent, dispatch, lease_generation } = existing.lease;
     if (dispatch?.context.kind !== "takeover" || !dispatch.epoch_seq ||
-        intent.target_deployment_id !== params.rollbackTargetDeploymentId ||
-        dispatch.context.shell_version !== params.rollbackTargetShellVersion) {
-      throw new SettlementFreezeError("Rollback intent changed. Lease retained.");
+        dispatch.refusals.some(code => code !== 401 && code !== 403 && code !== 409)) {
+      throw new SettlementFreezeError("Rollback dispatch uncertain. Lease retained.");
+    }
+
+    const changed = intent.target_deployment_id !== params.rollbackTargetDeploymentId;
+    if (!changed && dispatch.context.shell_version !== params.rollbackTargetShellVersion) {
+      throw new SettlementFreezeError("Rollback version changed. Lease retained.");
+    }
+    let candidate = existing;
+    let expires = Infinity;
+    if (changed || intent.intent_id.startsWith("retarget-") || params.targetAuthorization !== undefined) {
+      const parsed = TakeoverTargetAuthorizationSchema.safeParse(params.targetAuthorization);
+      if (!parsed.success) throw new SettlementFreezeError("Signed takeover target required. Lease retained.");
+      const auth = Object.freeze(parsed.data);
+      expires = Date.parse(auth.expires_at);
+      if (auth.project_id !== this.projectId || auth.intent_id !== intent.intent_id ||
+          auth.expected_epoch !== intent.expected_epoch || auth.lease_generation !== lease_generation + 1 ||
+          auth.source_deployment_id !== intent.prev_deployment_id ||
+          auth.target_deployment_id !== params.rollbackTargetDeploymentId ||
+          auth.target_shell_version !== params.rollbackTargetShellVersion ||
+          auth.primary_available !== params.primaryDbRecovered || (auth.primary_available && !params.primary) ||
+          !(expires > this.now().getTime()) || await this.options.verifyTakeoverTargetAuthorization?.(auth) !== true) {
+        throw new SettlementFreezeError("Takeover target authorization rejected. Lease retained.");
+      }
+      // One claim fences prior senders and binds the choice to the existing witnessed epoch.
+      candidate = {
+        etag: existing.etag,
+        lease: {
+          ...existing.lease,
+          intent: {
+            ...intent, intent_id: `retarget-${sha256Hex(canonicalJson(auth))}`,
+            target_deployment_id: auth.target_deployment_id, started_at: this.now().toISOString(),
+          },
+          dispatch: { ...dispatch, context: { ...dispatch.context, shell_version: auth.target_shell_version } },
+        },
+      };
     }
     const state = await this.ledger.reconstruct();
     if (state.epoch !== intent.expected_epoch || state.witnessedSeq < dispatch.epoch_seq ||
@@ -680,9 +719,12 @@ export class SerializedShellCoordinator {
         throw new SettlementFreezeError("Rollback baseline changed. Lease retained.");
       }
       await this.assertCurrentLease(etag);
+      if (expires <= this.now().getTime()) {
+        throw new SettlementFreezeError("Takeover target authorization expired. Lease retained.");
+      }
     };
     await check(existing.etag);
-    const held = await this.journal.claim(existing, {
+    const held = await this.journal.claim(candidate, {
       holderId: params.newHolderId, tokenId: tokenLabel(params.newTokenId, params.newToken),
     });
     return this.finishRollback(params, held, intent.expected_epoch, dispatch.context.source_op_id, check);
@@ -691,13 +733,14 @@ export class SerializedShellCoordinator {
   /**
    * Global §2.2 + §2.4 Takeover & Primary-DB-Down Emergency Rollback Gate.
    */
-  async recoverOrEmergencyRollback(params: Recovery): Promise<
+  async recoverOrEmergencyRollback(params: TakeoverRecovery): Promise<
     | { status: "cancelled"; opId: string }
     | { status: "blocked_pending_primary_activation"; opId: string; drivenCommits: string[] }
     | { status: "released_unsent" | "released_refused"; opId: string }
     | { status: "rolled_back"; opId: string; newEpoch: number; productionDeploymentId: string; pointersPending?: true }
   > {
-    if (params.primaryDbRecovered) {
+    params = { ...params, activeEditionMinShellVersions: [...params.activeEditionMinShellVersions] };
+    if (params.primaryDbRecovered && params.targetAuthorization === undefined) {
       await this.journal.reconcilePointers(params.primary);
     }
     const existing = await this.readLease();
@@ -708,14 +751,17 @@ export class SerializedShellCoordinator {
     const { lease, etag } = existing;
     const { intent } = lease;
 
-    if (lease.dispatch?.context.kind === "publication" &&
-        ["PREPARED", "REJECTED", "CANCELLING"].includes(lease.dispatch.phase)) {
-      return this.cancelUnsentPublication(existing, params);
-    }
-
     if (lease.dispatch?.context.kind === "takeover" &&
         (lease.dispatch.phase === "EPOCH_WITNESSED" || lease.dispatch.phase === "REJECTED")) {
       return this.resumeTakeover(existing, params);
+    }
+    if (params.targetAuthorization !== undefined) {
+      throw new SettlementFreezeError("No idle takeover for this authorization. Lease retained.");
+    }
+
+    if (lease.dispatch?.context.kind === "publication" &&
+        ["PREPARED", "REJECTED", "CANCELLING"].includes(lease.dispatch.phase)) {
+      return this.cancelUnsentPublication(existing, params);
     }
 
     // A fresh authorization must bind the next generation and the epoch actually recorded.
@@ -953,11 +999,10 @@ export class SerializedShellCoordinator {
 
       // Step 7: Revalidate before changing pointers, then again before every POST.
       const checkBeforeMutation = async () => {
-        if (dispatch?.context.kind === "emergency") {
-          checkRollbackMinimums(
-            params.rollbackTargetShellVersion, await this.ledger.reconstruct(), params.activeEditionMinShellVersions, "emergency",
-          );
-        }
+        checkRollbackMinimums(
+          params.rollbackTargetShellVersion, await this.ledger.reconstruct(), params.activeEditionMinShellVersions,
+          dispatch?.context.kind === "emergency" ? "emergency" : "takeover",
+        );
         await check(held.etag);
       };
       await checkBeforeMutation();
@@ -979,7 +1024,7 @@ export class SerializedShellCoordinator {
 
       // Step 8: Only a definite conflict permits a new dispatch attempt.
       await this.executeProviderMutationWith409Backoff({
-        action: "ROLLBACK", targetDeploymentId: params.rollbackTargetDeploymentId,
+        action: "ROLLBACK", targetDeploymentId: intent.target_deployment_id,
         token: params.newToken, retryBackoffMs: params.retryBackoffMs,
         beforeSend: async () => {
           await checkBeforeMutation();
