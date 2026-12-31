@@ -6,7 +6,7 @@ import { emptyPrefix, transport, removed, resetResponse } from "./stores.js";
 
 export const isolationName = "drill-09-agent-isolation-negative";
 const env = process.env;
-type Store = keyof typeof removed;
+type Store = keyof typeof buckets;
 const buckets = {
   logA: "R2_BUCKET_WAL", witnessB: "WITNESS_B_BUCKET", media: "R2_BUCKET_MEDIA", edgeStorage: "R2_BUCKET_EDGE",
 } as const;
