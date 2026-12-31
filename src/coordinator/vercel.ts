@@ -329,11 +329,13 @@ export class SerializedShellCoordinator {
     targetDeploymentId: string;
     token: string;
     maxRetries?: number;
+    beforeSend?: () => Promise<void>;
     retryBackoffMs?: number;
   }): Promise<void> {
     const maxRetries = params.maxRetries ?? 5;
     const retryBackoffMs = params.retryBackoffMs ?? 250;
     for (let i = 0; i < maxRetries; i++) {
+      if (params.beforeSend) await params.beforeSend();
       const res =
         params.action === "PROMOTE"
           ? await this.vercel.promote(this.projectId, params.targetDeploymentId, params.token)
@@ -454,6 +456,7 @@ export class SerializedShellCoordinator {
       };
       await this.executeProviderMutationWith409Backoff({
         action: "ROLLBACK",
+        beforeSend: () => this.assertCurrentLease(etag),
         targetDeploymentId: intent.prev_deployment_id,
         token: params.token,
         retryBackoffMs: params.retryBackoffMs,
@@ -506,6 +509,7 @@ export class SerializedShellCoordinator {
       };
       await this.executeProviderMutationWith409Backoff({
         action: "ROLLBACK",
+        beforeSend: () => this.assertCurrentLease(etag),
         targetDeploymentId: intent.prev_deployment_id,
         token: params.token,
         retryBackoffMs: params.retryBackoffMs,
@@ -773,6 +777,7 @@ export class SerializedShellCoordinator {
     // Step 8: Execute Vercel Instant Rollback (POST /v1) with 409 backoff + positive settlement check
     await this.executeProviderMutationWith409Backoff({
       action: "ROLLBACK",
+      beforeSend: () => this.assertCurrentLease(updatedStored.etag),
       targetDeploymentId: params.rollbackTargetDeploymentId,
       token: params.newToken,
       retryBackoffMs: params.retryBackoffMs,
