@@ -107,6 +107,16 @@ jobs:
           WITNESS_B_ENDPOINT: ${{ secrets.WITNESS_B_ENDPOINT }}
           WITNESS_B_BUCKET: ${{ secrets.WITNESS_B_BUCKET }}
           WITNESS_B_REGION: ${{ secrets.WITNESS_B_REGION }}
+          AGENT_R2_ACCESS_KEY_ID: ${{ secrets.AGENT_R2_ACCESS_KEY_ID }}
+          AGENT_R2_SECRET_ACCESS_KEY: ${{ secrets.AGENT_R2_SECRET_ACCESS_KEY }}
+          AGENT_R2_BUCKET: ${{ secrets.AGENT_R2_BUCKET }}
+          AGENT_WITNESS_B_ACCESS_KEY_ID: ${{ secrets.AGENT_WITNESS_B_ACCESS_KEY_ID }}
+          AGENT_WITNESS_B_SECRET_ACCESS_KEY: ${{ secrets.AGENT_WITNESS_B_SECRET_ACCESS_KEY }}
+          AGENT_WITNESS_B_BUCKET: ${{ secrets.AGENT_WITNESS_B_BUCKET }}
+          AGENT_VERCEL_TOKEN: ${{ secrets.AGENT_VERCEL_TOKEN }}
+          AGENT_VERCEL_PROJECT_ID: ${{ secrets.AGENT_VERCEL_PROJECT_ID }}
+          R2_BUCKET_MEDIA: ${{ secrets.R2_BUCKET_MEDIA }}
+          R2_BUCKET_EDGE: ${{ secrets.R2_BUCKET_EDGE }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
           VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
           VERCEL_PRODUCTION_PROJECT_ID: ${{ secrets.VERCEL_PRODUCTION_PROJECT_ID }}
