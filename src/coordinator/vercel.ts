@@ -554,7 +554,7 @@ export class SerializedShellCoordinator {
     const { intent } = lease;
 
     // Step 1: Positively settle prior provider intent before mutating anything
-    await this.waitForPositiveSettlement({
+    const priorSettlement = await this.waitForPositiveSettlement({
       intent,
       token: params.newToken,
       pollIntervalMs: params.pollIntervalMs,
@@ -620,6 +620,20 @@ export class SerializedShellCoordinator {
           `Target shell ${params.rollbackTargetShellVersion} is older than required min_shell_version ${minVer}`,
         );
       }
+    }
+
+    // The prior owner may have lost the POST response or stopped before release.
+    // Only a correlated successful rollback can finish the original lease here.
+    if (intent.action === "ROLLBACK" && priorSettlement.outcome === "succeeded" &&
+        intent.target_deployment_id === params.rollbackTargetDeploymentId) {
+      if (state.epoch < intent.expected_epoch || state.witnessedSeq !== state.logASeq) {
+        throw new SettlementFreezeError("Rollback epoch not witnessed. Lease retained.");
+      }
+      await this.journal.release(existing);
+      return {
+        status: "rolled_back", opId: intent.op_id, newEpoch: intent.expected_epoch,
+        productionDeploymentId: intent.target_deployment_id,
+      };
     }
 
     // Step 5: If no decision exists yet, seal ABORT with ref_seq (if PROPOSE exists) OR ref_intent_id (pre-PROPOSE!)

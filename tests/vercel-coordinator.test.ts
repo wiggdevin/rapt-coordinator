@@ -587,7 +587,7 @@ function publication() {
     rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
     activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
   });
-  return { fake, witnessB, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+  return { fake, logA, witnessB, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
 }
 
 it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
@@ -1192,4 +1192,46 @@ describe("conditional shell dispatch journal", () => {
     await expect(journal.advance(held, "CANCELLING")).rejects.toBeInstanceOf(StorageUnavailableError);
     expect((await journal.read())?.lease.lease_generation).toBe(2);
   });
+});
+
+it("finishes a takeover after the rollback POST without sending a second POST", async () => {
+  const { provider, recover, coord, ledger, logA, primary } = await heldMutation("PROMOTE");
+  const send = provider.rollback.bind(provider);
+  vi.spyOn(provider, "rollback").mockImplementationOnce(async (...args) => {
+    await send(...args);
+    throw new Error("lost rollback response");
+  });
+  await expect(recover(primary)).rejects.toThrow("lost rollback response");
+  const held = await coord.readLease();
+  expect(held?.lease.intent.action).toBe("ROLLBACK");
+  const before = await ledger.reconstruct();
+  const pointers = vi.spyOn(primary, "revertEditionPointersBeforeShellRollback");
+  const takeover = () => new SerializedShellCoordinator("fixture", provider, logA, ledger).recoverOrEmergencyRollback({
+    newHolderId: "successor", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
+    rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: true, primary, activeEditionMinShellVersions: [],
+    pollIntervalMs: 0, retryBackoffMs: 0,
+  });
+  // The production pointer moves before the alias finishes switching.
+  expect(provider.productionDeploymentId).toBe("dpl-A");
+  provider.lastAliasRequest!.jobStatus = "pending";
+  await expect(takeover()).rejects.toBeInstanceOf(SettlementFreezeError);
+  expect(await coord.readLease()).toEqual(held);
+  provider.lastAliasRequest!.jobStatus = "succeeded";
+  const result = await takeover();
+  expect(provider.rollbackCalls).toEqual(["dpl-A"]);
+  expect(result).toMatchObject({ status: "rolled_back", newEpoch: 2, productionDeploymentId: "dpl-A" });
+  expect(pointers).not.toHaveBeenCalled();
+  expect((await ledger.reconstruct()).logASeq).toBe(before.logASeq);
+  expect(await coord.readLease()).toBeNull();
+});
+
+it("retains a successful rollback without a witnessed epoch and never replays its POST", async () => {
+  const { coord, provider } = await heldMutation("ROLLBACK");
+  const held = await coord.readLease();
+  await expect(coord.recoverOrEmergencyRollback({
+    newHolderId: "successor", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-B",
+    rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: false, activeEditionMinShellVersions: [], pollIntervalMs: 0,
+  })).rejects.toThrow(/epoch not witnessed/);
+  expect(await coord.readLease()).toEqual(held);
+  expect(provider.rollbackCalls).toEqual([]);
 });
