@@ -371,9 +371,17 @@ it("shares an audit fence across existing and new instances but allows withdrawa
   fake.unavailable = true;
   expect((await ledger.recordRestriction({ ...restrict, op_id: "safe" })).witnessed).toBe(false);
   fake.unavailable = false;
+  const cold = open();
+  const range = vi.spyOn(cold.witnessB, "getHistoryFrom");
+  const history = vi.spyOn(cold.witnessB, "getHistory");
+  const online = await cold.ledger.recordRestriction({ ...restrict, op_id: "fenced-online" });
+  expect(online.witnessed).toBe(false);
+  expect(online.entry.seq).toBe(6);
+  expect(range).not.toHaveBeenCalled();
+  expect(history).not.toHaveBeenCalled();
   fake.versions.shift();
   await ledger.audit();
-  expect((await sibling.reconstruct()).logASeq).toBe(5);
+  expect((await sibling.reconstruct()).logASeq).toBe(6);
 });
 
 it("checks the fence before ABORT, direct decision, grant and witness writes (M16)", async () => {
@@ -844,3 +852,20 @@ it.each([StorageAuthError, StorageResponseError, UnsupportedConditionalError, St
     }
     expect(events).toEqual([]);
   });
+
+it("checks the recorded hash of a warm pre-boundary point lookup", async () => {
+  const { ledger, fake, open } = setup();
+  const { entry } = await ledger.proposeGrant(grant);
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "cp1");
+  const warm = open().ledger;
+  await warm.reconstruct();
+  // The replacement decodes on its own, but differs from the signed index.
+  const { entry_hash, ...fields } = { ...entry, ts: new Date(0).toISOString() };
+  fake.r2.set("run/" + entryKey(entry.seq), {
+    body: canonicalJson({ ...fields, entry_hash: sha256Hex(canonicalJson(fields)) }), etag: '"changed"',
+  });
+  await expect(warm.findProposalForOp(grant.op_id)).rejects.toThrow(/Checkpoint operation mismatch/);
+  await expect(warm.commitGrant({ op_id: grant.op_id, epoch: 1, ref_seq: entry.seq })).rejects.toThrow(/Checkpoint operation mismatch/);
+  expect(await warm.getDecision(grant.op_id)).toBeNull();
+});
