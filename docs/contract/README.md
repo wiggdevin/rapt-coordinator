@@ -271,7 +271,7 @@ Runtime
 - `PublicationRejectedError`, `ReconcileBusyError`, `RecoveryFailClosedError`
 - `RevokedTokenError`, `SHELL_LEASE_KEY`, `SerializedShellCoordinator`
 - `SettlementFreezeError`, `StorageAuthError`, `StorageResponseError`
-- `StorageSizeError`, `StorageUnavailableError`, `TwoPhaseLedger`
+- `StorageSizeError`, `StorageUnavailableError`, `SupersededByEpochError`, `TwoPhaseLedger`
 - `UnsupportedConditionalError`, `VERCEL_STALE_JOB_MS`, `WitnessForkError`
 - `WitnessReadError`, `WitnessRegressionError`
 - `canonicalJson`, `checkSize`, `compareSemver`
