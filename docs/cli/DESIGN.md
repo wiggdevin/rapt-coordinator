@@ -1,10 +1,10 @@
 # Operator CLI design (`rapt-ops`)
 
 A read-only command-line tool for incidents. "PR 5" and similar mean pull
-requests in this repository. Written against `main` `ef5476e`, which has PR 4,
-PR 5 and PR 6. PR 8 (`c68e703`) and PR 9 (`53e8829`) are unmerged. Everything
-here that depends on PR 9 is provisional and is checked again when it merges.
-The runbooks named below arrive with PR 8, in `docs/runbooks/`.
+requests in this repository. Written against `main` `2e1e823`, which has PR 4,
+PR 5, PR 6 and PR 9. What depends on PR 9 was checked again after it merged.
+PR 8 (`c68e703`) is unmerged, and the runbooks named below arrive with it, in
+`docs/runbooks/`.
 
 ## Where it runs
 
@@ -21,17 +21,25 @@ library plus a `bin` that runs in two places only:
 The library and the `bin` enforce this before either store client is built.
 
 - Local mode takes its own `RAPT_OPS_LOCAL_*` settings. It refuses to start if
-  any live setting is present. The endpoint must be a literal loopback address,
-  and redirects are not followed. It also refuses `NODE_USE_ENV_PROXY` and
+  any live setting is present, empty or not. The endpoint must be written as
+  `127.0.0.1` or `[::1]`, with no path, and not port 443 over plain HTTP.
+  Redirects are not followed. It also refuses `NODE_USE_ENV_PROXY` and
   `--use-env-proxy`, which would send loopback requests through a proxy.
+  `HTTP_PROXY` and the like are not refused: without that flag Node ignores them.
+  Bucket names must not name a live environment.
 - `staging` and `production` are refused unless `GITHUB_ACTIONS` is `true` and
   `GITHUB_EVENT_NAME` is `workflow_dispatch`. Anyone can set those in a shell,
   so this is a check against mistakes, not proof of where the CLI runs. The
   boundary is that the keys exist only in the protected environments.
+- In every mode, `NODE_DEBUG`, `NODE_DEBUG_NATIVE` and
+  `NODE_TLS_REJECT_UNAUTHORIZED=0` are refused. Node writes their output itself.
 
 The library also exports `inspect`, which runs a command over stores the caller
-has built, as the tests do with the fakes. It builds no client, reads no settings
-or keys and applies no target policy.
+has built, as the tests do with the fakes. It is for tests. It builds no client
+and reads no settings or keys, so it cannot check a target. It therefore refuses
+`production`, and `--replay` with `staging`. Its command, environment and options
+are held to the same forms as arguments, and its report to the same closed
+shapes.
 
 This repository is public, so **treat every byte of output as public**.
 
@@ -108,10 +116,9 @@ The target comes from the environment. There is no flag for it.
 | `RAPT_OPS_LEDGER_ANCHOR` | A head recorded earlier, `SEQ:HASH` |
 | `WAL_CHECKPOINT_LEDGER_ID`, `WAL_CHECKPOINT_PUBLIC_KEY_PEM` | The runtime's ledger ID and public checkpoint key |
 
-The last two are public values. PR 9 makes `readStorageConfig()` require them
-outside `local`, so once it merges no command starts without them. Before that
-they are ignored. The CLI passes them on and never prints them.
-`WAL_CHECKPOINT_PRIVATE_KEY_PEM`, the signing key, is refused.
+The last two are public values, and `readStorageConfig()` requires them outside
+`local`, so no live command starts without them. The CLI passes them on and never
+prints them. `WAL_CHECKPOINT_PRIVATE_KEY_PEM`, the signing key, is refused.
 
 The CLI builds a fresh settings object from these names and nothing else, and
 maps the four `RAPT_OPS_*` credentials to the names `readStorageConfig()` reads,
@@ -138,8 +145,13 @@ the CLI reads the entry at the anchor's `SEQ` and compares its hash.
   all-clear.
 
 Set it from the `record` line of `ledger head`, taken from a run you trust, and
-refresh it after releases. A copy of the ledger made after the anchor looks the
-same.
+refresh it after releases.
+
+**What this does not prove.** The settings are well formed, the bucket names
+match the environment and the log holds the recorded head. None of that shows
+that the account, the endpoint and the two buckets are the approved ones: a copy
+of the ledger made after the anchor looks the same. Independent verification of
+both destinations needs trusted values from outside the CLI. It is not built.
 
 ### `local`
 
@@ -160,11 +172,18 @@ setting. A local store is read with the
 One JSON object on stdout, on every exit path. It has `tool`, `command`,
 `environment`, `status`, `exit_code`, `data`, `findings`, `unknowns`,
 `unchecked` and `summary`. The `summary` is a few short lines for a person, also
-written to stderr. It is inside the JSON so the evidence scan covers it.
+written to stderr. It is inside the JSON so the evidence scan covers it. Its
+second line, on every report whatever the command or status, is "This run does
+not clear anyone to reconcile or to write."
+
+The executable writes one report and nothing else. Before anything else runs it
+takes both output streams, so warnings and stray log lines are dropped. A stray
+error gives a fixed `internal_error` report, one that comes after the report adds
+nothing, and the process exits once the report is written.
 
 | Exit | `status` | Meaning |
 | --- | --- | --- |
-| 0 | `ok` | Every check ran and found nothing. |
+| 0 | `ok` | Every check ran and found nothing. It permits no write. |
 | 1 | `finding` | Something a person should look at, including every integrity failure. |
 | 2 | `unknown` | Something could not be checked. |
 | 64 | `usage` | Wrong usage or settings. |
@@ -183,10 +202,17 @@ Every value in the output is one of these, and nothing else:
 
 - a fixed word from the source tree: command, environment, status, finding,
   unknown, verdict, action, entry kind, operation type, decision and state
-- a safe integer or a boolean
+- a count or a boolean. A sequence, generation or epoch is printed only when it
+  is in range. A sequence number from a key or a decision object is believed only
+  up to 1,000 past what was counted: a key above that is a stray object, and the
+  number is not printed
 - a timestamp, parsed and written again in one form, between 2000 and 2100.
   Anything else prints as `null`
 - an entry hash that was recomputed and matched the witness, in `record` only
+
+Each command's `data` has a fixed set of fields and shapes, checked before the
+report is made. A value outside it withholds everything that was read
+(`report_withheld`).
 
 So the CLI never serializes an input, a stored object, an exception, a provider
 response or an ETag. In particular it never prints:
@@ -201,11 +227,11 @@ response or an ETag. In particular it never prints:
   operator compares the IDs with the lease privately
 - payloads, settings, bucket names, prefixes, error messages, rejected arguments
   or the value given to `--expect`. An unknown command or option gets the usage
-  text, with nothing echoed. `--from` and `--to` appear only as the bounds of a
-  range that holds something, as safe integers
+  text, with nothing echoed, and so does an option given twice. `--from` and
+  `--to` are never repeated: `range` is the lowest and highest sequence that was
+  checked, or `null`
 
-A stray error outside a command prints a fixed `internal_error` report. Entries
-are named by sequence number. Every list stops at 50 rows and gives the total.
+Entries are named by sequence number. Every list stops at 50 rows and gives the total.
 
 ## The checks
 
@@ -248,25 +274,39 @@ and reads again, so a write in progress is not flagged. What is still there is
 printed with a note that a slower write can look like this.
 
 **Two listings are not one snapshot.** When the second look differs from the
-first (the witness or the log grew), the command waits and checks once more. A
-second check that read everything replaces the first, except that a read that
-failed and damage already seen still stand: only work in progress (an
-unwitnessed entry, an orphaned decision) can go away. A second check that did
-not read everything cannot take back what the first one found, and no list from
-the first is then shown as complete. If the records still move, the result is
-`unknown` (`changed_during_check`), and `freeze explain` says `unclear`. A write
-can still land between any two reads.
+first (the witness or the log grew, or an entry has arrived for a decision), the
+command waits and checks once more. What the first look saw is kept:
 
-`--from` and `--to` limit the entry checks. A range run still needs entry 1 and
-the entry below the range, and reports a gap without them. Duplicates, orphans
+- **Shrinking, replacement and disappearance.** Every entry, decision object and
+  witness record that was seen must be seen again, unchanged. One that is gone or
+  different is damage (`log_entry_changed`, `decision_changed`,
+  `witness_record_changed`), and no list is then shown as complete. The same
+  holds between the two witness reads and the two log listings inside one look.
+  Nothing in the ledger deletes entries or decisions.
+- **A `COMMIT` that was seen stays binding** until that same operation's `COMMIT`
+  is seen both sequenced and witnessed. A later inventory never erases it, however
+  complete it is.
+- **A failed read and damage stay** in the result, also when the second look
+  reads everything and finds neither. Only work in progress (an unwitnessed
+  entry, an orphaned decision) can go away.
+- A second look that did not read everything cannot take back what the first one
+  found, and no list from the first is then shown as complete.
+- If the records still move, the result is `unknown` (`changed_during_check`),
+  and `freeze explain` does not give a verdict to act on.
+
+The `pending/` and `checkpoints/` listings and both locks are also read twice,
+before and after the walk, and a difference is reported the same way. A write can
+still land between any two reads.
+
+`--from` and `--to` limit the entry checks. A range run still reads and checks
+entry 1 and the entry below the range, and reports a gap without them. Duplicates, orphans
 and everything else outside the range are then listed as unchecked. A range that
 checks no entry is `unknown`.
 
-**The audit fence.** PR 9 leaves `audit/fence.json` when a check has failed, and
-publishes nothing until a full `audit()` passes. Every command reads it before it
-runs and reports `audit_fence_present`, so `freeze explain` says
-`ledger_fail_closed`. A fence that cannot be read is `unknown`. Before PR 9 the
-object never exists.
+**The audit fence.** The ledger leaves `audit/fence.json` when a check has
+failed, and publishes nothing until a full `audit()` passes. Every command reads
+it before it runs and reports `audit_fence_present`, so `freeze explain` says
+`ledger_fail_closed`. A fence that cannot be read is `unknown`.
 
 A replay of a ledger with signed checkpoints cannot load them, because the CLI
 takes no checkpoint key for it. That is `unknown` (`replay_signed_checkpoint`),
@@ -276,9 +316,18 @@ runtime.
 
 `--replay` (local only) then runs `TwoPhaseLedger.reconstruct()` on the same
 read-only wrappers. It adds decryption, payload contents and baselines, and
-prints counts only. A write that lands between its own reads can fail it on a
-healthy ledger, so a failure is reported only if a second try, five seconds
-later, fails too.
+prints counts only.
+
+One failure is tried again, five seconds later. The replay reads the witness
+before it lists the log, so a baseline written in between points past the head it
+holds, and `reconstruct()` answers "Invalid baseline checkpoint"
+(`checkpoint_invalid`). Every other failure stays in the result at once: a read
+that failed after the client's own retries, a refused key, damage.
+
+What a replay saw of work on its way binds the answer as much as the walk does. A
+`COMMIT` it reports as pending that the walk did not see is a finding
+(`commit_pending`). Heads or counts that differ from the walk's make
+`freeze explain` say `unclear`.
 
 A pass does not show who wrote an entry. After a leaked key, compare with your
 own record.
@@ -306,17 +355,21 @@ One run, both stores, every retry, second look and replay pass together:
 | `GET` attempts, listing pages included | 100,000 |
 | Listing pages | 2,000 |
 | Response bytes | 512 MiB |
-| Requests in flight | 16 |
-| Time from the first request | 15 minutes |
+| Requests in flight, each until its body has been read or dropped | 16 |
+| Time, one deadline for the whole run | 15 minutes |
 
-When one runs out no new request starts, the report carries
+The deadline is counted from when the stores are built to the end of the last
+response body, waits between reads included. When it passes, what is in flight is
+cut off and the run does not answer `ok`. Nothing is still running when the report
+is made. When a limit runs out no new request starts, the report carries
 `read_budget_requests`, `_pages`, `_bytes` or `_time` as an unknown, and findings
 already made stand. A list that was not completed is `null`, never a partial list shown
 as complete. The limits are tested with each one set low, at every request count
 on a small ledger, and against a ledger of several hundred entries.
 
 The witness costs one `GET` per record, so the request limit is what a very long
-ledger reaches first. PR 9 (provisional) bounds that cost.
+ledger reaches first. The runtime's signed checkpoints bound that cost for the
+runtime, not for this CLI, which takes no checkpoint key.
 
 ## Each command
 
@@ -325,7 +378,8 @@ entry, entry 1 and the entry at the witness sequence. It prints both heads, how
 far apart they are, and a `record` line, `SEQ:HASH`, only when the entry at the
 witness head was read, recomputes and matches the witness. `--expect` takes a
 saved `record` line and fails unless the log still has that hash there and the
-witness is not older. That is check 1 of "Before you reconcile" in
+witness has a record at that sequence with the same hash, which is a little more
+than the runbook asks. That is check 1 of "Before you reconcile" in
 `witness-fork-or-gap.md`. It checks only those entries, and says so.
 
 **`ledger verify`** prints the range (`null` when it holds nothing), the log and
@@ -337,25 +391,30 @@ decision object if there is one. An open proposal is normal during a
 publication, so it is not a finding.
 
 **`ledger pending`** lists orphaned decisions (value, `ref_seq`, time), entries
-that are not witnessed, and counts `pending/` markers without naming them. PR 9
-writes the markers (provisional). A marker is a candidate, not proof of a
-pending decision.
+that are not witnessed, and counts `pending/` markers without naming them. A
+marker is a candidate, not proof of a pending decision. With an entry or a
+decision object lost, unusable or unread, the lists are `null`.
 
 **`ledger checkpoint`** reports witnessed metadata only: the latest committed
 `BASELINE_CHECKPOINT`'s proposal and commit sequences, its commit time and the
 entries since. For each cache bundle under `checkpoints/` it checks that the
 sequence and hash in the file name match a `COMMIT` of a baseline in the log.
 **What a baseline covers and what a bundle contains are inside encrypted bytes,
-and are listed as unchecked.** If a bundle's entry was not read, the count of
-inconsistent bundles is `null`, not zero. The bundles are listed before the
-walk, so one written during the run is not taken for a lost one.
+and are listed as unchecked.** If a bundle could not be compared (its entry or
+proposal unread, or a check of it failed), the count of inconsistent bundles is
+`null`, not zero. A baseline whose proposal or witness could not be checked makes
+the baselines `null`. The bundles are listed before the walk, so one written
+during the run is not taken for a lost one. They are listed again after it, and a
+difference is `changed_during_check`.
 
 **`lease show`** reports each lock as `absent`, `released`, `held`, `malformed`
 or `unread`. For a held shell lease: generation, acquired and expiry times, age,
 action, whether it is a takeover, `expected_epoch`, `started_at` and whether a
 previous alias request was recorded. It always adds that expiry is not enforced,
 so waiting does not free the lease. A held or malformed shell lease is a finding,
-and so is a reconcile lock that is malformed or held and unexpired. It does not
+and so is a reconcile lock that is malformed or held and unexpired. A reconcile
+lock whose generation cannot be raised is malformed, since it cannot be taken
+over. A time outside 2000 to 2100 gives no age. It does not
 walk the ledger, so it works when the witness does not. It reads entry 1, so an
 empty target is not reported as "no lease". Only the anchor catches another
 ledger.
@@ -363,31 +422,42 @@ ledger.
 ## `freeze explain`
 
 It reads both locks and walks the ledger. Then, for the operation the lease
-names (and for a takeover also the operation it took over), it reads the
-decision object again, and reads the locks again.
+names, it reads the decision object again, and reads the locks again.
 
-**Any recorded `COMMIT` blocks rollback and lease release.** It looks in the
-operation's decision object, its sequenced decision and every orphaned or
-unwitnessed `COMMIT` in the ledger. No `COMMIT` is ever set aside because of its
-time, and a waiting `COMMIT` counts whether or not a lease is held: a hand
-rollback needs no lease. The first row that fits wins:
+**A takeover** names the operation it took over behind `rb-op-`, and can be taken
+over in turn. An operation may also have been named that way to begin with, so
+every step down to the bare name is checked: `rb-op-rb-op-X`, `rb-op-X` and `X`.
+They appear as `operation`, `earlier_takeovers` and `original_operation`. The bare
+prefix is `malformed_lease`. A chain of more than 32 steps is `unclear`.
+
+**Any recorded `COMMIT` blocks rollback and lease release.** It looks in each of
+those operations' decision object and sequenced decision, at every orphaned or
+unwitnessed `COMMIT` in the ledger, at what either look of the walk saw and at
+what a replay reports. No `COMMIT` is ever set aside because of its time, and a
+waiting `COMMIT` counts whether or not a lease is held: a hand rollback needs no
+lease.
+
+The verdict is decided last, when nothing is left to read, so that a failure
+anywhere in the run is known. The first row that fits wins:
 
 | Verdict | When | Says |
 | --- | --- | --- |
-| `ledger_fail_closed` | Damage, or `--expect` fails. Unwitnessed entries and orphans are not damage | `witness-fork-or-gap.md`. Do not reconcile, take over, roll back or release. |
-| `unclear` | The lease, a decision, the log or the witness changed during the run; the operation's records disagree; or its decision is older than the lease | Do not roll back or release. Run again, then escalate. |
-| `commit_pending_witness` | Any `COMMIT` in the ledger is unsequenced or unwitnessed, or the operation's own has no witnessed entry although every place was read | Do not roll back or release. "Before you reconcile" in `witness-fork-or-gap.md`. |
+| `ledger_fail_closed` | Damage, something seen and then gone or changed, or `--expect` fails. Unwitnessed entries and orphans are not damage | `witness-fork-or-gap.md`. Do not reconcile, take over, roll back or release. |
+| `check_failed` | A read or a step failed or did not happen: an unverified target, a refused write, a spent budget, an unreadable object, a replay that could not run | No answer. Do not roll back or release on this result. |
+| `unclear` | A lock, a decision, the log or the witness changed during the run; a replay disagrees with the walk; the operation's records disagree; or its decision is older than the lease | Do not roll back or release. Run again, then escalate. |
+| `commit_pending_witness` | Any `COMMIT` seen in the run is not both sequenced and witnessed | Do not roll back or release. "Before you reconcile" in `witness-fork-or-gap.md`. |
+| `malformed_lease` | The lease's operation ID is the bare prefix | Do not edit it. Escalate. |
 | `commit_requires_primary_confirmation` | The operation's `COMMIT` is witnessed | Do not roll back or release until the primary pointer and the approval are confirmed. `stuck-shell-lease.md`. |
-| no verdict | Something could not be read or checked, including an unverified target | Do not roll back or release on this result. The lock facts, and the `COMMIT` warning if one was seen. |
 | `malformed_lease` | The shell lease does not parse | Do not edit it. Escalate. |
 | `no_lease` | No shell lease is held | That alone never shows a publication is safe to undo. Lists what is waiting to be reconciled. |
+| `unclear` | The lease's time cannot be read, or is more than a minute in the future | Escalate. |
 | `wait` | Acquired under 3 minutes ago | The publisher may still be working. Run again. |
 | `check_console` | Any other held lease, and every place a `COMMIT` could be was read | The request to look for, then the rows below. |
 
-Under any other verdict, a `COMMIT` that was seen still gets a line saying not
-to roll back or release, also when the walk could not say which entry it belongs
-to, and for a `COMMIT` entry the witness is not known to hold.
-`waiting.commits` is `null` unless both lists behind it are complete.
+Only `check_console` carries `next`. Under any other verdict, a `COMMIT` that was
+seen still gets a line saying not to roll back or release, also when the walk
+could not say which entry it belongs to. `waiting.commits` is `null` unless both
+lists behind it are complete.
 
 **The CLI cannot prove that the primary database activated the pointer, or what
 Vercel did.** It says so for every held lease, also after a passing replay.
@@ -427,8 +497,11 @@ rollback from the target to the previous deployment:
 
 A decision older than `started_at` means the operation ID may have been used
 before. That is a conflict to escalate, never a reason to ignore the decision.
-The decision object's `decided_at` says when it was made; the entry's time counts
-only when there is no object.
+This is the only comparison of times that is left. The first review had one that
+set a decision aside, and it is gone; this one can only make the answer more
+cautious, as the ruling's "conflicting identity or chronology requires
+escalation" asks. The decision object's `decided_at` says when it was made; the
+entry's time counts only when there is no object.
 
 It always lists what it did not check: the holder process, its token, the
 primary database, Vercel and, without a passing replay, payloads and baselines.
@@ -446,11 +519,11 @@ must do.
 
 | The runbooks ask | This version |
 | --- | --- |
-| A protected environment, read-only keys, no writes | Met. |
-| Verify the ledger and both destinations | The settings are checked and the anchor checks Log A. Witness B is checked against the log, so an empty or foreign one shows as findings. `lease show` does not read it. |
-| Any failed witness read fails the inspection | Met, also when a later read in the same run works. |
+| A protected environment, read-only keys, no writes | The CLI attempts no write. The environment, its rules and the keys are planned and not verified. |
+| Verify the ledger and both destinations | **Partly.** The settings are checked and the anchor checks Log A. Witness B is checked against the log, so an empty or foreign one shows as findings. That both are the approved destinations is not verified. `lease show` does not read Witness B. |
+| Any failed witness read fails the inspection | Met, also when a later read in the same run works, and in a replay. |
 | `reconstruct()` with the production cipher | **Not met.** The Lead ruled that this version never holds the payload key. |
-| A full `audit()` of a signed ledger, after PR 9 | Not in this version. |
+| A full `audit()` of a signed ledger | Not in this version. |
 | Report a lock only after validating it | Met. |
 | Report both heights, pending commits and orphaned decisions | Met from the entries and decision objects, without replay. |
 | Compare each withdrawal and deletion | **Not met.** It needs payloads. |
@@ -478,7 +551,10 @@ Until then the CLI refuses the setting and the option.
 
 ## The workflow file
 
-The file is the Lead's. It needs this shape:
+The file is the Lead's and does not exist yet. Everything in this section is a
+requirement on it, not a control that has been built or checked: the protected
+environments, their reviewers and branch rules, the read-only keys and their
+provider permissions, and the evidence scan of this output. It needs this shape:
 
 ```yaml
 name: Operator CLI
@@ -588,11 +664,12 @@ Rules for it:
 src/cli/bin.ts        the executable
 src/cli/index.ts      the library entry
 src/cli/*.ts          settings, budget, guards, walk, report, commands
-tests/cli/*.test.ts   in-memory fakes only
+tests/cli/*.test.ts   in-memory fakes, and a loopback server for the executable
 ```
 
 Tests run each command through the real storage adapters over a fake `fetch`, on
-healthy and damaged ledgers. They assert only `GET` requests and unchanged
+healthy and damaged ledgers. The tests of the executable start it as a process
+against an HTTP server on the loopback address. They assert only `GET` requests and unchanged
 objects and versions; put markers in identifiers, deployment fields, timestamps,
 settings, arguments and provider responses and require that none reaches the
 output; run the executable itself; and cover each way a `COMMIT` can exist, every
@@ -605,7 +682,8 @@ budget limit and another ledger behind a wrong setting.
 | The workflow file above | Lead | The CLI runs only locally. |
 | `bin` and a `./cli` export in `package.json` | Lead | Run `node dist/cli/bin.js`. |
 | The prefix and anchor variables in both environments | Lead | Live runs are refused without a prefix, and unverified without an anchor. |
-| The checkpoint ledger ID and public key variables in both environments | Lead | Once PR 9 merges, no live command starts without them. |
+| The checkpoint ledger ID and public key variables in both environments | Lead | No live command starts without them. |
+| Trusted values for the two destinations, to compare the settings with | Lead | The account, endpoint and buckets are not independently verified. |
 | Read-only keys in both environments | Owner | The workflow cannot run. |
 
 ## Later
@@ -614,7 +692,7 @@ budget limit and another ledger behind a wrong setting.
   timeouts. It must not call `PostgresPrintQueue.open`, which writes. It needs a
   database role with `SELECT` only in the same environments, which the Lead has
   not ruled on.
-- After PR 9 (provisional): range reads for `ledger head`. Loading a signed
+- Range reads for `ledger head`. Loading a signed
   checkpoint needs the payload cipher as well as the public key and ledger ID
   (never the signing key), so in `staging` and `production` that waits for the
   live replay review, and before it `ledger checkpoint` can add only unencrypted
