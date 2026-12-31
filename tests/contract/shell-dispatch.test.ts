@@ -21,12 +21,21 @@ it("preserves legacy leases without inventing proof of non-dispatch", () => {
 });
 
 it("rejects inconsistent phases and unsanitized dispatch records", () => {
+  const valid = { ...prepared, phase: "REJECTED", refusals: Array(16).fill(422) };
+  expect(ExternalShellLeaseSchema.safeParse({ ...lease, dispatch: valid }).success).toBe(true);
   for (const change of [
+    { refusals: [409] }, { ...valid, refusals: Array(17).fill(422) }, { epoch_seq: 1 },
+    { settlement: { outcome: "failed", productionDeploymentId: "old" } },
     { phase: "UNKNOWN" }, { phase: "REJECTED" }, { phase: "REJECTED", refusals: [500] },
     { phase: "EPOCH_PENDING" }, { phase: "EPOCH_WITNESSED" }, { phase: "SETTLED" },
     { phase: "SETTLED", settlement: { outcome: "succeeded", productionDeploymentId: "other" } },
     { context: { kind: "reversion", source_op_id: "other" } }, { response: "unexpected" },
   ]) {
     expect(ExternalShellLeaseSchema.safeParse({ ...lease, dispatch: { ...prepared, ...change } }).success).toBe(false);
+  }
+  const rollback = { ...lease, intent: { ...intent, action: "ROLLBACK" } };
+  const reversion = { ...prepared, context: { kind: "reversion", source_op_id: "op" } };
+  for (const dispatch of [prepared, { ...reversion, phase: "CANCELLING" }]) {
+    expect(ExternalShellLeaseSchema.safeParse({ ...rollback, dispatch }).success).toBe(false);
   }
 });

@@ -1,6 +1,4 @@
-import {
-  ExternalShellLeaseSchema, type ExternalShellLease, type ShellMutationIntent,
-} from "../contract/jan-v1-contract.js";
+import { ExternalShellLeaseSchema, type ExternalShellLease, type ShellMutationIntent } from "../contract/jan-v1-contract.js";
 import { writeLease, releasedGeneration, releaseLease } from "../ledger/lease.js";
 import { PreconditionFailedError, type ConditionalObjectStore, type StoredObject } from "../ledger/wal.js";
 
@@ -18,8 +16,7 @@ const successors: Record<Phase, Phase[]> = {
   DISPATCHING: ["REJECTED", "ACCEPTED", "SETTLED"],
   REJECTED: ["DISPATCHING", "CANCELLING"],
   ACCEPTED: ["SETTLED"],
-  SETTLED: [],
-  CANCELLING: [],
+  SETTLED: [], CANCELLING: [],
 };
 
 /** Each ETag identifies one generation, phase and random write nonce. Never refresh it on conflict. */
@@ -51,7 +48,8 @@ export class ShellJournal {
   }
 
   private async save(value: ExternalShellLease, etag?: string): Promise<Held> {
-    const lease = ExternalShellLeaseSchema.parse(value);
+    const { data: lease } = ExternalShellLeaseSchema.safeParse(value);
+    if (!lease) throw new PreconditionFailedError("Invalid lease or dispatch evidence");
     const stored = await writeLease(this.store, SHELL_LEASE_KEY, lease, etag);
     return { lease, etag: stored.etag };
   }
@@ -69,9 +67,8 @@ export class ShellJournal {
   }
 
   acquire(slot: Vacancy, owner: Owner, intent: ShellMutationIntent, context?: Dispatch["context"]) {
-    return this.save({
-      ...this.owner(owner, slot.generation), intent, dispatch: context && this.prepared(context),
-    }, slot.etag);
+    const dispatch = context && this.prepared(context);
+    return this.save({ ...this.owner(owner, slot.generation), intent, dispatch }, slot.etag);
   }
 
   claim(held: Held, owner: Owner) {
@@ -79,6 +76,9 @@ export class ShellJournal {
   }
 
   rollback(held: Held, intent: ShellMutationIntent, context: Dispatch["context"], owner?: Owner) {
+    if (intent.action !== "ROLLBACK" || context.kind === "publication") {
+      throw new PreconditionFailedError("Rollback intent and context required");
+    }
     if (held.lease.dispatch && held.lease.dispatch.phase !== "SETTLED") {
       throw new PreconditionFailedError("Previous request not settled");
     }
@@ -94,9 +94,12 @@ export class ShellJournal {
         (current.phase === "PREPARED" && phase === "DISPATCHING" && "epoch_op_id" in current.context)) {
       throw new PreconditionFailedError("Invalid dispatch transition");
     }
-    return this.save({
-      ...held.lease, dispatch: { ...current, phase, ...evidence },
-    }, held.etag);
+    const dispatch = { ...current, ...evidence, phase };
+    if ((current.epoch_seq !== undefined && dispatch.epoch_seq !== current.epoch_seq) ||
+        current.refusals.some((code, i) => dispatch.refusals?.[i] !== code)) {
+      throw new PreconditionFailedError("Cannot rewrite dispatch evidence");
+    }
+    return this.save({ ...held.lease, dispatch }, held.etag);
   }
 
   release(held: Held) {

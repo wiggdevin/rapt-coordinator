@@ -7,6 +7,8 @@ import { Payload } from "./validation.js";
  */
 
 /**
+ * Next minor — ExternalShellLease gains optional dispatch context, phase and evidence.
+ * Current coordinators do not start journals yet.
  * 1.1.0 — provisional Prodigi quote items, nested warnings, shipment data, dates and pagination.
  * 1.0.0 — stable core contracts and a separate provisional provider subpath.
  */
@@ -160,11 +162,9 @@ export const ShellMutationIntentSchema = z.object({
 });
 export type ShellMutationIntent = z.infer<typeof ShellMutationIntentSchema>;
 
-const rollbackEpoch = {
-  epoch_op_id: NonEmptyString,
-  shell_version: NonEmptyString,
-  source_op_id: NonEmptyString,
-};
+const rollbackEpoch = { epoch_op_id: NonEmptyString, shell_version: NonEmptyString, source_op_id: NonEmptyString };
+// Reject unknown keys and phases. Ship all readers for a new minor version
+// before any writer uses a new journal field or phase.
 const DispatchSchema = z.object({
   project_id: NonEmptyString,
   context: z.discriminatedUnion("kind", [
@@ -178,7 +178,7 @@ const DispatchSchema = z.object({
   phase: z.enum(["PREPARED", "EPOCH_PENDING", "EPOCH_WITNESSED", "DISPATCHING",
     "REJECTED", "ACCEPTED", "SETTLED", "CANCELLING"]),
   epoch_seq: z.number().int().safe().positive().optional(),
-  refusals: z.array(z.union([z.literal(409), z.literal(401), z.literal(403)])),
+  refusals: z.array(z.union([z.literal(409), z.literal(401), z.literal(403), z.literal(422)])).max(16),
   settlement: z.object({
     outcome: z.enum(["succeeded", "failed", "skipped"]),
     productionDeploymentId: NonEmptyString.nullable(),
@@ -192,7 +192,7 @@ export const ExternalShellLeaseSchema = z.object({
   acquired_at: Timestamp,
   expires_at: Timestamp,
   intent: ShellMutationIntentSchema,
-  // Missing on legacy leases. Only a correlated settlement can resolve those.
+  // All current leases omit dispatch. Its absence cannot prove a request was unsent.
   dispatch: DispatchSchema.optional(),
 }).refine(({ dispatch: d, intent }) => {
   if (!d) return true;
@@ -202,6 +202,7 @@ export const ExternalShellLeaseSchema = z.object({
   if ((d.phase === "EPOCH_PENDING" || d.phase === "EPOCH_WITNESSED") && !("epoch_op_id" in d.context)) return false;
   const witnessed = "epoch_op_id" in d.context && d.phase !== "PREPARED" && d.phase !== "EPOCH_PENDING";
   if (witnessed !== !!d.epoch_seq) return false;
+  if (d.refusals.length && ["PREPARED", "EPOCH_PENDING", "EPOCH_WITNESSED"].includes(d.phase)) return false;
   if (d.phase === "REJECTED" && !d.refusals.length) return false;
   if ((d.phase === "SETTLED") !== !!d.settlement) return false;
   return d.settlement?.outcome !== "succeeded" || d.settlement.productionDeploymentId === intent.target_deployment_id;

@@ -1,7 +1,7 @@
 import { ShellJournal } from "../src/coordinator/dispatch.js";
 import { PlaintextTestCipher } from "./storage/plaintext.js";
 import { createStoresFromEnv } from "../src/config/index.js";
-import { releaseLease } from "../src/ledger/lease.js";
+import { releaseLease, writeLease } from "../src/ledger/lease.js";
 import { fakeStores, runtime } from "./storage/fakes.js";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -1126,7 +1126,7 @@ describe("takeover epoch and lease order", () => {
 });
 
 describe("conditional shell dispatch journal", () => {
-  async function fixture() {
+  function fixture() {
     const store = new InMemoryObjectStore();
     const journal = new ShellJournal(store, "project", () => new Date());
     const intent = {
@@ -1142,45 +1142,50 @@ describe("conditional shell dispatch journal", () => {
   }
 
   it("recovers lost acknowledgements by exact readback on every lease write", async () => {
-    const { store, journal, start, owner, intent } = await fixture();
+    const { store, journal, start, owner, intent } = fixture();
     const create = store.putIfAbsent.bind(store);
     const update = store.putIfMatch.bind(store);
     store.putIfAbsent = async (...args) => { await create(...args); throw new StorageUnavailableError(); };
     store.putIfMatch = async (...args) => { await update(...args); throw new StorageUnavailableError(); };
-    const initial = await start();
-    const sending = await journal.advance(initial, "DISPATCHING");
+    const success = (productionDeploymentId: string) => ({ settlement: { outcome: "succeeded" as const, productionDeploymentId } });
+    const sending = await journal.advance(await start(), "DISPATCHING");
     const refused = await journal.advance(sending, "REJECTED", { refusals: [409] });
+    expect(() => journal.advance(refused, "DISPATCHING", { refusals: [] })).toThrow(PreconditionFailedError);
     const claimed = await journal.claim(refused, { ...owner, holderId: "operator" });
     expect(claimed.lease.lease_generation).toBe(2);
     await expect(journal.advance(refused, "DISPATCHING")).rejects.toBeInstanceOf(PreconditionFailedError);
     const accepted = await journal.advance(await journal.advance(claimed, "DISPATCHING"), "ACCEPTED");
-    const settled = await journal.advance(accepted, "SETTLED", {
-      settlement: { outcome: "succeeded", productionDeploymentId: "after" },
-    });
+    const settled = await journal.advance(accepted, "SETTLED", success("after"));
+    expect(() => journal.rollback(settled, intent, { kind: "publication", approval_hash: sha256Hex("approval") }))
+      .toThrow(PreconditionFailedError);
     const rollback = await journal.rollback(settled, {
       ...intent, action: "ROLLBACK", target_deployment_id: "before", prev_deployment_id: "after", expected_epoch: 2,
     }, { kind: "takeover", source_op_id: "op", shell_version: "1.0.0", epoch_op_id: "epoch" }, owner);
     expect(() => journal.advance(rollback, "DISPATCHING")).toThrow(PreconditionFailedError);
     const pending = await journal.advance(rollback, "EPOCH_PENDING");
     const witnessed = await journal.advance(pending, "EPOCH_WITNESSED", { epoch_seq: 2 });
+    expect(() => journal.advance(witnessed, "DISPATCHING", { epoch_seq: 3 })).toThrow(PreconditionFailedError);
     const dispatched = await journal.advance(witnessed, "DISPATCHING");
-    const terminal = await journal.advance(dispatched, "SETTLED", {
-      settlement: { outcome: "succeeded", productionDeploymentId: "before" },
-    });
+    const terminal = await journal.advance(dispatched, "SETTLED", success("before"));
     await journal.release(terminal);
     expect(await journal.read()).toBeNull();
   });
 
   it("retains uncertain leases and refuses cancellation after dispatch", async () => {
-    const { start, journal } = await fixture();
+    const { start, journal, store, intent } = fixture();
     const sending = await journal.advance(await start(), "DISPATCHING");
+    await expect(new ShellJournal(store, "other", () => new Date()).read()).rejects.toBeInstanceOf(PreconditionFailedError);
+    expect(() => journal.advance(sending, "DISPATCHING")).toThrow(PreconditionFailedError);
+    expect(() => journal.rollback(sending, { ...intent, action: "ROLLBACK" },
+      { kind: "reversion", source_op_id: "op" })).toThrow(PreconditionFailedError);
+    await expect(journal.advance(sending, "REJECTED")).rejects.toBeInstanceOf(PreconditionFailedError);
     expect(() => journal.advance(sending, "CANCELLING")).toThrow(PreconditionFailedError);
     expect(() => journal.release(sending)).toThrow(PreconditionFailedError);
     expect(await journal.read()).toEqual(sending);
   });
 
   it("does not treat another writer's successor as proof of a lost write", async () => {
-    const { start, journal, store, owner } = await fixture();
+    const { start, journal, store, owner } = fixture();
     const held = await start();
     const update = store.putIfMatch.bind(store);
     store.putIfMatch = async (...args) => {
@@ -1194,44 +1199,60 @@ describe("conditional shell dispatch journal", () => {
   });
 });
 
-it("finishes a takeover after the rollback POST without sending a second POST", async () => {
+const successor = (target: string, primary?: PrimaryPublicationAdapter) => ({
+  newHolderId: "successor", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: target,
+  rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: !!primary, primary, activeEditionMinShellVersions: [],
+  pollIntervalMs: 0, retryBackoffMs: 0,
+});
+
+it.each([undefined, "DISPATCHING", "ACCEPTED"])("finishes a rollback without a second POST (%s)", async phase => {
   const { provider, recover, coord, ledger, logA, primary } = await heldMutation("PROMOTE");
   const send = provider.rollback.bind(provider);
   vi.spyOn(provider, "rollback").mockImplementationOnce(async (...args) => {
     await send(...args);
     throw new Error("lost rollback response");
   });
-  await expect(recover(primary)).rejects.toThrow("lost rollback response");
+  await expect(recover(undefined, false)).rejects.toThrow("lost rollback response");
+  const before = await ledger.reconstruct();
+  if (phase) {
+    const first = (await coord.readLease())!;
+    await writeLease(logA, SHELL_LEASE_KEY, { ...first.lease, dispatch: {
+      project_id: "fixture", context: { kind: "takeover", source_op_id: "held-op", epoch_op_id: "epoch", shell_version: "1.0.0" },
+      phase, epoch_seq: before.witnessedSeq, refusals: [],
+    } }, first.etag);
+  }
   const held = await coord.readLease();
   expect(held?.lease.intent.action).toBe("ROLLBACK");
-  const before = await ledger.reconstruct();
-  const pointers = vi.spyOn(primary, "revertEditionPointersBeforeShellRollback");
-  const takeover = () => new SerializedShellCoordinator("fixture", provider, logA, ledger).recoverOrEmergencyRollback({
-    newHolderId: "successor", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
-    rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: true, primary, activeEditionMinShellVersions: [],
-    pollIntervalMs: 0, retryBackoffMs: 0,
+  const pointers = vi.spyOn(primary, "revertEditionPointersBeforeShellRollback").mockImplementation(async () => {
+    expect((await coord.readLease())!.lease.dispatch?.phase).toBe(phase && "SETTLED");
   });
+  const takeover = () => new SerializedShellCoordinator("fixture", provider, logA, ledger)
+    .recoverOrEmergencyRollback(successor("dpl-A", primary));
   // The production pointer moves before the alias finishes switching.
   expect(provider.productionDeploymentId).toBe("dpl-A");
   provider.lastAliasRequest!.jobStatus = "pending";
   await expect(takeover()).rejects.toBeInstanceOf(SettlementFreezeError);
   expect(await coord.readLease()).toEqual(held);
   provider.lastAliasRequest!.jobStatus = "succeeded";
-  const result = await takeover();
+  await expect(takeover()).resolves.toMatchObject({ status: "rolled_back", newEpoch: 2, productionDeploymentId: "dpl-A" });
   expect(provider.rollbackCalls).toEqual(["dpl-A"]);
-  expect(result).toMatchObject({ status: "rolled_back", newEpoch: 2, productionDeploymentId: "dpl-A" });
-  expect(pointers).not.toHaveBeenCalled();
+  expect(pointers).toHaveBeenCalledExactlyOnceWith(2);
   expect((await ledger.reconstruct()).logASeq).toBe(before.logASeq);
   expect(await coord.readLease()).toBeNull();
 });
 
-it("retains a successful rollback without a witnessed epoch and never replays its POST", async () => {
-  const { coord, provider } = await heldMutation("ROLLBACK");
+it.each(["outcome", "target", "height", "epoch"])("checks rollback %s before finishing", async fault => {
+  const { coord, provider, ledger } = await heldMutation("ROLLBACK");
   const held = await coord.readLease();
-  await expect(coord.recoverOrEmergencyRollback({
-    newHolderId: "successor", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-B",
-    rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: false, activeEditionMinShellVersions: [], pollIntervalMs: 0,
-  })).rejects.toThrow(/epoch not witnessed/);
+  const state = await ledger.reconstruct();
+  vi.spyOn(ledger, "reconstruct").mockResolvedValue({ ...state, epoch: fault === "epoch" ? 0 : 1,
+    logASeq: fault === "height" ? 1 : 0 });
+  if (fault === "outcome") provider.lastAliasRequest!.jobStatus = "failed";
+  const abort = vi.spyOn(ledger, "tryAbortGrant").mockRejectedValue(new Error("new takeover"));
+  const retry = fault === "outcome" || fault === "target";
+  await expect(coord.recoverOrEmergencyRollback(successor(fault === "target" ? "dpl-C" : "dpl-B")))
+    .rejects.toThrow(retry ? /new takeover/ : /epoch not witnessed/);
+  expect(abort).toHaveBeenCalledTimes(retry ? 1 : 0);
   expect(await coord.readLease()).toEqual(held);
   expect(provider.rollbackCalls).toEqual([]);
 });

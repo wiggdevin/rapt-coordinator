@@ -629,7 +629,15 @@ export class SerializedShellCoordinator {
       if (state.epoch < intent.expected_epoch || state.witnessedSeq !== state.logASeq) {
         throw new SettlementFreezeError("Rollback epoch not witnessed. Lease retained.");
       }
-      await this.journal.release(existing);
+      const phase = lease.dispatch?.phase;
+      const terminal = phase && phase !== "SETTLED"
+        ? await this.journal.advance(existing, "SETTLED", {
+          settlement: { outcome: priorSettlement.outcome, productionDeploymentId: priorSettlement.productionDeploymentId },
+        }) : existing;
+      if (params.primaryDbRecovered && params.primary) {
+        await params.primary.revertEditionPointersBeforeShellRollback(intent.expected_epoch);
+      }
+      await this.journal.release(terminal);
       return {
         status: "rolled_back", opId: intent.op_id, newEpoch: intent.expected_epoch,
         productionDeploymentId: intent.target_deployment_id,
