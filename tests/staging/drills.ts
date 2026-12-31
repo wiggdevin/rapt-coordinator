@@ -1,0 +1,106 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { AuditFencedError } from "../../src/ledger/audit-fence.js";
+import { entryKey, toWitness } from "../../src/ledger/protocol.js";
+import { decisionKey } from "../../src/ledger/wal.js";
+import { open, requests, type Fault } from "./stores.js";
+
+const takeover = "drill-02-wal-takeover-crash";
+const aborted = "drill-06-aborted-reinstatement";
+const truncated = "drill-07-truncated-log-fail-closed";
+const withdraw = { epoch: 1, op_id: "withdraw", op_type: "WITHDRAW_COPY" as const, payload: { copy_id: "copy" } };
+const grant = { epoch: 1, op_id: "restore", op_type: "REINSTATE_COPY" as const, payload: withdraw.payload };
+const ref = { epoch: 1, op_id: grant.op_id, ref_seq: 2 };
+
+async function prepare(drill: string, fault?: Fault) {
+  const { ledger } = open(drill, fault);
+  assert((await ledger.recordRestriction(withdraw)).witnessed);
+  assert.equal((await ledger.proposeGrant(grant)).entry.seq, ref.ref_seq);
+  return ledger;
+}
+
+export async function writer() {
+  const ledger = await prepare(takeover, {
+    provider: "logA", method: "PUT", key: decisionKey(ref.op_id), action: "stop-after",
+  });
+  await ledger.commitGrant(ref);
+  throw new Error("Writer missed the crash point");
+}
+
+async function verifyHead(drill: string, seq: number, kind: string) {
+  const { logA, witnessB } = open(drill);
+  const entry = JSON.parse((await logA.get(entryKey(seq)))!.body);
+  assert.equal(entry.kind, kind);
+  assert.equal(entry.seq, seq);
+  assert.deepEqual(await witnessB.getHead(), toWitness(entry));
+  assert.equal((await logA.list("log/seq-")).length, seq);
+  return entry;
+}
+
+// A durable decision loses its ACK and writer. A fresh coordinator must
+// finish the grant exactly once, including after another cold restart.
+async function recover() {
+  const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, "writer"], {
+    stdio: ["ignore", "pipe", "ignore"], timeout: 180_000, killSignal: "SIGKILL",
+  });
+  let valid = true;
+  child.stdout.on("data", (chunk: Buffer) => {
+    for (const code of chunk) {
+      if (code === 65) requests.logA++;
+      else if (code === 66) requests.witnessB++;
+      else valid = false;
+    }
+  });
+  const [code] = await once(child, "close");
+  assert(valid && code === 86);
+  await verifyHead(takeover, 2, "PROPOSE");
+  const { ledger } = open(takeover);
+  assert.equal((await ledger.getDecision(grant.op_id))?.record.decision, "COMMIT");
+  assert((await ledger.reconstruct()).withdrawnCopies.has("copy"));
+  assert.deepEqual((await ledger.reconcilePendingDecisions(2)).drivenCommits, [grant.op_id]);
+  assert.deepEqual((await open(takeover).ledger.reconcilePendingDecisions(2)).drivenCommits, []);
+  assert.equal((await verifyHead(takeover, 3, "COMMIT")).op_id, grant.op_id);
+  assert(!(await open(takeover).ledger.audit()).withdrawnCopies.has("copy"));
+  return { decision_recovered_once: true, commit_witnessed: true };
+}
+
+// Lose the first successful witness PUT response for the ABORT. Later
+// witness advancement must never make that reinstatement effective.
+async function reinstate() {
+  const fault: Fault = {
+    provider: "witnessB", method: "PUT", key: "witness/00000000000000000003.json", action: "drop",
+  };
+  const ledger = await prepare(aborted, fault);
+  await ledger.abortGrant(ref);
+  assert(fault.fired);
+  assert.equal((await verifyHead(aborted, 3, "ABORT")).op_id, grant.op_id);
+  const later = { ...withdraw, op_id: "later", payload: { copy_id: "other" } };
+  assert((await open(aborted).ledger.recordRestriction(later)).witnessed);
+  await verifyHead(aborted, 4, "RESTRICT");
+  const cold = open(aborted).ledger;
+  assert.equal((await cold.getDecision(grant.op_id))?.record.decision, "ABORT");
+  assert((await cold.audit()).withdrawnCopies.has("copy"));
+  return { abort_retained: true, withdrawn_after_witness_advance: true };
+}
+
+// Remove a witnessed tail. Both reconstruction and a new grant must fail
+// for the specific integrity violation, even with both providers online.
+async function truncate() {
+  const { ledger, logA } = open(truncated);
+  assert((await ledger.recordRestriction(withdraw)).witnessed);
+  const tail = await verifyHead(truncated, 1, "RESTRICT");
+  const key = entryKey(1);
+  await logA.deleteIfMatch(key, (await logA.get(key))!.etag);
+  const cold = open(truncated);
+  assert.equal(await cold.logA.get(key), null);
+  assert.deepEqual(await cold.witnessB.getHead(), toWitness(tail));
+  await assert.rejects(cold.ledger.reconstruct(), /Log A truncated behind Witness B/);
+  assert(await cold.logA.get("audit/fence.json"));
+  await assert.rejects(open(truncated).ledger.proposeGrant(grant), AuditFencedError);
+  assert.deepEqual(await cold.logA.list("log/seq-"), []);
+  assert.equal(await cold.logA.get(decisionKey(grant.op_id)), null);
+  return { witness_ahead: true, recovery_blocked: true, grant_blocked: true };
+}
+
+export const drills = { [takeover]: recover, [aborted]: reinstate, [truncated]: truncate };

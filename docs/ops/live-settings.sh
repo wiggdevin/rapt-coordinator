@@ -1,4 +1,4 @@
-# Sourced by the guard, live test and artifact scan steps only.
+# Sourced by the guard, provider drills, live test and artifact scan steps only.
 settings_dir="${RUNNER_TEMP:?}/drill-settings"
 if [[ $1 == create ]]; then
   umask 077
