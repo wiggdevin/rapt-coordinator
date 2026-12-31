@@ -11,7 +11,7 @@ const Metadata = boundedRecord(z.string().max(500), 50);
 const PaymentIntent = z.union([Id, z.object({ object: z.literal("payment_intent"), id: Id })]).nullable();
 const Charge = z.union([Id, z.object({ object: z.literal("charge"), id: Id })]);
 
-/** unverified-live (provisional) */
+/** @provisional unverified-live */
 export const StripeCheckoutSessionSchema = z.object({
   object: z.literal("checkout.session"),
   id: Id,
@@ -26,7 +26,7 @@ export const StripeCheckoutSessionSchema = z.object({
 });
 export type StripeCheckoutSession = z.infer<typeof StripeCheckoutSessionSchema>;
 
-/** unverified-live (provisional) */
+/** @provisional unverified-live */
 export const StripeChargeSchema = z.object({
   object: z.literal("charge"),
   id: Id,
@@ -39,7 +39,7 @@ export const StripeChargeSchema = z.object({
 });
 export type StripeCharge = z.infer<typeof StripeChargeSchema>;
 
-/** unverified-live (provisional) */
+/** @provisional unverified-live */
 export const StripeDisputeSchema = z.object({
   object: z.literal("dispute"),
   id: Id,
@@ -56,7 +56,7 @@ export const StripeDisputeSchema = z.object({
 });
 export type StripeDispute = z.infer<typeof StripeDisputeSchema>;
 
-/** unverified-live (provisional) */
+/** @provisional unverified-live */
 export const StripeRefundSchema = z.object({
   object: z.literal("refund"),
   id: Id,
@@ -83,7 +83,7 @@ function event<T extends string, S extends z.ZodTypeAny>(type: T, object: S) {
   return Envelope.extend({ type: z.literal(type), data: z.object({ object }) });
 }
 
-/** unverified-live (provisional) */
+/** @provisional unverified-live */
 export const StripeEventSchema = z.discriminatedUnion("type", [
   event("checkout.session.completed", StripeCheckoutSessionSchema),
   event("checkout.session.async_payment_succeeded", StripeCheckoutSessionSchema),
