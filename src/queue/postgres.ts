@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { PgBoss, type Db, type JobWithMetadata, type JobResult } from "pg-boss";
-import { failure, PrintHttpError } from "../print/http.js";
+import { failure, PrintHttpError, UncertainCancel } from "../print/http.js";
 import { AcceptancePending } from "../print/pipeline.js";
 import { priority, printKey, type PrintHandler, type PrintTask, type QueuePort, type QueueStats, type Vendor } from "./port.js";
 
@@ -17,8 +17,11 @@ class Cooldown extends Error {
   }
 }
 function progress(job: JobWithMetadata<PrintTask>) {
-  const output = job.output as { deferrals?: number; internalAlerted?: boolean; replay?: boolean } | null;
-  return { replay: output?.replay === true, deferrals: output?.deferrals ?? 0, internalAlerted: output?.internalAlerted === true };
+  const output = job.output as { deferrals?: number; internalAlerted?: boolean; cancelAlerted?: boolean; replay?: boolean } | null;
+  return {
+    replay: output?.replay === true, deferrals: output?.deferrals ?? 0,
+    internalAlerted: output?.internalAlerted === true, cancelAlerted: output?.cancelAlerted === true,
+  };
 }
 
 type Limit = { concurrency: number; requestsPerHour: number };
@@ -36,6 +39,43 @@ export interface PrintQueueOptions {
   onError?: (error: Error) => void;
 }
 
+function isDirectUrl(url: URL) {
+  if (!["postgres:", "postgresql:"].includes(url.protocol)) return false;
+  const validPorts = (value: string) => value.split(",").every(port =>
+    /^\d+$/.test(port) && ![6432, 6543].includes(Number(port)));
+  const validHost = (value: string) => !!value.trim() && !/-pooler\.|\uFFFD|%(?![a-f\d]{2})/i.test(value);
+  // pg decodes the authority, then uses a lowercase host query option in preference.
+  let host: string;
+  try { host = decodeURIComponent(url.hostname); } catch { return false; }
+  if (host && !validHost(host)) return false;
+  if (!host && !url.searchParams.get("host")) return false;
+  if (url.port && !validPorts(url.port)) return false;
+  for (const [name, value] of url.searchParams) {
+    if (/^port$/i.test(name) && !validPorts(value)) return false;
+    if (/^host$/i.test(name) && !validHost(value)) return false;
+    if (/^pgbouncer$/i.test(name) && /^(true|1)$/i.test(value.trim())) return false;
+    if (/^pool_mode$/i.test(name) && /^transaction$/i.test(value.trim())) return false;
+  }
+  return !!(url.port || url.searchParams.get("port")) || validPorts(process.env.PGPORT || "5432");
+}
+
+function isDirectPostgres(raw: string | undefined) {
+  if (!raw) return false;
+  const url = URL.parse(raw);
+  if (!url || !isDirectUrl(url)) return false;
+
+  // pg-connection-string rewrites the entire URL on spaces or malformed escapes.
+  // Refuse a rewrite that changes which host or port option reaches the driver.
+  if (!/ |%[^a-f0-9]|%[a-f0-9][^a-f0-9]/i.test(raw)) return true;
+  let rewritten: URL | null;
+  try { rewritten = URL.parse(encodeURI(raw).replace(/%25(\d\d)/g, "%$1")); }
+  catch { return false; }
+  if (!rewritten || !isDirectUrl(rewritten)) return false;
+  return url.hostname === rewritten.hostname && url.port === rewritten.port &&
+    url.searchParams.getAll("host").at(-1) === rewritten.searchParams.getAll("host").at(-1) &&
+    url.searchParams.getAll("port").at(-1) === rewritten.searchParams.getAll("port").at(-1);
+}
+
 export class PostgresPrintQueue implements QueuePort {
   private readonly stopping = new AbortController();
   private readonly boss: PgBoss;
@@ -45,15 +85,7 @@ export class PostgresPrintQueue implements QueuePort {
   private constructor(private readonly options: PrintQueueOptions) {
     const direct = process.env.DATABASE_DIRECT_URL?.trim();
     const connectionString = direct || process.env.DATABASE_URL?.trim();
-    const url = URL.parse(connectionString ?? "");
-    const poolPort = (value: string) => ["6432", "6543"].includes(value);
-    if (!url || !["postgres:", "postgresql:"].includes(url.protocol) ||
-        (!direct && process.env.NODE_ENV === "production") || poolPort(url.port) || /-pooler\./i.test(url.hostname) ||
-        [...url.searchParams].some(([name, value]) =>
-          (/^port$/i.test(name) && poolPort(value)) ||
-          (/^host$/i.test(name) && /-pooler\./i.test(value)) ||
-          (/^pgbouncer$/i.test(name) && /^(true|1)$/i.test(value)) ||
-          (/^pool_mode$/i.test(name) && /^transaction$/i.test(value))))
+    if ((!direct && process.env.NODE_ENV === "production") || !isDirectPostgres(connectionString))
       throw new Error("Direct Postgres connection required");
     this.schema = options.schema ?? "print_queue";
     if (!/^[a-z][a-z0-9_]{0,39}$/.test(this.schema)) throw new Error("Invalid queue schema");
@@ -248,8 +280,9 @@ export class PostgresPrintQueue implements QueuePort {
 
   // Use a new physical id so a late acknowledgement for the old claim cannot
   // complete the next one. The first row remains the one-shot tombstone.
-  private async defer(job: JobWithMetadata<PrintTask>, delay: number, pending = false, replay = false) {
-    await this.transaction(async db => {
+  private async defer(job: JobWithMetadata<PrintTask>, delay: number,
+    { pending = false, replay = false, uncertain = false }: { pending?: boolean; replay?: boolean; uncertain?: boolean }) {
+    const alert = await this.transaction(async db => {
       const result = await this.boss.complete(WORK, job, null, { db });
       if (!result.affected) return;
       const { data, retryCount, sourceRootId, createdOn } = job;
@@ -258,15 +291,17 @@ export class PostgresPrintQueue implements QueuePort {
         group: { id: data.vendor, tier: data.vendor },
       });
       if (!id) throw new Error("Deferral conflict");
-      const { deferrals, internalAlerted } = progress(job);
-      replay ||= progress(job).replay;
+      const { deferrals, internalAlerted, cancelAlerted, replay: priorReplay } = progress(job);
+      replay ||= priorReplay;
       const state = pending || replay || retryCount || this.stopping.signal.aborted ? "retry" : "created";
       await db.executeSql(`UPDATE ${this.schema}.job SET state=$3, created_on=$4, retry_count=$5,
         source_root_id=$6, start_after=clock_timestamp()+$7*interval '1 ms',
         output=$8::jsonb WHERE name=$1 AND id=$2`,
         [WORK, id, state, createdOn, retryCount, sourceRootId, delay,
-          JSON.stringify({ internalAlerted, replay, deferrals: deferrals + 1 })]);
+          JSON.stringify({ internalAlerted, cancelAlerted: cancelAlerted || uncertain, replay, deferrals: deferrals + 1 })]);
+      return uncertain && !cancelAlerted;
     });
+    if (alert) this.report("uncertain_cancel");
   }
 
   private report(code: string) {
@@ -275,13 +310,17 @@ export class PostgresPrintQueue implements QueuePort {
 
   private async process(job: JobWithMetadata<PrintTask>, handle: PrintHandler): Promise<JobResult> {
     const { id } = job;
+    let admitted = false;
     try {
       // Also cover new arrivals and claims racing the bulk hold in block().
       await this.checkBlock(job.data.vendor);
-      let requests = 0;
       const next = await handle(job.data, printKey(job.data), job.signal, {
         replay: job.retryCount > 0 || !!job.sourceRootId || progress(job).replay, redriven: !!job.sourceRootId,
-        beforeRequest: () => this.throttle(job, requests++ === 0), reportWarning: () => this.report("vendor_attention"),
+        beforeRequest: async () => {
+          await this.throttle(job, !admitted);
+          admitted = true;
+        },
+        reportWarning: () => this.report("vendor_attention"),
       });
       if (next) {
         if (job.data.type !== "print.reconcile") throw new Error("Only polls can repeat");
@@ -295,14 +334,18 @@ export class PostgresPrintQueue implements QueuePort {
       // pg-boss already owns recovery when it aborts an expired or stopped lease.
       if (job.signal.aborted) return { id, status: "failed", output: progress(job) };
       if (error instanceof Cooldown || this.stopping.signal.aborted && error instanceof Error && error.name === "AbortError") {
-        await this.defer(job, error instanceof Cooldown ? error.delay : 0);
+        // A prior request may already have changed the order, even while confirmation waits.
+        await this.defer(job, error instanceof Cooldown ? error.delay : 0, { replay: admitted });
         return { id, status: "completed" };
       }
-      if (error instanceof PrintHttpError && (error.status === 429 || error.retryAfterMs)) {
-        const delay = error.retryAfterMs ?? 60000;
+      const reason = error instanceof AcceptancePending ? error.uncertainCancel : error;
+      const http = reason instanceof UncertainCancel ? reason.confirmation : reason;
+      if (http instanceof PrintHttpError && (http.status === 429 || http.retryAfterMs)) {
+        const hint = http.retryAfterMs;
+        const delay = hint !== undefined && Number.isFinite(hint) && hint > 0 ? Math.max(1000, hint) : 60000;
         await this.block(job.data.vendor, delay);
-        if (error.status === 429) {
-          await this.defer(job, Math.min(HOUR, delay), true, true);
+        if (http.status === 429) {
+          await this.defer(job, Math.min(HOUR, delay), { pending: true, replay: true });
           return { id, status: "completed" };
         }
       }
@@ -311,7 +354,8 @@ export class PostgresPrintQueue implements QueuePort {
       const deadline = error instanceof AcceptancePending && error.deadline !== undefined
         ? error.deadline : job.createdOn.getTime() + 8 * 3600000;
       if (error instanceof AcceptancePending && Date.now() < deadline) {
-        await this.defer(job, Math.min(deadline - Date.now(), 300000, 2000 * 2 ** Math.min(8, progress(job).deferrals)), true);
+        const delay = Math.min(deadline - Date.now(), 300000, 2000 * 2 ** Math.min(8, progress(job).deferrals));
+        await this.defer(job, delay, { pending: true, uncertain: !!error.uncertainCancel });
         return { id, status: "completed" };
       }
       return this.failed(job, error instanceof AcceptancePending
@@ -321,9 +365,10 @@ export class PostgresPrintQueue implements QueuePort {
 
   private failed(job: JobWithMetadata<PrintTask>, { code, retry }: ReturnType<typeof failure>): JobResult {
     const terminal = !retry || job.retryCount >= job.retryLimit;
-    const { internalAlerted: alerted } = progress(job);
+    const { internalAlerted: alerted, cancelAlerted } = progress(job);
     if (terminal || (code === "internal" && !alerted)) this.report(code);
-    const output = { code, ...(!terminal && (alerted || code === "internal") && { internalAlerted: true }) };
+    const output = { code, ...(!terminal && (alerted || code === "internal") && { internalAlerted: true }),
+      ...(!terminal && cancelAlerted && { cancelAlerted: true }) };
     return { id: job.id, status: terminal ? "deadletter" : "failed", output };
   }
 
