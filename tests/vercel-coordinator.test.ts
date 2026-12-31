@@ -582,7 +582,7 @@ function publication() {
     rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
     activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
   });
-  return { fake, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+  return { fake, logA, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
 }
 
 it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
@@ -943,5 +943,88 @@ describe("conditional shell dispatch journal", () => {
     };
     await expect(journal.advance(held, "CANCELLING")).rejects.toBeInstanceOf(StorageUnavailableError);
     expect((await journal.read())?.lease.lease_generation).toBe(2);
+  });
+});
+
+describe.each(["before PROPOSE", "after PROPOSE"])("automatic reversion %s", stage => {
+  function setup() {
+    const f = publication();
+    const validate = vi.spyOn(f.primary, "validatePreconditions").mockResolvedValueOnce({ ok: true });
+    if (stage === "after PROPOSE") validate.mockResolvedValueOnce({ ok: true });
+    validate.mockResolvedValueOnce({ ok: false, reason: "withdrawn" });
+    return f;
+  }
+
+  it("records a rollback only after sealing the grant and retries a proven refusal", async () => {
+    const f = setup();
+    f.provider.rollback409Count = 5;
+    await expect(f.forward()).rejects.toThrow(/repeatedly returned 409/);
+    const held = (await f.coord.readLease())!.lease;
+    expect(held.intent).toMatchObject({ action: "ROLLBACK", prev_deployment_id: "dpl-B", target_deployment_id: "dpl-A" });
+    expect(held.dispatch).toMatchObject({
+      phase: "REJECTED", refusals: Array(5).fill(409), context: { kind: "reversion", source_op_id: "forward" },
+    });
+    expect((await f.ledger.getDecision("forward"))?.record.decision).toBe("ABORT");
+    f.provider.productionDeploymentId = "other";
+    await expect(f.recover()).rejects.toBeInstanceOf(PreconditionFailedError);
+    f.provider.productionDeploymentId = "dpl-B";
+    await expect(f.recover()).resolves.toMatchObject({ status: "rolled_back", newEpoch: 1 });
+    expect(f.provider.rollbackCalls).toEqual(Array(6).fill("dpl-A"));
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("never resends a reversion that settled after a transport timeout", async () => {
+    const f = setup();
+    const send = f.provider.rollback.bind(f.provider);
+    f.provider.rollback = async (...args) => {
+      await send(...args);
+      throw new Error("timeout");
+    };
+    await expect(f.forward()).rejects.toThrow("timeout");
+    expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("DISPATCHING");
+    await expect(f.recover()).resolves.toMatchObject({ status: "rolled_back" });
+    expect(f.provider.rollbackCalls).toEqual(["dpl-A"]);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("sweeps crashes and lost receipts at every reversion lease write", async () => {
+    function instrument(stop?: number, when?: "before" | "after" | "lost") {
+      const f = setup();
+      const trace: string[] = [];
+      const save = f.logA.putIfMatch.bind(f.logA);
+      f.logA.putIfMatch = async (key, body, etag) => {
+        if (key !== SHELL_LEASE_KEY) return save(key, body, etag);
+        const record = JSON.parse(body);
+        const fire = trace.push(record.dispatch?.phase ?? record.state) - 1 === stop;
+        if (fire && when === "before") throw new Error("stopped");
+        const result = await save(key, body, etag);
+        if (fire && when === "lost") throw new StorageUnavailableError();
+        if (fire && when === "after") throw new Error("stopped");
+        return result;
+      };
+      return { ...f, trace };
+    }
+    const control = instrument();
+    await expect(control.forward()).rejects.toBeInstanceOf(PublicationRejectedError);
+    expect(control.trace).toContain("PREPARED");
+    expect(control.trace.at(-1)).toBe("released");
+    for (const index of control.trace.keys()) {
+      for (const when of ["before", "after", "lost"] as const) {
+        const f = instrument(index, when);
+        if (when === "lost") await expect(f.forward()).rejects.toBeInstanceOf(PublicationRejectedError);
+        else await expect(f.forward()).rejects.toThrow("stopped");
+        expect(f.trace[index]).toBe(control.trace[index]);
+        const held = await f.coord.readLease();
+        if (held?.lease.dispatch?.phase === "DISPATCHING" && f.provider.productionDeploymentId === "dpl-B") {
+          await expect(f.recover()).rejects.toBeInstanceOf(SettlementFreezeError);
+          expect(await f.coord.readLease()).toEqual(held);
+          expect(f.provider.rollbackCalls).toEqual([]);
+        } else if (held) {
+          await expect(f.recover()).resolves.toMatchObject({ status: "rolled_back" });
+          expect(await f.coord.readLease()).toBeNull();
+        }
+        expect(f.provider.rollbackCalls.length).toBeLessThanOrEqual(1);
+      }
+    }
   });
 });
