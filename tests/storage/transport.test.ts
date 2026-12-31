@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createStoresFromEnv, readStorageConfig } from "../../src/config/index.js";
 import { canonicalJson, PreconditionFailedError, RecoveryFailClosedError, sha256Hex, StorageUnavailableError } from "../../src/ledger/wal.js";
 import { B2WitnessStore, InvalidEtagError, R2ObjectStore, StorageResponseError } from "../../src/storage/index.js";
@@ -56,14 +56,22 @@ describe("S3 response boundaries", () => {
     } });
     await log.putIfAbsent("key", body);
     expect(signed).toBe(true);
+    const deadlines = vi.spyOn(AbortSignal, "timeout");
+    const signals: AbortSignal[] = [];
     const stalled = new R2ObjectStore(cfg().r2, {
       ...runtime, timeoutMs: 20, fetch: (req) => new Promise((_resolve, reject) => {
+        signals.push(req.signal);
         if (req.signal.aborted) return reject(new Error());
         req.signal.addEventListener("abort", () => reject(new Error()));
       }),
     });
-    await expect(stalled.get("key")).rejects.toBeInstanceOf(StorageUnavailableError);
-  }, 2000);
+    try {
+      await expect(stalled.get("key")).rejects.toBeInstanceOf(StorageUnavailableError);
+      expect(deadlines.mock.calls).toEqual([[20], [20], [20]]);
+      expect(new Set(signals).size).toBe(3);
+      expect(signals.every(signal => signal.aborted && signal.reason.name === "TimeoutError")).toBe(true);
+    } finally { deadlines.mockRestore(); }
+  }, 15000);
   it("honors capped Retry-After for 429 and 408 then retries identical B2 bytes", async () => {
     const fake = new FakeS3();
     const waits: number[] = [];

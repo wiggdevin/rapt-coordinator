@@ -13,7 +13,7 @@ const bundleSchema = z.object({
   versions: z.array(z.tuple([z.string(), z.string()])),
 }).strict();
 
-export type CacheEvent = { kind: "read" | "write" | "oversize" | "payload-key" | "checkpoint-segments"; sequence: number; size: number };
+export type CacheEvent = { kind: "read" | "write" | "oversize" | "payload-key" | "decision-proof" | "checkpoint-segments"; sequence: number; size: number };
 
 /** Reuse bytes only after a fresh inventory confirms the exact immutable identity. */
 export class LedgerCache {
@@ -36,6 +36,12 @@ export class LedgerCache {
   report(event: CacheEvent) {
     // A failed alert must not affect durability or recovery.
     try { void Promise.resolve(this.onEvent?.(event)).catch(() => {}); } catch {}
+  }
+
+  readonly #imported = new WeakSet<StoredObject>();
+
+  fromBundle(obj: StoredObject) {
+    return !!this.#anchor && this.#imported.has(obj);
   }
 
   accept() {
@@ -114,7 +120,10 @@ export class LedgerCache {
       const data = cipher.decrypt(obj.body, { op_id: hash, op_type: "CACHE", epoch: sequence });
       const bundle = bundleSchema.parse(JSON.parse(data));
       this.#anchor = { seq: sequence, hash, size };
-      for (const [k, v] of bundle.objects) this.remember(k, v);
+      for (const [k, v] of bundle.objects) {
+        this.#objects.set(k, v);
+        this.#imported.add(v);
+      }
       this.witness.primeVersions(bundle.versions);
     } catch {
       if (!this.discard()) this.report({ kind: "read", sequence, size });

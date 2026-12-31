@@ -4,6 +4,7 @@ import { join } from "node:path";
 const env = process.env;
 const storage = [
   "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY",
+  "WAL_CHECKPOINT_LEDGER_ID", "WAL_CHECKPOINT_PUBLIC_KEY_PEM", "WAL_CHECKPOINT_PRIVATE_KEY_PEM",
   "WAL_AES_GCM_KEY_HEX", "CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_WAL",
   "WITNESS_B_ENDPOINT", "WITNESS_B_BUCKET", "WITNESS_B_REGION",
 ];
@@ -45,6 +46,9 @@ function preflight() {
 
 function variants(value) {
   const parts = [value];
+  if (value.startsWith("-----BEGIN ")) {
+    parts.push(...value.split(/\r?\n/), JSON.stringify(value).slice(1, -1));
+  }
   if (URL.canParse(value)) {
     const url = new URL(value);
     parts.push(url.host, url.hostname, url.password, decodeURIComponent(url.password));
@@ -72,6 +76,11 @@ function variants(value) {
 
 function scan() {
   const patterns = settings.filter(key => env[key]?.trim()).map(key => [key, variants(env[key].trim())]);
+  // The private file is gone. Screen for the PEM markers and the common
+  // Ed25519 PKCS#8 header (the first 12 bytes precede all key material).
+  for (const marker of ["-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "MC4CAQAwBQYDK2Vw"]) {
+    patterns.push(["WAL_CHECKPOINT_PRIVATE_KEY_PEM", variants(marker)]);
+  }
   function check(text) {
     for (const [key, forms] of patterns) {
       for (const form of forms) if (text.includes(form)) {
