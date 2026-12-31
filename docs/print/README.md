@@ -82,12 +82,21 @@ Serialize poll and callback writes under that same lock. Persist a separate
 callback watermark per binding and deduplicate event IDs. Reject callbacks
 older than the watermark. Apply the same forward-only transitions and
 same-status metadata rules to both paths. A poll has no vendor timestamp,
-so never advance the callback watermark from the local poll time. Have the
-private worker capture the binding revision before the GET. If a concurrent
-callback changed it, discard stale poll metadata and fetch again before
-overwriting it. If an incoming callback conflicts with newer polled metadata,
-reconcile by fresh GET before committing conflicting changes. Preserve
+so never advance the callback watermark from the local poll time.
+`printHandler` reads the binding, fetches the vendor order once and calls
+`recordOrder(task, order)`. It passes no expected revision and cannot detect
+a callback that committed during that GET. Row locking alone cannot order
+the two observations. Preserve the current record on conflicting evidence
+and arrange a fresh reconciliation in the private store integration. Preserve
 terminal states and escalate conflicting terminal evidence.
+
+After HTTP 400, 403, 404 or an unreadable poll reply, the handler skips
+`recordOrder` when attention is already `on_hold` or `unknown_status`.
+Otherwise `recordOrder` receives the previously read record with its
+existing attention flag or `unknown_status` if none was set. Update only
+the attention flag in that case. The window begins at `order()` and
+includes rate waits. To reconcile sooner while a poll is pending, call
+`cancel` and then `enqueue`. An active or retrying poll cannot be withdrawn.
 
 An external vendor can start printing before
 cancellation arrives. Never promise a recall without confirmation.
@@ -98,8 +107,10 @@ cancellation arrives. Never promise a recall without confirmation.
 and `type`. Highest priority first, the types are `print.cancel`,
 `print.vendor-deletion`, `print.submit`, `print.reconcile`.
 `QueuePort.enqueue(task)` and `schedule(task, date)` return false on a duplicate.
-`cancel(task)` returns true only for a pending job without a prior attempt or redrive. A false result is
-not proof the vendor received nothing. Enqueue cleanup for uncertain orders.
+`cancel(task)` returns true only for a pending job without a prior
+attempt or redrive. Once the worker admits a vendor request, a cooldown keeps the job in retry state, including
+between a cancellation POST and its confirming GET. A false result leaves
+vendor acceptance uncertain. Enqueue cleanup for uncertain orders.
 `stats()` reports disjoint pending, retrying, active and redrivable dead
 counts, stuck active work and oldest ready age in seconds. Inspect
 `redriveConflicts` separately for failed redrives blocked by another job.
@@ -113,9 +124,19 @@ before any submit. Cleanup does the same. A not-yet-visible acceptance
 defers cleanup with increasing waits for up to eight hours, then escalates
 as `unresolved_acceptance`. For `on_hold` and `unknown_status`, both polls
 and cancellation treat a 404 as temporarily invisible until 21 days from
-original acceptance. An odd poll response saves attention and alerts once
-when the flag changes. Pending orders keep their next poll. Reconciliation stops on terminal results or
-after 21 days with `reconcile_horizon_exceeded`.
+original acceptance. If a cancellation POST has an uncertain outcome and
+its confirming GET returns an unrecognised 404 for either flag, the worker
+alerts once with `uncertain_cancel`. It defers that job for at most five
+minutes at a time without spending the normal retry budget. The original
+21-day deadline still applies, and shared vendor cooldowns still govern
+when the next request can run.
+
+A submit redrive that still cannot see a held order retains the ID and
+attention, keeps the poll scheduled and alerts again. Unreadable polls
+and HTTP 400, 403 or 404 follow the [store rules](#private-order-service)
+above. When the flag is already `on_hold` or `unknown_status`, the worker
+skips the write. Pending orders keep their next poll. Reconciliation stops
+on terminal results or after 21 days with `reconcile_horizon_exceeded`.
 
 ## Delivery and operations
 
@@ -138,14 +159,22 @@ The worker heartbeats every 15 seconds. The 30-second heartbeat timeout
 and job expiry are evaluated on supervisor passes.
 
 A 429 defers the recipient and other queued work for the same vendor for
-Retry-After (default 60 seconds, capped at one hour). It consumes no retry
-budget. A create with an unreadable success body retries as `uncertain_create`.
+Retry-After. Positive delays range from one second to one hour.
+Fractional seconds round up. Zero, negative, missing or malformed values
+and past HTTP dates use 60 seconds. A 429 consumes no retry budget.
+A create with an unreadable success body retries as `uncertain_create`.
 Both paths look up prior acceptance before another POST with the same key.
+An unreadable reference lookup also retries as `uncertain_create` without
+placing another order.
 Timeouts, network failures, 409 InProgress and 5xx back off with jitter from
 two seconds up to one hour. Twenty retries give a minimum nominal
-36,494 seconds of delay. Non-JSON 500 gets only one retry. Other HTTP
-failures, invalid responses, unqualified routes and
-missing configuration go straight to dead letters. A terminal refusal
+36,494 seconds of delay. A non-JSON 500 normally gets one retry.
+An uncertain cancellation takes precedence over this limit when the
+confirmation read also fails without a usable Retry-After. A confirming
+4xx other than 429 retains cancellation retries even when it sets a vendor
+hold. Held orders follow the 21-day visibility rule above. Outside these
+and the poll exceptions, permanent HTTP failures, invalid responses,
+unqualified routes and missing configuration go straight to dead letters. A terminal refusal
 from the private store completes quietly. Unexpected errors retry as
 `internal`. They alert on the first occurrence and on exhaustion. Stopping
 a worker or losing a lease causes recovery without a false alert. Worker
@@ -213,6 +242,16 @@ the vendor ID and flags attention. A retryable download warning sets
 `warning: "asset_download"`, alerts via `onError` and continues polling.
 A Complete order needs live shipped shipments. Detail errors require
 attention. Cancellation requires a matching GET showing Cancelled.
+Unreadable actions or confirmation replies retry as `uncertain_cancel`.
+After a cancellation POST times out, returns 5xx or has an unreadable
+reply, the worker still checks the order. If that GET also fails, the
+worker retries as `uncertain_cancel` unless a more specific rule applies.
+A 4xx with Retry-After keeps both the vendor hold and the retry budget.
+A 429 still defers the job without consuming a retry. A 5xx with a usable
+Retry-After retains its HTTP retry and cooldown rules. See the held-order
+exception above for 404s. An order ID mismatch remains `order_mismatch`.
+Each attempt rechecks availability before any new POST. Only record an
+outcome after confirmation.
 
 Use `PRODIGI_API_KEY`. `PRODIGI_BASE_URL` must be the official sandbox
 (default) or production v4.0 HTTPS endpoint and agree with any explicit
@@ -220,11 +259,20 @@ sandbox setting. Set `PRINT_ASSET_ALLOWED_HOSTS` to comma-separated
 `host/path-prefix/` entries, such as `example.invalid/print/`. Each entry must
 cover print files only. Use the exact HTTPS host including any non-default
 port and a non-root, case-sensitive directory prefix. Host-only entries,
-private paths outside the prefix and empty configuration refuse submission. The default
+private paths outside the prefix, invalid UTF-8, dot segments with path
+parameters and empty configuration refuse submission. The decoded path
+after the prefix must contain more than slashes and whitespace. The default
 `PRODIGI_DEFAULT_SKU` is GLOBAL-GRE-MOH-7X5-BLA for blank envelopes.
 Only GB with GLOBAL-GRE-MOH-7X5-DIR qualifies for Prodigi direct mail.
 Only the US sales-tax warning is tolerated on quotes. Non-zero tax, branding or
 inconsistent totals require a pricing decision.
+
+The private store enforces US-only launch shipping. The adapter also accepts
+GB addresses. In recipient text, emoji sequences that use joiners or
+variation selectors are refused. Flag pairs, skin-tone sequences and keycaps
+without variation selectors can pass. Before international shipping, review
+support for scripts that need joiners, including those used for Persian,
+Kurdish, Urdu, Marathi, Sinhala, Malayalam and Bengali.
 
 Configure `PRINT_CALLBACK_BASE_URL` with the full HTTPS POST endpoint and
 `PRINT_CALLBACK_TOKEN_SECRET` with a high-entropy secret. Omit the endpoint
@@ -235,7 +283,10 @@ buffering at ingress. The adapter checks the UTF-8 byte size before parsing.
 Pass raw body and query parameter `token` to verifyWebhook.
 The HMAC binds vendor, client reference and generation. Resolve
 `callbackBinding(ref)` locally to a Prodigi-only {generation, vendorOrderId}
-or null. Reject mismatches before any vendor read. Inject
+or null. Before submission, make the generation available with
+`vendorOrderId: null` so a valid early callback can authenticate and retry.
+Return null for unknown references, which always fail as `invalid_callback`.
+Reject mismatches before any vendor read. Inject
 `claimCallback(id)` using the database gate above (one read per order
 per 30 seconds across replicas). Missing bindings or gates fail closed.
 Return a retryable response for `callback_pending` (binding not saved yet)
@@ -271,4 +322,6 @@ Never configure test mode with `NODE_ENV=production`. Qualify the explicit mappi
 rates, delivery and artwork before use. Missing local ID mappings cannot
 prove absence at Cardly. Preserve identical bodies and idempotency keys
 and reconcile uncertain orders manually before late redrive. Cancellation
-and deletion are manual. Cardly callbacks are disabled.
+and deletion are manual. Cardly callbacks are disabled. Placement reads the
+order ID before checking test mode. A mode mismatch retains that ID with
+`vendor_issues` for operator review. Quotes and lookups still reject mismatches.
