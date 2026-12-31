@@ -1,9 +1,10 @@
+import { PlaintextTestCipher } from "./storage/plaintext.js";
 import { fakeStores } from "./storage/fakes.js";
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   AesGcmPayloadCipher,
-  InMemoryObjectStore, PlaintextTestCipher, ReconcileBusyError,
+  InMemoryObjectStore, ReconcileBusyError,
   InMemoryWitnessStore,
   PreconditionFailedError,
   RecoveryFailClosedError,

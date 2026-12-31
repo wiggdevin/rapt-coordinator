@@ -1,8 +1,10 @@
+import { AwsClient } from "aws4fetch";
+import { ReconcileBusyError, StorageUnavailableError } from "../../src/ledger/errors.js";
 import { randomBytes, createCipheriv } from "node:crypto";
 import { inspect } from "node:util";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createStoresFromEnv, readStorageConfig } from "../../src/config/index.js";
-import { releaseLease, writeLease } from "../../src/ledger/lease.js";
+import { acquireReconcileLock, releaseLease, writeLease } from "../../src/ledger/lease.js";
 import { canonicalJson, PayloadDecryptionError, PreconditionFailedError, RecoveryFailClosedError, sha256Hex } from "../../src/ledger/wal.js";
 import { B2WitnessStore, InvalidEtagError, R2ObjectStore } from "../../src/storage/index.js";
 import { S3Client } from "../../src/storage/s3.js";
@@ -133,7 +135,7 @@ it("hides configuration on inspection and serialization", () => {
 
 it.each(["prod", "prd", "live", "production", "raptproduction"])("rejects %s in staging", part => {
   for (const name of ["R2_BUCKET_WAL", "WITNESS_B_BUCKET"]) {
-    expect(() => readStorageConfig({ ...testEnv(), [name]: part + "-staging" })).toThrow(/mismatch/);
+    expect(() => readStorageConfig({ ...testEnv(), [name]: part + "-staging" })).toThrow(new RegExp("mismatch.*" + name + ".*" + part.match(/prod|prd|live/)![0]));
   }
 });
 
@@ -176,7 +178,7 @@ it("keeps the live suite staging-only even with complete production settings", a
   }
 });
 
-it("does not infer supersession from a higher marker without a holder", async () => {
+it("recognizes supersession after the next holder has already released", async () => {
   const fake = new FakeS3();
   const store = new R2ObjectStore(cfg().r2, { ...runtime, fetch: async req => {
     if (req.method === "PUT") {
@@ -185,7 +187,7 @@ it("does not infer supersession from a higher marker without a holder", async ()
     }
     return fake.fetch(req);
   } });
-  await expect(releaseLease(store, "lock", 1, '"old"')).rejects.toMatchObject({ name: "StorageUnavailableError" });
+  await expect(releaseLease(store, "lock", 1, '"old"')).resolves.toEqual({ status: "superseded", generation: 2 });
 });
 
 it.each(["success", "lost"])("rejects conflicting witness bytes after a %s receipt", async mode => {
@@ -199,4 +201,98 @@ it.each(["success", "lost"])("rejects conflicting witness bytes after a %s recei
     return response;
   } });
   await expect(store.commitHead(record)).rejects.toThrow(/fork/);
+});
+
+
+const conflict = () => new Response("<Error><Code>ConditionalRequestConflict</Code></Error>", { status: 409 });
+it.each([403, 404])("preserves ambiguity when a receipt check returns %i", async status => {
+  const log = new R2ObjectStore(cfg().r2, { ...runtime, fetch: async req =>
+    req.method === "PUT" ? new Response(null, { status: 503 }) : new Response(null, { status }) });
+  await expect(log.putIfAbsent("key", "body")).rejects.toBeInstanceOf(StorageUnavailableError);
+});
+
+it.each([[409, 2], [503, 2], [403, 1]])("limits PUT retries after %i", async (status, count) => {
+  let puts = 0;
+  const log = new R2ObjectStore(cfg().r2, { ...runtime, fetch: async req => {
+    if (req.method === "GET") return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+    puts++;
+    return status === 409 ? conflict() : new Response(null, { status });
+  } });
+  await expect(log.putIfAbsent("key", "body")).rejects.toThrow();
+  expect(puts).toBe(count);
+});
+
+it("maps repeated lock creation conflicts to busy", async () => {
+  const fake = new FakeS3();
+  const log = new R2ObjectStore(cfg().r2, { ...runtime, fetch: async req => req.method === "PUT" ? conflict() : fake.fetch(req) });
+  await expect(acquireReconcileLock(log, runtime.now)).rejects.toBeInstanceOf(ReconcileBusyError);
+});
+
+it("accepts live and delivery in production components", () => {
+  expect(() => readStorageConfig({ ...testEnv(), RAPT_ENVIRONMENT: "production",
+    R2_BUCKET_WAL: "delivery-production", WITNESS_B_BUCKET: "live-production" })).not.toThrow();
+});
+
+it("rejects a duplicate field within a listing row", () => {
+  expect(() => parsePage("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a</Key><Key>b</Key></Contents></ListBucketResult>", false)).toThrow();
+});
+
+it("does not impose the conditional PUT backoff on DELETE", async () => {
+  const client = new S3Client(cfg().r2, { ...runtime, fetch: async () => new Response(null, { status: 429 }) });
+  await expect(client.request("DELETE", "k", { headers: { "If-Match": '"e"' } })).rejects.toMatchObject({ retryAfterMs: 0 });
+});
+
+it.each(["before", "backoff", "signing"])("stops cancelled reads at the %s boundary", async stage => {
+  const controller = new AbortController();
+  const fetch = vi.fn(async () => new Response(null, { status: 503 }));
+  const sign = vi.spyOn(AwsClient.prototype, "sign");
+  const client = new S3Client(cfg().r2, { ...runtime, fetch, sleep: async () => controller.abort() });
+  if (stage === "before") controller.abort();
+  const read = client.request("GET", "k", { signal: controller.signal });
+  if (stage === "signing") controller.abort();
+  try {
+    await expect(read).rejects.toThrow(/cancelled/);
+    expect(sign).toHaveBeenCalledTimes(stage === "before" ? 0 : 1);
+    expect(fetch).toHaveBeenCalledTimes(stage === "backoff" ? 1 : 0);
+  } finally { sign.mockRestore(); }
+});
+
+it("keeps the per-request timeout alongside a long outer deadline", async () => {
+  const controller = new AbortController();
+  const fallback = setTimeout(() => controller.abort(), 2000);
+  const client = new S3Client(cfg().r2, { ...runtime, timeoutMs: 10,
+    fetch: req => new Promise((_, reject) => {
+      if (req.signal.aborted) return reject(new Error());
+      req.signal.addEventListener("abort", () => reject(new Error()), { once: true });
+    }) });
+  try {
+    await expect(client.request("GET", "k", { signal: controller.signal })).rejects.toThrow(/unavailable/);
+    expect(controller.signal.aborted).toBe(false);
+  } finally { clearTimeout(fallback); }
+});
+
+it.each(["full", "range"])("passes cancellation to the pinned version GET on %s reads", async mode => {
+  const fake = new FakeS3();
+  fake.addVersion(key, canonicalJson(record));
+  const controller = new AbortController();
+  let aborted = false;
+  const witness = new B2WitnessStore(cfg().b2, { ...runtime, fetch: async req => {
+    if (new URL(req.url).searchParams.has("versionId")) {
+      controller.abort();
+      aborted = req.signal.aborted;
+      throw new Error();
+    }
+    return fake.fetch(req);
+  } });
+  const read = mode === "full" ? witness.getHistory(controller.signal) : witness.getHistoryFrom(1, controller.signal);
+  await expect(read).rejects.toThrow(/cancelled/);
+  expect(aborted).toBe(true);
+});
+
+it("never accepts a same-generation release as supersession", async () => {
+  const fake = new FakeS3();
+  fake.r2.set("lock", { body: JSON.stringify({ generation: 1, nonce: "n", state: "released" }), etag: '"other"' });
+  const store = new R2ObjectStore(cfg().r2, { ...runtime, fetch: async req =>
+    req.method === "PUT" ? new Response(null, { status: 503 }) : fake.fetch(req) });
+  await expect(releaseLease(store, "lock", 1, '"old"')).rejects.toBeInstanceOf(StorageUnavailableError);
 });
