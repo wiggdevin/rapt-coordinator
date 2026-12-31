@@ -28,6 +28,10 @@ function latency(values) {
   return { p50: at(.5), p95: at(.95), p99: at(.99), samples: values.length };
 }
 
+function failed(smoke) {
+  return { simulated: true, smoke, passed: false, metLimits: false, errors: 1, sustained_1500_per_hour: false };
+}
+
 export async function orders(smoke = false) {
   const url = new URL(process.env.DATABASE_DIRECT_URL);
   if (!["127.0.0.1", "localhost"].includes(url.hostname) || url.search || url.password || url.hash) throw Error();
@@ -42,7 +46,7 @@ export async function orders(smoke = false) {
   const duration = smoke ? 750 : 20 * minute;
   const observationMs = smoke ? 25_000 : 5 * minute;
   const enqueueMs = [], callMs = [];
-  let queue, service, workerStop, errors = 0;
+  let queue, service, workerStopTimedOut = false, errors = 0;
   const error = () => { errors++; };
   db.on("error", error);
   await db.connect();
@@ -130,16 +134,11 @@ export async function orders(smoke = false) {
     const stop = Math.min(performance.now(), cutoff);
     // Wait for active workers while leaving the database and callback gate available.
     const workerStopTimeoutMs = smoke ? 5000 : 45_000;
-    workerStop = await Promise.race([
-      // Observe rejection even if the deadline wins while offWork is pending.
-      queue.boss.offWork("print_work", { wait: true }).then(() => "stopped", () => "failed"),
-      sleep(workerStopTimeoutMs, "timeout", { ref: false }),
+    workerStopTimedOut = await Promise.race([
+      queue.boss.offWork("print_work", { wait: true }).then(() => false),
+      sleep(workerStopTimeoutMs, true, { ref: false }),
     ]);
-    if (workerStop === "failed") throw new Error("Print worker shutdown failed");
-    if (workerStop === "timeout") {
-      return { simulated: true, smoke, passed: false, metLimits: false, errors: 1,
-        workerStopTimedOut: true, workerStopTimeoutMs, sustained_1500_per_hour: false };
-    }
+    if (workerStopTimedOut) return { ...failed(smoke), workerStopTimedOut, workerStopTimeoutMs };
     // Allow a terminal callback that just started to reach the inbox.
     const grace = performance.now() + 2000;
     while (service.pending.size && performance.now() < grace) await sleep(50);
@@ -224,7 +223,7 @@ export async function orders(smoke = false) {
     };
   } finally {
     // Stopping the pool or dropping the schema can wait on the same blocked worker.
-    if (workerStop !== "timeout") {
+    if (!workerStopTimedOut) {
       try { await queue?.stop(); }
       finally {
         await service?.close();
@@ -236,12 +235,28 @@ export async function orders(smoke = false) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const report = await orders(process.argv.includes("--smoke")).catch(() => ({ simulated: true, passed: false, errors: 1, sustained_1500_per_hour: false }));
-  await writeFile(process.argv[2], JSON.stringify({ orders: report }) + "\n", { flush: report.workerStopTimedOut });
-  if (report.workerStopTimedOut) {
-    const message = `Print workers did not stop within ${report.workerStopTimeoutMs} ms. Final accounting failed.\n`;
-    await new Promise(resolve => process.stderr.write(message, resolve));
-    process.exit(1);
+  const smoke = process.argv.includes("--smoke");
+  const runTimeoutMs = smoke ? 45_000 : 28 * minute;
+  const deadline = performance.now() + runTimeoutMs;
+  const timeout = { ...failed(smoke), runTimedOut: true, runTimeoutMs };
+  // Include setup, sampling, final accounting and cleanup, any of which can block on Postgres.
+  let report = await Promise.race([
+    orders(smoke).catch(() => failed(smoke)),
+    sleep(runTimeoutMs, timeout),
+  ]);
+  // A delayed timer must not let a late completion win.
+  if (performance.now() >= deadline) report = timeout;
+  const save = () => writeFile(process.argv[2], JSON.stringify({ orders: report }) + "\n", { flush: true });
+  await save();
+  if (report.metLimits && performance.now() >= deadline) {
+    report = timeout;
+    await save();
   }
-  if (!report.metLimits) process.exitCode = 1;
+  if (report.runTimedOut || report.workerStopTimedOut) {
+    const message = report.runTimedOut
+      ? `Order run exceeded the overall deadline of ${runTimeoutMs} ms.\n`
+      : `Print workers did not stop within ${report.workerStopTimeoutMs} ms. Final accounting failed.\n`;
+    await new Promise(resolve => process.stderr.write(message, resolve));
+  }
+  process.exit(report.metLimits ? 0 : 1);
 }

@@ -3,8 +3,9 @@
 Build with `npm ci --ignore-scripts && npm run build`. Point `DATABASE_DIRECT_URL`
 at a disposable loopback PostgreSQL 16 database using local trust. Run
 `node tests/staging/capacity/orders.mjs report.json`. The program creates
-and removes a unique schema. Use `--smoke` after the filename for ten orders
-and accelerated vendor admission. Smoke success checks only the harness.
+a unique schema and removes it on normal completion. Use `--smoke` after the
+filename for ten orders and accelerated vendor admission. Smoke success
+checks only the harness.
 Its exit code follows `metLimits`, with `passed: false` and null rates and projections.
 
 The fixed schedule sends 375 orders spaced 2.4 seconds apart followed by
@@ -56,10 +57,20 @@ real worker pipeline, without certifying deployed webhook durability.
 Peak depth includes delayed work. Unfinished orders are reported and must
 be accounted for in the live submission backlog. Submissions due more than
 an hour ahead count as unaccounted. Final counts follow worker shutdown.
-If workers do not stop within 45 seconds (five in smoke), the program flushes
-a failed report with `workerStopTimedOut: true` and a diagnostic on stderr,
-then exits 1 without final counts or cleanup. The test schema remains in
-the disposable database because cleanup can block on the same worker.
+
+The command has an overall deadline of 28 minutes (45 seconds in smoke).
+It covers setup, intake, observation, final accounting and cleanup. The full
+profile allows 25 minutes for intake and observation, 45 seconds for worker
+shutdown and two seconds for callbacks. That leaves 133 seconds for setup,
+final queries and cleanup. The orders job has a 45-minute limit.
+
+An overall timeout sets `runTimedOut: true` and records `runTimeoutMs`. If
+worker shutdown alone exceeds 45 seconds (five in smoke), the report instead
+sets `workerStopTimedOut: true` and records `workerStopTimeoutMs`. Both paths
+flush a failed report and a diagnostic on stderr and exit 1 without waiting
+for cleanup. A worker timeout leaves the test schema in the disposable
+database. An overall timeout or cleanup failure can also leave it behind.
+
 Future polls are separate. Pool counts use the pinned pg-boss
 implementation. Server connections include the observer. Peaks are sampled
 at the reported interval. Connection errors, a full server, missed orders,
