@@ -296,12 +296,13 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await work();
     await vi.waitFor(async () => expect((await queue.stats()).retrying).toBeGreaterThan(0), wait);
     await queue.enqueue({ ...task, generation: 21 });
-    // Observe both deferrals before explicitly releasing the hour-long hold.
-    // Only the 429 recipient and the arrival during cooldown need new physical IDs.
-    await vi.waitFor(async () => expect(await sql(`SELECT 1 FROM ${schema}.job WHERE state='completed'`))
-      .toHaveLength(2), wait);
+    // A claim racing the bulk hold can leave another completed row before
+    // generation 21 is deferred. Check every live generation in one snapshot.
+    const held = Array.from({ length: 21 }, (_, i) => ({ generation: i + 1, held: true }));
+    await vi.waitFor(async () => expect(await sql(`SELECT (data->>'generation')::int AS generation,
+      state<'active' AND start_after>now() AS held FROM ${schema}.job
+      WHERE state<='active' ORDER BY generation`)).toEqual(held), wait);
     expect(load).toHaveBeenCalledOnce();
-    expect(await sql(`SELECT 1 FROM ${schema}.job WHERE state<'active' AND start_after>now()`)).toHaveLength(21);
     expect(await queue.cancel({ ...task, generation: 20 })).toBe(true);
     expect(await queue.cancel({ ...task, generation: 21 })).toBe(true);
     await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now();
@@ -561,6 +562,40 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await vi.waitFor(async () => expect((await queue.stats()).dead || (await queue.stats()).retrying).toBe(1), wait);
     expect((await queue.stats()).dead).toBe(0);
     await vi.waitFor(() => expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: true }), wait);
+  });
+
+  it.each([1, 2])("stops a create when a 429 commits during submission check %i", async pauseAt => {
+    await open({ limits: { prodigi: { concurrency: 2, requestsPerHour: 360000 } } });
+    const { work, store, fetchImpl } = setup(false);
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const next = { ...task, generation: 2 };
+    let checks = 0;
+    vi.spyOn(store, "canSubmit").mockImplementation(async t => {
+      if (t.generation === 2 && ++checks === pauseAt) {
+        checking.resolve();
+        await release.promise;
+      }
+      return true;
+    });
+    fetchImpl.mockImplementationOnce(async () => {
+      await checking.promise;
+      return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+    });
+    try {
+      await queue.enqueue(task);
+      await work();
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce(), wait);
+      await queue.enqueue(next);
+      await vi.waitFor(async () => expect((await queue.stats()).retrying).toBe(1), wait);
+    } finally {
+      checking.resolve();
+      release.resolve();
+    }
+    await vi.waitFor(async () => expect((await queue.stats()).active).toBe(0), wait);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(checks).toBe(pauseAt);
+    expect(await queue.cancel(next)).toBe(true);
   });
 
   it("honors a cooldown imposed during an already reserved sleep", async () => {

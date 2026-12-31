@@ -389,3 +389,69 @@ it("reconciles the same epoch by proposal sequence then operation ID in either l
     expect((await ledger.reconcilePendingDecisions(1)).drivenAborts).toEqual([ref.op_id, "A", "Z", "a"]);
   }
 });
+
+it("keeps nested diagnostic passes separate for two ledgers sharing both stores", async () => {
+  const { fake, open, signing, ref } = await fixture(true);
+  const { logA, witnessB, cipher } = open();
+  fake.r2.set(decisionKey(ref.op_id), { body: "{}", etag: '"invalid"' });
+  const reports: string[] = [];
+  let nested: Promise<unknown> | undefined;
+  const second = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints: signing, onCacheEvent(e) {
+    if (e.kind === "decision-proof") reports.push("second");
+  } });
+  const first = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints: signing, onCacheEvent(e) {
+    if (e.kind !== "decision-proof") return;
+    reports.push("first");
+    nested = second.audit();
+  } });
+  await first.audit();
+  await nested;
+  expect(reports).toEqual(["first", "second"]);
+});
+
+it.each(["restriction", "checkpoint"])("starts fresh reporting on re-entering a %s", async mode => {
+  const { fake, writer, ref, open, signing } = await fixture(true);
+  if (mode === "restriction") {
+    fake.failWrites = true;
+    await writer.commitGrant(ref);
+    fake.failWrites = false;
+  }
+  fake.r2.set(decisionKey(ref.op_id), { body: "{}", etag: '"bad"' });
+  const { logA, witnessB, cipher } = open();
+  let reports = 0;
+  let nested: Promise<unknown> | undefined;
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints: signing, onCacheEvent(e) {
+    if (e.kind === "decision-proof" && ++reports === 1) nested = run("inner");
+  } });
+  // Refuse the future epoch after auditing so neither checkpoint call publishes an image.
+  function run(op_id: string) {
+    return mode === "restriction" ? ledger.recordRestriction({ ...restrict, op_id })
+      : expect(ledger.writeBaselineCheckpoint(2, op_id)).rejects.toThrow(/ahead/);
+  }
+  await run("outer");
+  await nested;
+  expect(reports).toBe(2);
+});
+
+it("refuses a pending COMMIT retry at a different epoch with 412", async () => {
+  const { writer, ref } = await fixture(true);
+  await writer.writeAtomicDecision({ ...ref, decision: "COMMIT" });
+  await expect(writer.commitGrant({ ...ref, epoch: 2 })).rejects.toMatchObject({ status: 412 });
+  expect(await writer.findSequencedDecisionForOp(ref.op_id)).toBeNull();
+});
+
+it("returns the preflight epoch for a sequenced ABORT whose proof is missing", async () => {
+  const { writer, ref, fake } = await fixture(true);
+  await writer.abortGrant(ref);
+  await writer.recordRestriction(bump);
+  fake.r2.delete(decisionKey(ref.op_id));
+  expect(await writer.tryAbortGrant(ref)).toEqual({ sealed: false, reason: "occupied_without_valid_proof", epoch: 2 });
+});
+
+it("describes a sequenced COMMIT without assuming its witness status", async () => {
+  const { writer, ref, fake } = await fixture(true);
+  fake.failWrites = true;
+  expect((await writer.commitGrant(ref)).witnessed).toBe(false);
+  fake.failWrites = false;
+  await expect(writer.tryAbortGrant(ref)).rejects.toThrow("Log A contains a COMMIT entry");
+});
