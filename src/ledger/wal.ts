@@ -54,6 +54,7 @@ export interface ConditionalObjectStore {
 }
 
 export interface WitnessStore {
+  getRecord?(seq: number, signal?: AbortSignal): Promise<WitnessHead>;
   getHistoryFrom?(first: number, signal?: AbortSignal): Promise<WitnessHead[]>;
   getHistory?(signal?: AbortSignal): Promise<WitnessHead[]>;
   exportVersions?(): Array<[string, string]>;
@@ -399,7 +400,11 @@ export class TwoPhaseLedger {
     const offset = prefix.boundary?.seq ?? 0;
     checkWitness(atSeq(prefix, entry.seq), toWitness(entry));
     if (height(history) >= entry.seq) {
-      const record = history.find(h => h.seq === entry.seq) ?? (await this.reader.read()).history[entry.seq - 1];
+      // A repeat can precede the verified overlap. Check that exact witness
+      // against Log A, retaining full verification for legacy adapters.
+      const record = history.find(h => h.seq === entry.seq) ?? (this.witnessB.getRecord
+        ? await this.witnessB.getRecord(entry.seq)
+        : (await this.reader.read()).history[entry.seq - 1]);
       if (!record) throw new RecoveryFailClosedError("Witness B gap");
       checkWitness(entry, record);
       return record;

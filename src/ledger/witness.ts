@@ -28,11 +28,14 @@ export abstract class VersionedWitnessStore implements WitnessStore {
   protected abstract readVersions(onlySeq?: number, first?: number, signal?: AbortSignal): Promise<WitnessVersion[]>;
   protected abstract append(seq: number, body: string): Promise<string>;
 
-  private async verify(written?: WitnessVersion, first = 1, signal?: AbortSignal): Promise<WitnessHead[]> {
-    const versions = await this.readVersions(written?.seq, first, signal);
+  private async verify({ written, onlySeq = written?.seq, first = 1, signal }: {
+    written?: WitnessVersion; onlySeq?: number; first?: number; signal?: AbortSignal;
+  }): Promise<WitnessHead[]> {
+    const versions = await this.readVersions(onlySeq, first, signal);
     const records = new Map<number, { hash: string; body: string }>();
     let found = false;
     for (const { seq, id, body } of versions) {
+      if (onlySeq !== undefined && seq !== onlySeq) throw new LedgerIntegrityError("Invalid Witness B sequence");
       const hash = sha256Hex(body);
       if (written && written.seq === seq && written.id === id) {
         if (written.body !== body) fork();
@@ -45,7 +48,7 @@ export abstract class VersionedWitnessStore implements WitnessStore {
     if (written && !found) throw new RecoveryFailClosedError("Witness B write not visible");
     const history: WitnessHead[] = [];
     for (let i = 1; i <= records.size; i++) {
-      const seq = written?.seq ?? (first + i - 1);
+      const seq = onlySeq ?? (first + i - 1);
       const version = records.get(seq);
       if (!version) throw new LedgerIntegrityError("Witness B gap");
       const { body } = version;
@@ -63,13 +66,22 @@ export abstract class VersionedWitnessStore implements WitnessStore {
     return history;
   }
 
+  // A point read verifies all versions at one key. It cannot authorize
+  // appending a new head, so never register it as a verified range.
+  async getRecord(seq: number, signal?: AbortSignal): Promise<WitnessHead> {
+    if (!Number.isSafeInteger(seq) || seq < 1) throw new RecoveryFailClosedError("Invalid witness sequence");
+    const [record] = await this.verify({ onlySeq: seq, signal });
+    if (!record) throw new LedgerIntegrityError("Witness B gap");
+    return record;
+  }
+
   async getHistory(signal?: AbortSignal) {
     return this.verifiedRange(1, signal);
   }
 
   protected async verifiedRange(first: number, signal?: AbortSignal) {
     if (!Number.isSafeInteger(first) || first < 1) throw new RecoveryFailClosedError("Invalid witness range");
-    const history = await this.verify(undefined, first, signal);
+    const history = await this.verify({ first, signal });
     if (first > 1 && !history.length) throw new RecoveryFailClosedError("Witness B anchor missing");
     history.forEach(Object.freeze);
     this.proofs.add(Object.freeze(history) as WitnessHead[]);
@@ -117,7 +129,7 @@ export abstract class VersionedWitnessStore implements WitnessStore {
       if (canonicalJson(observed) !== body) fork();
       return observed;
     }
-    return (await this.verify({ seq, id, body }))[0]!;
+    return (await this.verify({ written: { seq, id, body } }))[0]!;
   }
 }
 

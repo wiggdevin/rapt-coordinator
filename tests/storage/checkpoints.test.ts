@@ -26,12 +26,13 @@ function setup() {
   return { ...open(), open, checkpoints, fake, events };
 }
 
-function seeded(n: number) {
-  const fixture = setup();
+function seeded(n: number, fixture = setup()) {
   const { fake } = fixture;
   fake.pageSize = 1000;
-  let prev_hash = "0".repeat(64);
-  for (let seq = 1; seq <= n; seq++) {
+  // Extend a fully witnessed fixture when testing repeats from the start of history.
+  const head = fake.versions[0];
+  let prev_hash = head ? JSON.parse(head.body).head_hash : "0".repeat(64);
+  for (let seq = fake.versions.length + 1; seq <= n; seq++) {
     // Include enough immutable historical mutexes to expose a full decision scan.
     const op_id = String(seq);
     const ts = runtime.now().toISOString();
@@ -1041,4 +1042,134 @@ it.each([31, 32, 64, 65])("checks segment limits before issuing %i segments", as
   else expect((await issuing).chunks).toHaveLength(count);
   expect(fake.requests).toHaveLength(count > 64 ? 0 : count);
   expect(warn.mock.calls).toEqual(count < 32 ? [] : [[snapshot.checkpoint_seq, count]]);
+});
+
+async function retryFixture(ledger: TwoPhaseLedger, label: string) {
+  const withdrawal = { ...restrict, op_id: label + "-restrict" };
+  const proposal = { ...grant, op_id: label + "-grant" };
+  const restricted = await ledger.recordRestriction(withdrawal);
+  const proposed = await ledger.proposeGrant(proposal);
+  const commit = { op_id: proposal.op_id, epoch: 1, ref_seq: proposed.entry.seq };
+  const committed = await ledger.commitGrant(commit);
+  const cancel = await ledger.proposeGrant({ ...grant, op_id: label + "-cancel" });
+  const abort = { op_id: cancel.entry.op_id, epoch: 1, ref_seq: cancel.entry.seq };
+  const aborted = await ledger.abortGrant(abort);
+  return [
+    { result: restricted, retry: (l: TwoPhaseLedger) => l.recordRestriction(withdrawal) },
+    { result: proposed, retry: (l: TwoPhaseLedger) => l.proposeGrant(proposal) },
+    { result: committed, retry: (l: TwoPhaseLedger) => l.commitGrant(commit) },
+    { result: aborted, retry: (l: TwoPhaseLedger) => l.abortGrant(abort) },
+  ];
+}
+
+it.each([2500, 10000])("bounds identical retries before and after a checkpoint at %i entries", async n => {
+  const fixture = setup();
+  const { ledger, fake, open } = fixture;
+  const before = await retryFixture(ledger, "before");
+  seeded(n, fixture);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const after = await retryFixture(ledger, "after");
+  await ledger.recordRestriction({ ...restrict, op_id: "latest" });
+
+  for (const [side, cases] of [["before", before], ["after", after]] as const) {
+    for (const mode of ["warm", "recovered", "cold"]) {
+      // A fresh instance loads this one-segment checkpoint and six-entry
+      // suffix. Only a pre-checkpoint version still needs a pinned GET and relist.
+      const recovery = mode === "cold" ? 32 : 0;
+      const uncached = mode !== "warm" && side === "before" ? 2 : 0;
+      const expected = { RESTRICT: 5, PROPOSE: 9, COMMIT: 13, ABORT: 13 };
+      for (const { retry, result } of cases) {
+        const instance = mode === "warm" ? ledger : open().ledger;
+        if (mode === "recovered") await instance.reconstruct();
+        fake.requests.length = 0;
+        expect(await retry(instance)).toEqual(result);
+        const kind = result.entry.kind;
+        expect(fake.requests.length, [mode, side, kind].join(" ")).toBe(expected[kind] + recovery + uncached);
+      }
+    }
+  }
+}, 120000);
+
+it.each(["missing", "fork", "delete marker", "seq", "epoch", "head_hash", "updated_at"])(
+  "rejects an invalid historical witness on retry (%s)", async fault => {
+    const { fake, open } = await checkpointFixture();
+    const cold = open().ledger;
+    await cold.reconstruct();
+    const original = fake.versions.pop()!;
+    const record = JSON.parse(original.body);
+    if (fault === "fork") {
+      fake.addVersion(original.key, canonicalJson({ ...record, epoch: 2 }));
+      for (let i = 0; i < 4; i++) fake.addVersion(original.key, original.body);
+    } else if (fault === "delete marker") {
+      fake.addVersion(original.key, "", true);
+    } else if (fault !== "missing") {
+      const changed = fault === "head_hash" ? sha256Hex("changed") :
+        fault === "updated_at" ? "2025-01-01T00:00:00.000Z" : 2;
+      fake.addVersion(original.key, canonicalJson({ ...record, [fault]: changed }));
+    }
+    const reason = fault === "missing" ? /gap/ : fault === "fork" ? /fork/ :
+      fault === "delete marker" ? /delete marker/ : fault === "seq" ? /key or noncanonical/ : /head_hash mismatch/;
+    await expect(cold.recordRestriction(restrict)).rejects.toThrow(reason);
+    expect(fake.r2.has("run/" + entryKey(4))).toBe(false);
+  });
+
+it("rejects changed arguments for historical retries without appending", async () => {
+  const { ledger, open, fake } = setup();
+  await retryFixture(ledger, "old");
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const recovered = open().ledger;
+  await recovered.reconstruct();
+  const payload = { copy_id: "different" };
+  for (const instance of [ledger, recovered]) {
+    await expect(instance.recordRestriction({ ...restrict, op_id: "old-restrict", payload })).rejects.toThrow(/Conflicting/);
+    await expect(instance.proposeGrant({ ...grant, op_id: "old-grant", payload })).rejects.toThrow(/Conflicting/);
+    await expect(instance.commitGrant({ op_id: "old-grant", epoch: 1, ref_seq: 4 })).rejects.toThrow(/mismatch/);
+    await expect(instance.abortGrant({ op_id: "old-cancel", epoch: 1, ref_seq: 2 })).rejects.toThrow(/mismatch/);
+  }
+  expect(fake.versions).toHaveLength(7);
+  expect(fake.r2.has("run/" + entryKey(8))).toBe(false);
+});
+
+it.each([
+  { withdrawals: 0, grants: 0, calls: 25 },
+  { withdrawals: 100, grants: 0, calls: 225 },
+  { withdrawals: 54, grants: 23, calls: 271 },
+])("measures a cold withdrawal after $withdrawals withdrawals and $grants grants", async ({ withdrawals, grants, calls }) => {
+  const { ledger, fake, open } = await checkpointFixture();
+  fake.pageSize = 1000;
+  for (let i = 0; i < withdrawals; i++) await ledger.recordRestriction({ ...restrict, op_id: "w-" + i });
+  for (let i = 0; i < grants; i++) {
+    const op_id = "g-" + i;
+    const { entry } = await ledger.proposeGrant({ ...grant, op_id });
+    await ledger.commitGrant({ op_id, epoch: 1, ref_seq: entry.seq });
+  }
+  fake.requests.length = 0;
+  expect((await open().ledger.recordRestriction({ ...restrict, op_id: "new" })).witnessed).toBe(true);
+  expect(fake.requests.length).toBe(calls);
+});
+
+it("verifies a historical intent ABORT and uses full history only for a legacy witness", async () => {
+  const { ledger, open } = setup();
+  const intent = { epoch: 1, op_id: "cancel", ref_intent_id: "intent" };
+  const first = await ledger.abortGrant(intent);
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  for (const legacy of [false, true]) {
+    const recovered = open();
+    if (legacy) Object.defineProperty(recovered.witnessB, "getRecord", { value: undefined });
+    await recovered.ledger.reconstruct();
+    const history = vi.spyOn(recovered.witnessB, "getHistory");
+    expect(await recovered.ledger.abortGrant(intent)).toEqual(first);
+    expect(history).toHaveBeenCalledTimes(legacy ? 1 : 0);
+  }
+});
+
+it("propagates a failed witness point read without scanning the ledger", async () => {
+  const { open } = await checkpointFixture();
+  const { ledger, witnessB } = open();
+  await ledger.reconstruct();
+  const history = vi.spyOn(witnessB, "getHistory");
+  vi.spyOn(witnessB, "getRecord").mockRejectedValueOnce(new StorageAuthError());
+  await expect(ledger.recordRestriction(restrict)).rejects.toBeInstanceOf(StorageAuthError);
+  expect(history).not.toHaveBeenCalled();
 });
