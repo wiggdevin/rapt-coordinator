@@ -125,9 +125,9 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-The `all` job runs provider drills **01, 02, 03, 05, 06, 07 and 09** on R2 and B2.
-Drills 01 and 09 also use Vercel. Drills 03 and 05 use disposable Postgres.
-The gate reports three missing proofs even if all seven pass. The runner
+The `all` job runs provider drills **01, 02, 03, 04, 05, 06, 07, 09 and 10** on R2 and B2.
+Drills 01, 04 and 09 also use Vercel. Drills 03, 05 and 10 use disposable Postgres.
+The gate reports one missing proof even if all nine pass. The runner
 uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
 It deletes objects and B2 versions and verifies inventories in all six buckets
 before writing proof. Cleanup retries transient failures with increasing waits
@@ -154,9 +154,12 @@ shares the shop’s R2 account. The agent’s B2 bucket shares the shop’s B2
 endpoint and region. Allow each agent key to list, write, read and delete
 in its own bucket, including B2 versions.
 
-If any of the eight `AGENT_*` settings, `R2_BUCKET_MEDIA` or `R2_BUCKET_EDGE`
-is missing, the runner names the missing setting and omits only the Drill 09
-proof. The gate retains the other validated proofs and blocks deployment.
+If any of the eight `AGENT_*` settings or `R2_BUCKET_MEDIA` is missing, the
+runner names the missing setting and omits only the drill 09 proof.
+Drills 09 and 10 both require `R2_BUCKET_EDGE`. Only drill 10 requires
+the `EDGE_PUBLIC_BASE_URL` secret, a plain HTTPS address without credentials,
+query or fragment. The gate retains other validated proofs and blocks
+deployment if any proof is missing.
 Malformed or colliding targets still fail preflight.
 
 Before and after the refusals, the runner verifies each agent key on its own
@@ -205,6 +208,23 @@ no extra files before it copies validated proofs to `results` as
 issues under `provider_proofs`. Missing drills block deployment even when
 the gate accepts the available proofs.
 
+Drill 10 rebuilds a dropped database and checks all four restored mappings.
+It sends one active and one withdrawn card to the pinned private script.
+The script uses the ledger’s R2 key pair and writes only under this attempt’s
+`drills/<run-id>-<attempt>/providers/drill-10/` in `R2_BUCKET_EDGE`.
+The runner clears and verifies that prefix before and after the drill.
+The child has 60 seconds to publish and scan. Public GETs through
+`EDGE_PUBLIC_BASE_URL` retry HTTP 429 once within their deadline when the delay
+is at most two seconds. A second
+429 fails the drill. The runner compares both scans with the restored rows
+and hashes the allowed bundle downloaded from the public address.
+
+Drill 04 records the initial labeled deployment, promotes b if needed,
+and tries a signed rollback to a against two independent ledgers.
+The first has a witnessed edition requiring 2.0.0 and must refuse a.
+The second requires 1.0.0 and must witness the rollback epoch.
+It checks the public response and restores the original deployment on exit.
+Check the live alias manually after an interruption or failed restoration.
 Rollback settlement belongs to drill 04. Only the simulated suite covers
 a provider timeout and a job that stays stale for three minutes, because
 neither condition can be triggered reliably on the real provider.
@@ -220,8 +240,8 @@ neither condition can be triggered reliably on the real provider.
 | 02 | `commit_witnessed` | Witness B confirmed the recovered Log A COMMIT hash and sequence. |
 | 03 | `withdrawal_wins` | Replay of Log A and Witness B kept the edition withdrawn despite a racing COMMIT. |
 | 03 | `primary_restricted` | Postgres blocked playback, and refused activation before COMMIT, while the withdrawal was pending and after it became durable. |
-| 04 | `offline_rollback` | With the primary offline, the ledger-backed rollback settled on Vercel and the public address served the rollback version. |
-| 04 | `incompatible_shell_refused` | The coordinator refused a shell incompatible with the witnessed active editions before changing the Vercel alias. |
+| 04 | `offline_rollback` | With no database client and `primaryDbRecovered: false`, a signed rollback settled on Vercel and the public address served the rollback version. This does not simulate a database outage. |
+| 04 | `incompatible_shell_refused` | The coordinator refused a version below the witnessed active edition minimum before any rollback request. |
 | 05 | `signed_baseline_restored` | Recovery verified the signed Log A checkpoint against Witness B and restored its state to Postgres. |
 | 05 | `suffix_replayed` | Postgres reflected the witnessed Log A changes after the checkpoint. |
 | 05 | `withdrawals_retained` | Postgres kept withdrawals from both sides of the checkpoint after recovery. |

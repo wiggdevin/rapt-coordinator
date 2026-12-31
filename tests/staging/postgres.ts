@@ -5,10 +5,12 @@ import { readStorageConfig } from "../../src/config/index.js";
 import { Checkpoints } from "../../src/ledger/checkpoint.js";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
 import { sha256Hex } from "../../src/ledger/wal.js";
+import { verifyEdge } from "./edge.js";
 import { open, requests, started } from "./stores.js";
 
 const race = "drill-03-concurrent-withdraw";
 const loss = "drill-05-primary-destruction-baseline";
+export const scan = "drill-10-scan-matrix-dr-restore";
 const env = process.env;
 const table = "pg_temp.editions";
 
@@ -117,20 +119,23 @@ async function schema(query: Query) {
 
 const cardHash = (id: string) => sha256Hex("card-" + id);
 async function verifyCards(query: Query) {
-  for (const id of ["before", "early", "after", "late"]) {
-    const hash = [cardHash(id)];
-    // A missing mapping must not masquerade as a successful denial.
-    assert.deepEqual((await query("SELECT edition FROM cards WHERE hash=$1", hash)).rows, [{ edition: id }]);
-    const resolved = await query(
-      "SELECT bundle FROM cards JOIN editions ON cards.edition=editions.id WHERE hash=$1 AND NOT withdrawn", hash);
-    const active = id === "before" || id === "after";
-    assert.deepEqual(resolved.rows, active ? [{ bundle: sha256Hex(id) }] : []);
-  }
+  // Read and validate every mapping, including denied cards. A missing
+  // mapping, missing bundle or unknown edition is not a withdrawal.
+  const { rows } = await query(
+    "SELECT hash AS credential_hash, edition AS edition_id, bundle AS bundle_sha256, withdrawn " +
+    "FROM cards LEFT JOIN editions ON cards.edition=editions.id ORDER BY edition");
+  assert.deepEqual(rows, ["after", "before", "early", "late"].map(id => ({
+    credential_hash: cardHash(id), edition_id: id, bundle_sha256: sha256Hex(id),
+    withdrawn: id === "early" || id === "late",
+  })));
+  const active = await query("SELECT bundle FROM cards JOIN editions ON edition=id WHERE NOT withdrawn ORDER BY edition");
+  assert.deepEqual(active.rows, ["after", "before"].map(id => ({ bundle: sha256Hex(id) })));
+  return rows;
 }
 
-async function seed(query: Query) {
+async function seed(query: Query, drill: string) {
   await schema(query);
-  const { ledger } = open(loss);
+  const { ledger } = open(drill);
   for (const id of ["before", "early", "after", "late"]) {
     const denied = id === "early" || id === "late";
     const mapping = {
@@ -149,11 +154,11 @@ async function seed(query: Query) {
   await verifyCards(query);
 }
 
-async function rebuild(query: Query) {
+async function rebuild(query: Query, drill: string) {
   assert.equal((await query("SELECT to_regclass('public.cards') AS cards")).rows[0].cards, null);
   await schema(query);
   let fallback = false;
-  const { ledger, logA, witnessB } = open(loss, undefined, {
+  const { ledger, logA, witnessB } = open(drill, undefined, {
     readOnly: true, onCacheEvent(event) { if (event.kind === "read") fallback = true; },
   });
   assert(await logA.get("checkpoint-index/latest.json"));
@@ -183,24 +188,23 @@ async function rebuild(query: Query) {
     await query("INSERT INTO cards VALUES ($1,$2)", [hash, String(card.edition_id)]);
   }
   await query("COMMIT");
+  return { ledger_seq: state.witnessedSeq, release_epoch: state.epoch };
 }
 
 // Drop only the fresh database we created. The job's control database
 // stays connected and confirms destruction before the second CREATE.
-async function restore() {
+async function restoredCards(drill: typeof loss | typeof scan) {
   return connected("drills", async admin => {
     const name = "drill_" + randomUUID().replaceAll("-", "");
     const oid = async () => (await admin("SELECT oid FROM pg_database WHERE datname=$1", [name])).rows[0]?.oid;
     let first: number | undefined;
-    for (const load of [seed, rebuild]) {
+    async function fresh<T>(work: (db: string) => Promise<T>) {
       try {
         await admin("CREATE DATABASE " + name + " TEMPLATE template0");
         const current = await oid();
         assert(current && current !== first);
         first = current;
-        await connected(name, load);
-        // A new session must resolve from the persisted rows alone.
-        if (load === rebuild) await connected(name, verifyCards);
+        return await work(name);
       } finally {
         const drop = "DROP DATABASE IF EXISTS " + name + " WITH (FORCE)";
         try {
@@ -210,17 +214,34 @@ async function restore() {
           await connected("drills", fresh => fresh(drop));
           throw error;
         }
+        assert.equal(await oid(), undefined);
       }
-      assert.equal(await oid(), undefined);
     }
-    return {
-      signed_baseline_restored: true, suffix_replayed: true, withdrawals_retained: true,
-      primary_rebuilt_after_loss: true, active_cards_resolve: true,
-    };
+    await fresh(db => connected(db, query => seed(query, drill)));
+    return fresh(async db => {
+      const head = await connected(db, query => rebuild(query, drill));
+      // A new session must resolve from the persisted rows alone.
+      const cards = await connected(db, verifyCards);
+      return { ...head, cards };
+    });
   });
+}
+
+async function restore() {
+  await restoredCards(loss);
+  return {
+    signed_baseline_restored: true, suffix_replayed: true, withdrawals_retained: true,
+    primary_rebuilt_after_loss: true, active_cards_resolve: true,
+  };
+}
+
+export async function publishRestoredCards() {
+  const { ledger_seq, release_epoch, cards } = await restoredCards(scan);
+  return verifyEdge({ epoch: release_epoch, seq: ledger_seq }, cards);
 }
 
 // The staging job always supplies PGHOST. Local store-only fixtures can
 // omit Postgres, in which case they produce no database evidence.
 export const databaseDrills = env.GITHUB_ACTIONS === "true" || env.PGHOST !== undefined
-  ? { [race]: concurrentWithdraw, [loss]: restore } : {};
+  ? { [race]: concurrentWithdraw, [loss]: restore,
+    ...(env.GITHUB_ACTIONS === "true" || env.EDGE_PUBLIC_BASE_URL !== undefined ? { [scan]: publishRestoredCards } : {}) } : {};
