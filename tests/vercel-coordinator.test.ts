@@ -864,6 +864,35 @@ it.each(["repaired", "pending", "inactive"])("rechecks a late COMMIT before roll
   }
 });
 
+it("checks the approval epoch before validating a publication", async () => {
+  const f = publication();
+  await f.ledger.recordRestriction({ op_type: "EPOCH_INCREMENT", epoch: 2, op_id: "advance", payload: { new_epoch: 2 } });
+  const validate = vi.spyOn(f.primary, "validatePreconditions");
+  const promote = vi.spyOn(f.provider, "promote");
+  await expect(f.forward()).rejects.toBeInstanceOf(PublicationRejectedError);
+  expect(validate).not.toHaveBeenCalled();
+  expect(promote).not.toHaveBeenCalled();
+  expect(await f.coord.readLease()).toBeNull();
+});
+
+it("checks approval expiry between lease acquisition and dispatch", async () => {
+  const f = publication();
+  const request = f.request();
+  const expiry = Date.parse(request.approval.expires_at);
+  let now = expiry - 1;
+  const coord = new SerializedShellCoordinator("fixture", f.provider, f.logA, f.ledger, () => new Date(now));
+  const write = f.logA.putIfAbsent.bind(f.logA);
+  vi.spyOn(f.logA, "putIfAbsent").mockImplementation(async (key, body) => {
+    const result = await write(key, body);
+    if (key === SHELL_LEASE_KEY) now = expiry;
+    return result;
+  });
+  const promote = vi.spyOn(f.provider, "promote");
+  await expect(coord.executeForwardPublication(request)).rejects.toThrow("Owner approval expired");
+  expect((await coord.readLease())?.lease).toMatchObject({ token_id: "unlabelled", dispatch: { phase: "PREPARED" } });
+  expect(promote).not.toHaveBeenCalled();
+});
+
 it("releases a live publication by a marker only", async () => {
   const { fake, forward } = publication();
   expect((await forward()).status).toBe("LIVE_VERIFIED");
@@ -992,6 +1021,7 @@ it("recovers a witnessed pointer withdrawn between PROPOSE and COMMIT after a pr
   expect((await ledger.reconstruct()).witnessedSeq).toBe(3);
   await checkDenied();
   expect((await recover(primary)).status).toBe("blocked_pending_primary_activation");
+  expect((await coord.readLease())?.lease.token_id).toBe("unlabelled");
   expect(provider.rollbackCalls).toEqual([]);
   expect(await coord.readLease()).not.toBeNull();
   await checkDenied();
@@ -1572,6 +1602,22 @@ it.each(["outcome", "target", "height", "epoch"])("checks rollback %s before fin
   expect(provider.rollbackCalls).toEqual([]);
 });
 
+it("checks minimum versions before the first write", async () => {
+  const f = await heldMutation("PROMOTE");
+  const { entry } = await f.ledger.proposeGrant({
+    epoch: 1, op_type: "EDITION_POINTER_SET", op_id: "edition",
+    payload: { edition_id: "ed", bundle_sha256: sha256Hex("bundle"), min_shell_version: "2.0.0",
+      publication_rev: 1, release_epoch: 1, approval_id: "edition-approval" },
+  });
+  await f.ledger.commitGrant({ op_id: "edition", epoch: 1, ref_seq: entry.seq });
+  const held = await f.coord.readLease();
+  f.fake.requests.length = 0;
+  await expect(f.recover(f.primary)).rejects.toBeInstanceOf(IncompatibleShellError);
+  expect(f.fake.requests.every(r => r.method === "GET")).toBe(true);
+  expect(await f.coord.readLease()).toEqual(held);
+  expect(f.provider.rollbackCalls).toEqual([]);
+});
+
 describe("takeover dispatch evidence", () => {
   async function refused(code: 401 | 403 | 409) {
     const f = await heldMutation("PROMOTE");
@@ -1626,6 +1672,17 @@ describe("takeover dispatch evidence", () => {
     expect(await f.coord.readLease()).toEqual(f.held);
   });
 
+  it("retains the first sixteen refusal codes across rollback attempts", async () => {
+    const f = await refused(403);
+    f.provider.rollback409Count = 20;
+    for (let i = 0; i < 4; i++) await expect(f.retry()).rejects.toThrow(/repeatedly returned 409/);
+    expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({
+      phase: "REJECTED", refusals: [403, ...Array(15).fill(409)],
+    });
+    await expect(f.retry()).resolves.toMatchObject({ status: "rolled_back", newEpoch: 2 });
+    expect(f.send).toHaveBeenCalledTimes(21);
+  });
+
   it("lets only one fresh holder dispatch the refused intent", async () => {
     const f = await refused(401);
     const attempts = await Promise.allSettled([f.retry(), f.retry()]);
@@ -1661,6 +1718,13 @@ describe("takeover dispatch evidence", () => {
     await expect(f.recover(f.primary)).rejects.toBeInstanceOf(SettlementFreezeError);
     expect(await f.coord.readLease()).toEqual(held);
     expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("requires typed provider evidence for a credential refusal", async () => {
+    const f = publication();
+    vi.spyOn(f.provider, "promote").mockResolvedValueOnce({ status: 401 });
+    await expect(f.forward()).rejects.toThrow("PROMOTE rejected (401)");
+    expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({ phase: "DISPATCHING", refusals: [] });
   });
 
   it("cancels a refused publication without sending it again", async () => {
@@ -1720,6 +1784,35 @@ describe("prepared shell publication recovery", () => {
     await expect(f.takeover(changed === "target" ? "other" : "dpl-A")).rejects.toBeInstanceOf(SettlementFreezeError);
     expect(await f.coord.readLease()).toEqual(f.held);
     expect(await f.ledger.getDecision("forward")).toBeNull();
+  });
+
+  it("releases a cancellation superseded by a later epoch", async () => {
+    const f = await interrupted(false);
+    await f.ledger.writeAtomicDecision({ decision: "ABORT", op_id: "forward", ref_intent_id: "intent", epoch: 1 });
+    await f.ledger.recordRestriction({ op_type: "EPOCH_INCREMENT", epoch: 2, op_id: "advance", payload: { new_epoch: 2 } });
+    await expect(f.takeover()).resolves.toEqual({ status: "cancelled", opId: "forward" });
+    expect(await f.coord.readLease()).toBeNull();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+
+  it.each(["no_signing_key", "occupied_without_valid_proof"] as const)(
+    "holds the cancellation lease for %s", async reason => {
+      const f = await interrupted(false);
+      vi.spyOn(f.ledger, "tryAbortGrant").mockResolvedValueOnce({ sealed: false, reason, epoch: 1 });
+      await expect(f.takeover()).rejects.toBeInstanceOf(SettlementFreezeError);
+      expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("CANCELLING");
+      expect(f.provider.rollbackCalls).toEqual([]);
+    });
+
+  it("cancels an unsent publication against its original baseline", async () => {
+    const f = await interrupted(false);
+    const replay = vi.spyOn(f.ledger, "reconstruct");
+    await expect(f.coord.recoverOrEmergencyRollback({
+      ...successor("dpl-A", f.primary), activeEditionMinShellVersions: ["2.0.0"],
+    })).resolves.toMatchObject({ status: "cancelled" });
+    expect(replay).not.toHaveBeenCalled();
+    expect(await f.coord.readLease()).toBeNull();
+    expect(f.provider.rollbackCalls).toEqual([]);
   });
 
   it("resumes a cancellation interrupted after the witnessed ABORT", async () => {
@@ -1981,7 +2074,7 @@ describe("standalone emergency rollback", () => {
         if (fault === "provider read") expect((await f.ledger.reconstruct()).epoch).toBe(0);
         if (fault === "unwitnessed epoch") {
           f.fake.failWrites = false;
-          await f.ledger.reconcilePendingDecisions(1);
+          expect(await f.ledger.reconstruct()).toMatchObject({ epoch: 1, logASeq: 1, witnessedSeq: 0 });
         }
         await retry(f, loseReceipt);
       });

@@ -3,8 +3,9 @@
 ## Next minor version
 
 `ExternalShellLease` gains an optional `dispatch` journal for the project, intent
-context, phase, epoch witness, refusal codes and settlement. Current coordinators
-do not create it. Readers reject unknown journal keys and phases. Each addition
+context, phase, epoch witness, refusal codes and settlement. Coordinated publications
+and rollbacks use it. Caller-managed and legacy leases may omit it. Readers
+reject unknown journal keys and phases. Each addition
 requires a new minor contract version. Deploy all readers before the first writer.
 
 ## Changes in 1.1.0
