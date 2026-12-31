@@ -606,3 +606,28 @@ describe("a command that stops early", () => {
     expect(report.unchecked).toContain("the command stopped early: what comes after the failure was not checked");
   });
 });
+
+describe("a write that lands during --replay", () => {
+  it("does not turn a healthy ledger into a finding", async () => {
+    const w = await healthy();
+    const { witnessB } = w.open();
+    let reads = 0;
+    // The walk reads the witness first, so the second read is the replay's own.
+    const busy: WitnessStore = {
+      getHead: () => witnessB.getHead(),
+      commitHead: (head) => witnessB.commitHead(head),
+      getHistory: async () => {
+        const history = await witnessB.getHistory();
+        if (++reads === 2) {
+          await w.ledger.proposeGrant(pointer(2));
+          await w.ledger.commitGrant({ epoch: 1, op_id: "publish-2", ref_seq: history.length + 1 });
+          await w.ledger.writeBaselineCheckpoint(1, "baseline-1");
+        }
+        return history;
+      },
+    };
+    const report = await w.run("ledger verify", { replay: true }, { witnessB: busy });
+    expect(report).toMatchObject({ status: "ok", findings: { total: 0 } });
+    expect(report.summary).toContain("replay: passed on a second try");
+  });
+});

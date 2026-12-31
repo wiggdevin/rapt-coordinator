@@ -44,8 +44,17 @@ export async function checkExpect(ctx: Context, { seq, hash }: Expectation, witn
 }
 
 export async function replay(ctx: Context, out: Collector) {
+  const reconstruct = () =>
+    new TwoPhaseLedger(ctx.logA, ctx.witnessB, { cipher: ctx.cipher, now: ctx.now }).reconstruct();
   try {
-    const state = await new TwoPhaseLedger(ctx.logA, ctx.witnessB, { cipher: ctx.cipher, now: ctx.now }).reconstruct();
+    let again = false;
+    // A write that lands between the replay's own reads can fail it on a healthy
+    // ledger, so a failure counts only if a second try fails too.
+    const state = await reconstruct().catch(async () => {
+      again = true;
+      await ctx.sleep(SETTLE_MS);
+      return reconstruct();
+    });
     out.data.replay = {
       epoch: state.epoch,
       witnessed_seq: state.witnessedSeq,
@@ -59,7 +68,7 @@ export async function replay(ctx: Context, out: Collector) {
       orphaned_decisions: state.orphanedDecisions.size,
     };
     out.unchecked.delete("payload contents and baselines (use --replay)");
-    out.say("replay: passed");
+    out.say(again ? "replay: passed on a second try" : "replay: passed");
   } catch (error) {
     record(out, error, "replay_");
     out.data.replay = null;
