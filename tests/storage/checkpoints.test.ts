@@ -1,7 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ConditionalRequestConflictError, StorageResponseError, UnsupportedConditionalError } from "../../src/storage/index.js";
 import { StorageAuthError, StorageUnavailableError, WitnessReadError } from "../../src/ledger/errors.js";
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
 import { DecisionProof } from "../../src/ledger/decision.js";
 import { Checkpoints, serialize } from "../../src/ledger/checkpoint.js";
@@ -896,8 +897,13 @@ it.each([
   [10000, 60, 60], [10000, 100, 10], [10000, 100, 100], [50000, 60, 60], [10000, 200, 10],
 ])("witnesses a first withdrawal at %i entries with %i ms R2 and %i ms B2", async (n, r2, b2) => {
   const { ledger, fake, open } = seeded(n);
+  // Each enabled async store adds work to every promise on Node 22, even after its ledger is idle.
+  const contexts = vi.spyOn(AsyncLocalStorage.prototype, "run");
+  onTestFinished(() => contexts.mockRestore());
   await ledger.writeBaselineCheckpoint(1, "cp1");
   const segments = (await ledger.getProposalPayload("cp1"))!.chunks as string[];
+  const proof = vi.spyOn(DecisionProof.prototype, "read");
+  onTestFinished(() => proof.mockRestore());
   const fetch = fake.fetch;
   fake.requests.length = 0;
   fake.fetch = async req => {
@@ -908,6 +914,8 @@ it.each([
   };
   expect((await open().ledger.recordRestriction(restrict)).witnessed).toBe(true);
   expect(fake.requests).toHaveLength(23 + segments.length);
+  expect({ stores: new Set(contexts.mock.contexts).size, coldProofs: proof.mock.calls.length })
+    .toEqual({ stores: 1, coldProofs: 1 });
 }, 120000);
 
 it.each(["new", "recovered"])("gives a silent witness one second on a %s instance", async mode => {

@@ -209,11 +209,23 @@ export interface ReconstructedLedgerState {
 export class TwoPhaseLedger {
   private readonly reader: LogReader;
   private readonly decisions: DecisionProof;
-  // Nested verification passes share diagnostics, concurrent callers do not.
-  private readonly reported = new AsyncLocalStorage<Set<string>>();
+  // Node 22 propagates every enabled AsyncLocalStorage on every async resource.
+  // Keep one store per process, with separate diagnostics for each ledger pass.
+  private static readonly reports = new AsyncLocalStorage<{ owner: symbol; seen: Set<string> }>();
+  private readonly reportOwner = Symbol();
+
+  private get reported() {
+    const pass = TwoPhaseLedger.reports.getStore();
+    return pass?.owner === this.reportOwner ? pass.seen : undefined;
+  }
+
+  private withReports<T>(work: () => Promise<T>, fresh = false) {
+    if (!fresh && this.reported) return work();
+    return TwoPhaseLedger.reports.run({ owner: this.reportOwner, seen: new Set() }, work);
+  }
 
   private reportDecision(key: string, sequence = 0, size = 0) {
-    const seen = this.reported.getStore();
+    const seen = this.reported;
     if (seen?.has(key)) return;
     seen?.add(key);
     this.reader.cache.report({ kind: "decision-proof", sequence, size });
@@ -623,7 +635,7 @@ export class TwoPhaseLedger {
   }
 
   private prepareDecision(params: DecisionRequest) {
-    return this.reported.run(this.reported.getStore() ?? new Set(), async () => {
+    return this.withReports(async () => {
       const prefix = await this.preflight(params.op_id, undefined, params.ref_seq);
       return { prefix, decision: await this.decide(params, prefix) };
     });
@@ -715,8 +727,8 @@ export class TwoPhaseLedger {
     } catch {
       throw new PrimaryHookError("Failed to mark restriction pending");
     }
-    const result = await this.reported.run(new Set(), async () =>
-      this.confirm(await this.appendLogA({ ...params, kind: "RESTRICT" })));
+    const result = await this.withReports(async () =>
+      this.confirm(await this.appendLogA({ ...params, kind: "RESTRICT" })), true);
     if (result.witnessed && hook) {
       try {
         await hook.finalizeRestriction(params.op_type, params.payload, result.entry.seq);
@@ -735,7 +747,7 @@ export class TwoPhaseLedger {
   }) {
     checkIds(params);
     checkIds(params.payload);
-    const initial = await this.reported.run(this.reported.getStore() ?? new Set(), async () => {
+    const initial = await this.withReports(async () => {
       const prefix = await this.preflight(params.op_id);
       const previous = [...(prefix.related ?? []), ...prefix.entries].find(e => e.kind === "PROPOSE" && e.op_id === params.op_id);
       if (previous && previous.epoch < (prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0)) {
@@ -802,7 +814,7 @@ export class TwoPhaseLedger {
 
   /** Writes a full authenticated and encrypted Baseline Checkpoint anchored via witnessed two-phase COMMIT. */
   async writeBaselineCheckpoint(epoch: number, opId: string): Promise<{ seq: number; snapshot: SerializedBaselineSnapshot }> {
-    return this.reported.run(new Set(), () => this.issueCheckpoint(epoch, opId));
+    return this.withReports(() => this.issueCheckpoint(epoch, opId), true);
   }
 
   private async issueCheckpoint(epoch: number, opId: string) {
@@ -874,7 +886,7 @@ export class TwoPhaseLedger {
    * candidates via pending markers and open proposals after a verified prefix.
    */
   async reconcilePendingDecisions(currentEpoch: number): Promise<{ drivenCommits: string[]; drivenAborts: string[] }> {
-    return this.reported.run(this.reported.getStore() ?? new Set(), () => this.reconcile(currentEpoch));
+    return this.withReports(() => this.reconcile(currentEpoch));
   }
 
   private async reconcile(currentEpoch: number) {
@@ -1001,7 +1013,7 @@ export class TwoPhaseLedger {
   }
 
   private async readLedger(audit = false, reconciliation?: "discover" | "full") {
-    return this.reported.run(this.reported.getStore() ?? new Set(), () => this.readPass(audit, reconciliation));
+    return this.withReports(() => this.readPass(audit, reconciliation));
   }
 
   private async readPass(audit: boolean, reconciliation?: "discover" | "full") {
