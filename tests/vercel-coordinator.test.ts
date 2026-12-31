@@ -1658,10 +1658,10 @@ it.each([true, false])("applies the committed edition minimum during takeover (w
   }
 });
 
-async function proposeEdition(ledger: TwoPhaseLedger) {
+async function proposeEdition(ledger: TwoPhaseLedger, minimum = "2.0.0") {
   const { entry } = await ledger.proposeGrant({
     epoch: 1, op_type: "EDITION_POINTER_SET", op_id: "edition",
-    payload: { edition_id: "ed", bundle_sha256: sha256Hex("bundle"), min_shell_version: "2.0.0",
+    payload: { edition_id: "ed", bundle_sha256: sha256Hex("bundle"), min_shell_version: minimum,
       publication_rev: 1, release_epoch: 1, approval_id: "edition-approval" },
   });
   return { op_id: "edition", epoch: 1, ref_seq: entry.seq };
@@ -1671,14 +1671,18 @@ async function withdrawEdition(ledger: TwoPhaseLedger) {
   await ledger.recordRestriction({ op_type: "WITHDRAW_EDITION", epoch: 1, op_id: "withdraw", payload: { edition_id: "ed" } });
 }
 
+async function reinstateEdition(ledger: TwoPhaseLedger, epoch: number) {
+  const { entry } = await ledger.proposeGrant({
+    op_id: "restore", op_type: "REINSTATE_EDITION", epoch, payload: { edition_id: "ed" },
+  });
+  await ledger.commitGrant({ op_id: "restore", epoch, ref_seq: entry.seq });
+}
+
 function reinstateBeforeEpoch(ledger: TwoPhaseLedger) {
   const record = ledger.recordRestriction.bind(ledger);
   vi.spyOn(ledger, "recordRestriction").mockImplementationOnce(async request => {
     expect(request.op_type).toBe("EPOCH_INCREMENT");
-    const { entry } = await ledger.proposeGrant({
-      op_id: "restore", op_type: "REINSTATE_EDITION", epoch: 1, payload: { edition_id: "ed" },
-    });
-    await ledger.commitGrant({ op_id: "restore", epoch: 1, ref_seq: entry.seq });
+    await reinstateEdition(ledger, 1);
     return record(request);
   });
 }
@@ -2117,19 +2121,52 @@ describe("standalone emergency rollback", () => {
     expect(await f.coord.readLease()).toBeNull();
   });
 
-  it("checks an edition reinstatement before standalone rollback changes pointers", async () => {
+  it.each(["2.0.0", "v2.0.0"])("checks reinstatement before standalone pointer reversion (minimum %s)", async minimum => {
     const f = emergency();
-    await f.forward("2.0.0");
+    if (minimum === "2.0.0") {
+      await f.forward(minimum);
+      Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2 });
+    } else {
+      // Publication validates the version, so seed the legacy value in the ledger.
+      await f.ledger.commitGrant(await proposeEdition(f.ledger, minimum));
+      f.primary.isPointerActivatedAndApprovalConsumed = async id => id === "edition-approval";
+    }
+    f.params.authorization.expected_epoch = 1;
     await withdrawEdition(f.ledger);
-    Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: 1 });
     reinstateBeforeEpoch(f.ledger);
     const revert = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback");
     await expect(f.run()).rejects.toBeInstanceOf(IncompatibleShellError);
     const state = await f.ledger.reconstruct();
     expect(state.epoch).toBe(2);
     expect(state.witnessedSeq).toBe(state.logASeq);
+    expect(state.withdrawnEditions.has("ed")).toBe(false);
     expect(revert).not.toHaveBeenCalled();
     expect(f.provider.rollbackCalls).toEqual([]);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it.each(["pointer reversion", "conflict retry"])("checks reinstatement during %s before emergency dispatch", async phase => {
+    const f = emergency();
+    await f.forward("2.0.0");
+    await withdrawEdition(f.ledger);
+    Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: 1 });
+    const send = vi.spyOn(f.provider, "rollback");
+    if (phase === "pointer reversion") {
+      f.primary.revertEditionPointersBeforeShellRollback = epoch => reinstateEdition(f.ledger, epoch);
+    } else {
+      send.mockImplementationOnce(async () => {
+        await reinstateEdition(f.ledger, 2);
+        return { status: 409 };
+      });
+    }
+    await expect(f.run()).rejects.toBeInstanceOf(IncompatibleShellError);
+    expect(send).toHaveBeenCalledTimes(phase === "pointer reversion" ? 0 : 1);
+    expect(f.provider.productionDeploymentId).toBe("dpl-B");
+    if (phase === "conflict retry") {
+      expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({ phase: "REJECTED", refusals: [409] });
+      await expect(f.open().recoverOrEmergencyRollback(successor("dpl-C", f.primary)))
+        .resolves.toMatchObject({ status: "released_refused" });
+    }
     expect(await f.coord.readLease()).toBeNull();
   });
 

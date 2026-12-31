@@ -949,13 +949,18 @@ export class SerializedShellCoordinator {
         held = await this.journal.advance(held, "EPOCH_PENDING");
         const epoch_seq = await this.witnessRollbackEpoch(newEpoch, dispatch.context.epoch_op_id, params.primaryDbRecovered);
         held = await this.journal.advance(held, "EPOCH_WITNESSED", { epoch_seq });
-        checkRollbackMinimums(
-          params.rollbackTargetShellVersion, await this.ledger.reconstruct(), params.activeEditionMinShellVersions, "emergency",
-        );
       }
 
       // Step 7: Revalidate before changing pointers, then again before every POST.
-      await check(held.etag);
+      const checkBeforeMutation = async () => {
+        if (dispatch?.context.kind === "emergency") {
+          checkRollbackMinimums(
+            params.rollbackTargetShellVersion, await this.ledger.reconstruct(), params.activeEditionMinShellVersions, "emergency",
+          );
+        }
+        await check(held.etag);
+      };
+      await checkBeforeMutation();
       if (params.primaryDbRecovered && params.primary) {
         await params.primary.revertEditionPointersBeforeShellRollback(newEpoch);
       }
@@ -977,7 +982,7 @@ export class SerializedShellCoordinator {
         action: "ROLLBACK", targetDeploymentId: params.rollbackTargetDeploymentId,
         token: params.newToken, retryBackoffMs: params.retryBackoffMs,
         beforeSend: async () => {
-          await check(held.etag);
+          await checkBeforeMutation();
           if (dispatch) held = await this.journal.advance(held, "DISPATCHING");
         },
         onRefused: dispatch && (async status => {
