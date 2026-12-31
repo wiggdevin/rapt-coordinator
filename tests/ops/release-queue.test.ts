@@ -8,6 +8,7 @@ const verify = workflow.split("\n  verify:\n")[1]!.split("\n  publish:")[0]!;
 
 it("runs release verification with disposable Postgres and both database URLs", () => {
   expect(verify).toMatch(/^    services:\n      postgres:\n        image: postgres:16\./m);
+  expect(verify).toContain("        ports:\n          - 127.0.0.1:5432:5432\n");
   for (const key of ["DATABASE_URL", "DATABASE_DIRECT_URL"]) {
     expect(verify.split("\n")).toContain("      " + key + ": postgresql://postgres@localhost:5432/print_test");
   }
@@ -19,13 +20,15 @@ it("requires the release JSON report and checks it before packaging", () => {
   const check = lines.indexOf('        run: node docs/ops/check-release-queue.mjs "$RUNNER_TEMP/release-tests.json"');
   expect(test).toBeGreaterThan(-1);
   expect(check).toBeGreaterThan(test);
+  const step = verify.split("\n      - ").find(block => block.includes("node docs/ops/check-release-queue.mjs"));
+  expect(step).not.toMatch(/^\s*["']?if["']?\s*:/m);
   expect(lines.indexOf("      - run: npm run build")).toBeGreaterThan(check);
   expect(workflow).not.toContain("continue-on-error");
 });
 
 const queue = ["queue/postgres", "queue/rate", "queue/recovery"];
 it.each(["passed", "empty", "pending", "todo", "failed", "file failure", "report failure", "duplicate",
-  "missing queue/postgres", "missing queue/rate", "missing queue/recovery", "no queue", "new queue file",
+  "missing queue/postgres", "missing queue/rate", "missing queue/recovery", "no queue", "new queue file", "nested queue file",
   "extra pending queue", "outside database skip"])("checks release queue results — %s", scenario => {
   // Child processes resolve symlinked node_modules in scratch checkouts.
   const cwd = realpathSync(mkdtempSync(resolve("node_modules/.release-")));
@@ -35,6 +38,10 @@ it.each(["passed", "empty", "pending", "todo", "failed", "file failure", "report
     const files = scenario === "no queue" ? [] : queue;
     for (const file of files) writeFileSync(path(file), "");
     if (scenario === "new queue file") writeFileSync(path("queue/extra"), "");
+    if (scenario === "nested queue file") {
+      mkdirSync(join(cwd, "tests/queue/sub"));
+      writeFileSync(path("queue/sub/extra"), "");
+    }
 
     const resultFor = (file: string, status = "passed") => ({
       name: path(file), status: "passed", assertionResults: [{ status }],
@@ -55,6 +62,7 @@ it.each(["passed", "empty", "pending", "todo", "failed", "file failure", "report
     });
     expect(result.status, result.stderr).toBe(scenario === "passed" ? 0 : 1);
     if (scenario.startsWith("missing ")) expect(result.stderr).toContain("tests/" + scenario.slice(8) + ".test.ts");
+    if (scenario === "nested queue file") expect(result.stderr).toContain("tests/queue/sub/extra.test.ts");
     if (scenario === "new queue file") expect(result.stderr).toContain("tests/queue/extra.test.ts");
   } finally {
     rmSync(cwd, { recursive: true, force: true });

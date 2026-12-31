@@ -5,8 +5,13 @@ import { writeFileSync } from "node:fs";
 export default class KnownFailures {
   onInit(vitest) {
     // A project can override the worker environment without changing the reporter process.
-    this.plain = !vitest.vite.config.configFile && vitest.projects.every(project =>
-      !project.vite.config.configFile && !Object.hasOwn(project.config.env ?? {}, "RAPT_LIVE_STAGING"));
+    this.plain = !vitest.vite.config.configFile && vitest.projects.length === 1 &&
+      vitest.projects.every(project =>
+        project.isRootProject() && !project.vite.config.configFile &&
+        project.config.environment === "node" &&
+        !project.config.setupFiles.length && !project.config.globalSetup.length &&
+        !Object.values(project.config.poolOptions ?? {}).some(opts => opts?.execArgv?.length) &&
+        !Object.hasOwn(project.config.env ?? {}, "RAPT_LIVE_STAGING"));
   }
 
   onTestRunEnd(modules, unhandledErrors) {

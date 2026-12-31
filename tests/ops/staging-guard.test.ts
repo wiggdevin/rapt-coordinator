@@ -127,17 +127,14 @@ it("refuses continue-on-error anywhere in the workflow", () => {
   expect(workflow).not.toContain("continue-on-error");
 });
 
-it.each(["live", "chaos", "load"])("requires assertions and both reporters for %s", suite => {
+it.each(["live", "chaos", "load"])("pins the package script and exact staging command for %s", suite => {
   const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
   const folder = suite === "live" ? "storage/live" : suite;
   expect(scripts["test:" + suite]).toBe("vitest run tests/" + folder + "/ --passWithNoTests");
   const commands = workflow.split("\n").filter(line => line.trim().startsWith("npm run test:" + suite + " "));
-  expect(commands).toHaveLength(1);
-  const command = commands[0]!;
-  expect(command).not.toMatch(/(?:^|\s)(?:-c|--config|--workspace|-r|--root)(?:=|\s|$)/);
-  expect(command.trim().split(/\s+/)).toEqual(expect.arrayContaining([
-    "--expect.requireAssertions", "--reporter=json", "--reporter=./docs/ops/known-failures.mjs",
-  ]));
+  expect(commands).toEqual([
+    `          npm run test:${suite} -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/${suite}.json" >/dev/null 2>&1`,
+  ]);
 });
 
 it.each(["live", "chaos", "load"])("exports the staging flag before running %s", suite => {

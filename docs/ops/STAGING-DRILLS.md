@@ -2,8 +2,9 @@
 
 Use **Actions → Staging drills → Run workflow**, select **main**, then choose a
 suite. The CLI equivalent is `gh workflow run staging-drills.yml --ref main -f suite=all`.
-Only **`deployment_gate: true`** in `summary.json` counts. It requires a successful
-`suite=all` run on `refs/heads/main`. Individual suites are diagnostic. Runs never overlap.
+Deployment proof requires a green job and **`deployment_gate: true`** in
+`summary.json` for a `suite=all` run on `refs/heads/main`.
+Individual suites are diagnostic. Runs never overlap.
 
 | Choice | Path | What a green job establishes |
 | --- | --- | --- |
@@ -88,6 +89,9 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 | `invariant_violations`, `duplicate_vendor_orders`, `lost_acknowledged_writes`, `withdrawal_resurrections` | Exactly zero each |
 
 ## Reading evidence
+
+The gate prints its final line before the sensitive-value scan, so the job
+must also finish green even when the log says `deployment_gate: true`.
 
 Download `staging-drills-<run-id>-<attempt>` within 14 days. Check that the
 job is green and `summary.json` has `deployment_gate: true`, the expected

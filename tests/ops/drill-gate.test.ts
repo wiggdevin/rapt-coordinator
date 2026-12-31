@@ -18,11 +18,11 @@ beforeEach(() => {
 afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
 // Keep the worker responsive to Vitest's task updates during nested test runs.
-async function report(suite: string, staging: string | null = "1") {
+async function report(suite: string, staging: string | null = "1", options: string[] = []) {
   const folder = suite === "live" ? "storage/live" : suite;
   const child = spawn(process.execPath, [vitest, "run", "tests/" + folder + "/", "--passWithNoTests",
     "--expect.requireAssertions", "--reporter=json", "--reporter=" + reporter, "--outputFile.json=" + suite + ".json",
-    "--maxWorkers=2", "--minWorkers=1"], {
+    "--maxWorkers=2", "--minWorkers=1", ...options], {
     cwd, stdio: "ignore",
     env: {
       PATH: process.env.PATH, RUNNER_TEMP: cwd, GITHUB_SHA: sha, RAPT_FAILURES_FILE: join(cwd, suite + "-failures.json"),
@@ -76,6 +76,38 @@ it.each(["config", "projects"])("rejects a vitest.%s override seen only by worke
   expect(await report("live")).toBe(0);
   expect(check("live", false).stderr).toContain("RAPT_LIVE_STAGING");
 }, 15000);
+
+it.each(["config", "projects", "workspace", "forks", "threads", "environment", "config only"])(
+  "records staging false for %s worker configuration", async kind => {
+    const override = 'process.env.RAPT_LIVE_STAGING = "0";';
+    const options: string[] = [];
+    writeFileSync(join(cwd, "setup.mjs"), override);
+    if (kind === "forks" || kind === "threads") {
+      const argv = "--poolOptions." + kind + ".execArgv=";
+      options.push("--pool=" + kind, argv + "--import", argv + "./setup.mjs");
+    } else if (kind === "environment") {
+      writeFileSync(join(cwd, "environment.mjs"), `
+        export default { name: "custom", transformMode: "ssr", setup() {
+          ${override}
+          return { teardown() {} };
+        } };`);
+      options.push("--environment=./environment.mjs");
+    } else if (kind === "config only") {
+      writeFileSync(join(cwd, "vitest.config.mjs"), "export default {};");
+    } else {
+      const project = { test: { setupFiles: ["./setup.mjs"] } };
+      const config = kind === "config" ? project : [project];
+      writeFileSync(join(cwd, "vitest." + kind + ".mjs"), "export default " + JSON.stringify(config));
+    }
+    const expected = kind === "config only" ? "1" : "0";
+    writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header +
+      `it("worker flag", () => expect(process.env.RAPT_LIVE_STAGING).toBe("${expected}"));`);
+    expect(await report("live", "1", options)).toBe(0);
+    const metadata = JSON.parse(readFileSync(join(cwd, "live-failures.json"), "utf8"));
+    expect(metadata.staging).toBe(false);
+    expect(check("live", false).stderr).toContain("RAPT_LIVE_STAGING");
+  }, 15000,
+);
 
 for (const suite of ["chaos", "live"]) {
   it.each([["missing", null], ["0", "0"], ["padded", " 1"]] as const)(suite + " red when flag is %s", async (_, flag) => {
