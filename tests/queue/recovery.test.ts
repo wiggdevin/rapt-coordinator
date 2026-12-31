@@ -190,6 +190,50 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
   });
 
+  it("keeps two reservations without a dispatched request cancellable", async () => {
+    await open();
+    const start = vi.fn(async () => {});
+    await queue.enqueue(task);
+    await queue.work(async (_, _key, _signal, attempt) => {
+      await attempt.beforeRequest();
+      await attempt.beforeRequest();
+      await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now()+interval '1 minute'`);
+      await attempt.dispatch!(start);
+    });
+    await vi.waitFor(async () => expect(await sql(`SELECT state, output->'replay' AS replay FROM ${schema}.job
+      WHERE state<'active' AND output->>'deferrals'='1'`)).toEqual([{ state: "created", replay: false }]), wait);
+    expect(start).not.toHaveBeenCalled();
+    expect(await queue.cancel(task)).toBe(true);
+  });
+
+  it("keeps an accepted cancel in replay through a held confirmation 404 and a later cooldown", async () => {
+    await open();
+    const { work, saved, store, fetchImpl } = setup();
+    saved.order.attention = "on_hold";
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+      .mockResolvedValueOnce(json({ outcome: "Cancelled" }))
+      .mockImplementationOnce(async () => {
+        await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now()+interval '1 minute'`);
+        return json({ outcome: "EntityNotFound" }, 404);
+      })
+      .mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }))
+      .mockResolvedValueOnce(json({ outcome: "Ok", order: { ...wire, status: { stage: "Cancelled" } } }));
+    await queue.enqueue(cancel);
+    await work();
+    await vi.waitFor(async () => expect(await sql(`UPDATE ${schema}.job SET start_after=now()
+      WHERE state='retry' AND output->>'deferrals'='1' RETURNING id`)).toHaveLength(1), wait);
+    await vi.waitFor(async () => expect(await sql(`SELECT 1 FROM ${schema}.job
+      WHERE state<'active' AND output->>'deferrals'='2' AND started_on IS NULL`)).toHaveLength(1), wait);
+    expect(await queue.cancel(cancel)).toBe(false);
+    expect(await sql(`SELECT state, output->'replay' AS replay FROM ${schema}.job WHERE state<'active'`))
+      .toEqual([{ state: "retry", replay: true }]);
+    expect(store.recordCancellation).not.toHaveBeenCalled();
+    await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now(); UPDATE ${schema}.job SET start_after=now() WHERE state='retry'`);
+    await vi.waitFor(() => expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: true }), wait);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "POST", "GET", "GET", "GET"]);
+    expect(alerts).toEqual([]);
+  });
+
   it("preserves retry when a hold commits between cancel actions GET and POST", async () => {
     await open();
     const { work, vendor, fetchImpl } = setup();
@@ -826,12 +870,13 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
       replay.push(attempt.replay);
       if (++calls === 1) throw new PrintHttpError(503);
       if (calls === 2) await sql(`INSERT INTO ${schema}.vendor_rate(vendor,available_at,blocked_until)
-        VALUES ('prodigi',now(),now()+interval '1 second')`);
+        VALUES ('prodigi',now(),now()+interval '1 minute')`);
       await attempt.beforeRequest();
     });
+    await vi.waitFor(async () => expect(await sql(`SELECT retry_count, output->'replay' AS replay FROM ${schema}.job WHERE output->>'deferrals'='1'`))
+      .toEqual([{ retry_count: 1, replay: true }]), wait);
+    await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now(); UPDATE ${schema}.job SET start_after=now() WHERE state='retry'`);
     await vi.waitFor(() => expect(replay).toEqual([false, true, true]), wait);
-    expect(await sql(`SELECT retry_count FROM ${schema}.job WHERE output->>'deferrals'='1' OR id<>(
-      SELECT id FROM ${schema}.job ORDER BY completed_on LIMIT 1)`)).toEqual([{ retry_count: 1 }]);
   });
 
   it("keeps one-shot tombstones, refuses attempted withdrawal and isolates live counts", async () => {
