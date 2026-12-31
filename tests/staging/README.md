@@ -17,3 +17,45 @@ its absence and rebuilds it under a new database OID. It checks playable
 bundle resolution from a new session, then removes the database. This
 covers the drill schema and signed ledger. Media delivery, production
 roles and the staging database remain outside this check.
+
+## Drill 08 bridge
+
+Spread `workerDrills(callDeletion)` from `worker.ts` after the database drills.
+Run serially because SQL counting observes the runner's pg connections.
+Use the loopback Postgres settings above, a sandbox-only `PRODIGI_API_KEY`
+and `PRINT_ASSET_ALLOWED_HOSTS` restricted to synthetic artwork. Leave callbacks
+unset. The worker accepts only `https://api.sandbox.prodigi.com/v4.0`.
+
+The workflow bridge starts the pinned `rapt-private/dist/drills/deletion.js`
+once per call. Send one JSON object on stdin. Resolve with the parsed compact
+stdout object `{requests:{logA,postgres},result}`. Counts are per-call deltas
+including retries and refusals. Include zero counts for unused providers. The worker adds them once. Reject on exit 1
+with empty stdout. Keep requests, artwork URLs and replies out of the logs.
+Every operation is idempotent and receives `orderId`, `generation` (1) and `op`.
+
+| op | Additional input | Required result |
+| --- | --- | --- |
+| prepare | None | `artworkUrl`, `artworkSha256` (verified lowercase hex), `artworkExpiresAt` (UTC ISO, over 24 hours left) |
+| begin | None | `generation` after committing `DELETING` in the primary, before the ledger append |
+| delete | `vendor` set to `prodigi`, `vendorOrderId` and `ledger: {seq, headHash}` from the witnessed DELETE_ORDER | `ticketId`, positive integer `expectedCompletionDays`, `objects_and_versions_absent` and `receipt_provisional_while_vendor_outstanding` both true after fresh checks |
+| cleanup | None | `{}` after cleaning the scoped fixture on success or failure |
+
+The coordinator tests a disposable generation table and two database sessions.
+The private child owns media cleanup and the provisional receipt. The loopback
+test uses synthetic child replies. The staging runner needs the workflow bridge
+before it can produce live drill 08 evidence.
+
+The normal sandbox path makes four calls under `/v4.0` in order.
+
+1. `POST /orders` with one synthetic order and a stable idempotency key.
+2. `GET /orders/{id}/actions` to check cancellation availability.
+3. `POST /orders/{id}/actions/cancel` when available.
+4. `GET /orders/{id}` to confirm cancellation.
+
+On replay, a worker missing the binding can look up
+`GET /orders?merchantReferences=…` before resubmitting with the same key.
+Every HTTP attempt counts, including retries. The drill fails without a
+cancel attempt and confirmed cancellation. Success leaves a cancelled
+sandbox order and its history. Prodigi may retain the artwork. The drill
+does not erase vendor records or prove asset removal. The deletion ticket
+stays outstanding and the receipt remains provisional.

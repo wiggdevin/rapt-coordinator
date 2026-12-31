@@ -5,6 +5,6 @@
     "rootDir": "../..",
     "outDir": "../../dist/staging"
   },
-  "include": ["run.ts", "private.ts"],
+  "include": ["run.ts", "private.ts", "worker-loopback.ts"],
   "exclude": []
 }

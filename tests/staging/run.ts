@@ -10,7 +10,7 @@ import { databaseDrills, guardPostgres } from "./postgres.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
-const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel" };
+const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", print: "prodigi-sandbox" };
 let stage = "preflight";
 function report(error: unknown) {
   const classes = [AssertionError, StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError];

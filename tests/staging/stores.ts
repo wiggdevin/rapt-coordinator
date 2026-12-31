@@ -19,7 +19,7 @@ export type Fault = {
 export let failedResponse = "";
 export function resetResponse() { failedResponse = ""; }
 
-export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0 };
+export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0, print: 0 };
 export const removed = { logA: 0, witnessB: 0 };
 export const started = Date.now();
 const child = process.argv[2] === "writer";
