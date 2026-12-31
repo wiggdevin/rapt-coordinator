@@ -931,7 +931,7 @@ export function defineDrill02(stores: StoreFactory): void {
       const traceLength = world.primary.trace.length;
 
       const result = await takeover(world, { primaryDbRecovered: false });
-      expect(result).toEqual({ status: "rolled_back", opId: OP, newEpoch: 2, productionDeploymentId: "dpl-A" });
+      expect(result).toEqual({ status: "rolled_back", opId: OP, newEpoch: 2, productionDeploymentId: "dpl-A", pointersPending: true });
       expect(world.primary.trace.length).toBe(traceLength);
       expect(world.primary.revertCalls).toEqual([]);
       expect((await readDecisions(world.logA)).get(OP)!.record).toMatchObject({ decision: "ABORT", ref_intent_id: INTENT });
