@@ -20,7 +20,9 @@ export type VerifiedDecision = Fields & { hash: string };
 // Reopening a persistent namespace requires explicitly provisioned keys.
 let localKeys: CheckpointKeys | undefined;
 
-export class DecisionSigningKeyError extends RecoveryFailClosedError {}
+export class DecisionSigningKeyError extends RecoveryFailClosedError {
+  constructor(message: string, readonly epoch = 0) { super(message); }
+}
 
 export class DecisionProof {
   readonly #keys: CheckpointKeys;

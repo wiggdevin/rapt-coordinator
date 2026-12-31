@@ -42,19 +42,20 @@ export class PreconditionFailedError extends Error {
 export * from "./cipher.js";
 export * from "./errors.js";
 
-class SupersededByEpochError extends PreconditionFailedError {
+export class SupersededByEpochError extends PreconditionFailedError {
   override name = "SupersededByEpochError";
   constructor(override readonly epoch: number) { super(`Operation superseded by epoch ${epoch}`); }
 }
 
-class OccupiedDecisionError extends PreconditionFailedError {}
+class OccupiedDecisionError extends PreconditionFailedError {
+  constructor(override readonly epoch: number) { super("Decision name occupied without valid proof"); }
+}
 class DecisionMismatch extends LedgerIntegrityError {}
 
 type AbortRequest = { epoch: number; op_id: string; ref_seq?: number; ref_intent_id?: string };
 type AbortOutcome =
   | { sealed: true; entry: LogAEntry; witnessHead: WitnessHead }
-  | { sealed: false; reason: "occupied_without_valid_proof" | "no_signing_key" }
-  | { sealed: false; reason: "superseded"; epoch: number };
+  | { sealed: false; reason: "occupied_without_valid_proof" | "no_signing_key" | "superseded"; epoch: number };
 
 type DecisionOutcome =
   | { status: "absent" | "invalid" }
@@ -641,22 +642,34 @@ export class TwoPhaseLedger {
     });
   }
 
+  private async existingDecision(params: DecisionRequest, current: number) {
+    const outcome = await this.getDecisionOutcome(params.op_id);
+    if (outcome.status === "superseded") throw new SupersededByEpochError(outcome.epoch);
+    if (outcome.status === "invalid") throw new OccupiedDecisionError(current);
+    if (!("decision" in outcome)) return;
+    if (params.decision === "ABORT" && outcome.decision.record.decision === "COMMIT") {
+      throw new PreconditionFailedError("Already committed");
+    }
+    return outcome.decision;
+  }
+
   private async decide(params: DecisionRequest, prefix: Prefix) {
     checkIds(params);
     const proposal = params.ref_seq ? atSeq(prefix, params.ref_seq) : undefined;
+    const current = prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0;
     const prior = this.finished(prefix, params.op_id);
     if (prior) {
+      if (prior.kind === "COMMIT" && params.decision === "ABORT") throw new PreconditionFailedError("Already committed");
       if (prior.kind !== params.decision || prior.ref_seq !== params.ref_seq ||
           prior.ref_intent_id !== params.ref_intent_id) throw new PreconditionFailedError("Decision reference mismatch");
       const stored = await this.storedDecision(params.op_id);
-      if (!stored) throw new OccupiedDecisionError("Decision proof unavailable");
+      if (!stored) throw new OccupiedDecisionError(current);
       this.checkDecision(prior, stored, proposal?.entry_hash);
       return stored;
     }
-    const current = prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0;
     if (params.ref_intent_id && [...(prefix.related ?? []), ...prefix.entries].some(e =>
         e.op_id === params.op_id && e.kind === "PROPOSE")) {
-      const existing = await this.getDecision(params.op_id);
+      const existing = await this.existingDecision(params, current);
       if (existing?.record.ref_intent_id !== params.ref_intent_id) throw new PreconditionFailedError("ABORT proposal mismatch");
     }
     const requested = params.epoch ?? proposal?.epoch ?? (current || 1);
@@ -681,13 +694,8 @@ export class TwoPhaseLedger {
     try { serialized = this.decisions.seal({ record, epoch, proposalHash }); }
     catch (error) {
       if (!(error instanceof DecisionSigningKeyError)) throw error;
-      const prior = await this.getDecisionOutcome(params.op_id);
-      if (prior.status === "superseded") throw new SupersededByEpochError(prior.epoch);
-      if (prior.status === "invalid") throw new OccupiedDecisionError("Decision name occupied without valid proof");
-      if ("decision" in prior && prior.decision.record.decision === "COMMIT" && params.decision === "ABORT") {
-        throw new PreconditionFailedError("Already committed");
-      }
-      throw error;
+      await this.existingDecision(params, current);
+      throw new DecisionSigningKeyError(error.message, current);
     }
     const key = decisionKey(params.op_id);
     await this.waitForPrime();
@@ -698,12 +706,8 @@ export class TwoPhaseLedger {
       this.reader.cache.remember(key, await this.logA.putIfAbsent(key, serialized));
     } catch (error) {
       if (!(error instanceof PreconditionFailedError || error instanceof StorageUnavailableError)) throw error;
-      const outcome = await this.getDecisionOutcome(params.op_id);
-      if (outcome.status === "superseded") throw new SupersededByEpochError(outcome.epoch);
-      if (outcome.status === "invalid") throw new OccupiedDecisionError("Decision name occupied without valid proof");
-      if (!("decision" in outcome)) throw error;
-      const prior = outcome.decision;
-      if (prior.epoch !== epoch || prior.proposalHash !== proposalHash ||
+      const prior = await this.existingDecision(params, current);
+      if (!prior || (record.decision === "COMMIT" && prior.epoch !== epoch) || prior.proposalHash !== proposalHash ||
           prior.record.decision !== record.decision || prior.record.ref_seq !== record.ref_seq ||
           prior.record.ref_intent_id !== record.ref_intent_id) throw error;
       return prior;
@@ -797,8 +801,8 @@ export class TwoPhaseLedger {
     try { return { sealed: true, ...await this.abortGrant(params) }; }
     catch (error) {
       if (error instanceof SupersededByEpochError) return { sealed: false, reason: "superseded", epoch: error.epoch };
-      if (error instanceof OccupiedDecisionError) return { sealed: false, reason: "occupied_without_valid_proof" };
-      if (error instanceof DecisionSigningKeyError) return { sealed: false, reason: "no_signing_key" };
+      if (error instanceof OccupiedDecisionError) return { sealed: false, reason: "occupied_without_valid_proof", epoch: error.epoch };
+      if (error instanceof DecisionSigningKeyError) return { sealed: false, reason: "no_signing_key", epoch: error.epoch };
       throw error;
     }
   }
@@ -885,11 +889,11 @@ export class TwoPhaseLedger {
    * Complete orphaned decisions and witness the tail. Signed ledgers discover
    * candidates via pending markers and open proposals after a verified prefix.
    */
-  async reconcilePendingDecisions(currentEpoch: number): Promise<{ drivenCommits: string[]; drivenAborts: string[] }> {
-    return this.withReports(() => this.reconcile(currentEpoch));
+  async reconcilePendingDecisions(_currentEpoch: number): Promise<{ drivenCommits: string[]; drivenAborts: string[] }> {
+    return this.withReports(() => this.reconcile());
   }
 
-  private async reconcile(currentEpoch: number) {
+  private async reconcile() {
     if (this.payloadFailure) throw this.payloadFailure;
     const drivenCommits: string[] = [];
     const drivenAborts: string[] = [];
@@ -917,10 +921,6 @@ export class TwoPhaseLedger {
         lock.check();
         const stored = await this.getDecision(dec.op_id);
         if (!stored) continue;
-        if (stored.epoch < currentEpoch) {
-          this.reportDecision(decisionKey(dec.op_id), dec.ref_seq);
-          continue;
-        }
         if (stored.hash !== initial.decisionMap.get(dec.op_id)?.hash || canonicalJson(stored.record) !== canonicalJson(dec)) {
           throw new RecoveryFailClosedError("Orphaned decision changed during reconciliation");
         }

@@ -1,9 +1,10 @@
 import { generateKeyPairSync } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
+import { Checkpoints } from "../../src/ledger/checkpoint.js";
 import { DecisionProof } from "../../src/ledger/decision.js";
 import { entryKey } from "../../src/ledger/protocol.js";
-import { canonicalJson, decisionKey, sha256Hex, TwoPhaseLedger, type CacheEvent } from "../../src/ledger/wal.js";
+import { canonicalJson, decisionKey, sha256Hex, SupersededByEpochError, TwoPhaseLedger, type CacheEvent } from "../../src/ledger/wal.js";
 import { fakeStores, runtime } from "./fakes.js";
 
 const keys = () => ({ ledgerId: "proof-test", ...generateKeyPairSync("ed25519") });
@@ -84,13 +85,13 @@ for (const decision of ["COMMIT", "ABORT"] as const) {
       }
     });
 
-  it("refuses to promote an earlier " + decision + " into the caller's epoch", async () => {
-    const { writer, ref, open, fake } = await fixture(false);
-    await writer.writeAtomicDecision({ ...ref, decision });
+  it.each([1, 3])("reconciles a pending " + decision + " at its signed epoch for caller epoch %i", async epoch => {
+    const { writer, ref, open } = await fixture(false);
+    await writer.writeAtomicDecision({ ...ref, decision, epoch: 2 });
     const { ledger } = open();
-    expect(await ledger.reconcilePendingDecisions(2)).toEqual({ drivenCommits: [], drivenAborts: [] });
-    expect(fake.r2.has(entryKey(3))).toBe(false);
-    expect((await ledger.reconstruct()).withdrawnCopies.has("copy")).toBe(true);
+    const result = await ledger.reconcilePendingDecisions(epoch);
+    expect(decision === "COMMIT" ? result.drivenCommits : result.drivenAborts).toEqual([ref.op_id]);
+    expect(await ledger.findSequencedDecisionForOp(ref.op_id)).toMatchObject({ kind: decision, epoch: 2 });
   });
 
   it("rejects a sequenced " + decision + " whose proof is missing", async () => {
@@ -172,21 +173,61 @@ it("terminal state reports superseded by epoch on lookup and retry", async () =>
   expect((await ledger.audit()).withdrawnCopies.has("copy")).toBe(true);
 });
 
-it("checkpoint issuance retires an overtaken decision and recovers after a future caller epoch", async () => {
-  const { writer, fake, open } = await fixture(false);
-  const put = vi.spyOn(writer, "commitGrant").mockImplementationOnce(async ref => {
-    await writer.writeAtomicDecision({ ...ref, decision: "COMMIT" });
+async function interruptedCheckpoint(mode: "void" | "invalid" | "absent") {
+  const f = await fixture(false);
+  const { writer, fake } = f;
+  const commit = vi.spyOn(writer, "commitGrant").mockImplementationOnce(async ref => {
+    if (mode === "void") await writer.writeAtomicDecision({ ...ref, decision: "COMMIT" });
+    if (mode === "invalid") fake.r2.set(decisionKey("old"), { body: "{}", etag: '"bad"' });
     throw new Error("interrupted");
   });
   await expect(writer.writeBaselineCheckpoint(1, "old")).rejects.toThrow("interrupted");
-  put.mockRestore();
+  commit.mockRestore();
   await writer.recordRestriction(bump);
+  return f;
+}
+
+it("refuses the same checkpoint ID before retrying an overtaken commit", async () => {
+  const { writer } = await interruptedCheckpoint("void");
+  const commit = vi.spyOn(writer, "commitGrant");
+  await expect(writer.writeBaselineCheckpoint(2, "old")).rejects.toBeInstanceOf(SupersededByEpochError);
+  expect(commit).not.toHaveBeenCalled();
+});
+
+it("checkpoint issuance retires a void marker without trying to abort it and recovers after a future epoch", async () => {
+  const { writer, fake, open } = await interruptedCheckpoint("void");
+  const abort = vi.spyOn(writer, "tryAbortGrant");
   await expect(writer.writeBaselineCheckpoint(3, "new")).rejects.toThrow(/ahead/);
-  await expect(writer.writeBaselineCheckpoint(2, "old")).rejects.toMatchObject({ name: "SupersededByEpochError", epoch: 2 });
   await writer.writeBaselineCheckpoint(2, "new");
+  expect(abort).not.toHaveBeenCalled();
   expect(fake.r2.has("pending/old.json")).toBe(false);
   expect(await open().ledger.reconstruct()).toEqual(await writer.audit());
   expect(await writer.getDecision("old")).toBeNull();
+});
+
+it("retires a checkpoint marker when an invalid proof occupies the ABORT name", async () => {
+  const { writer, fake } = await interruptedCheckpoint("invalid");
+  fake.r2.set("pending/old.json", { body: "pending", etag: '"old"' });
+  await writer.writeBaselineCheckpoint(2, "new");
+  expect(fake.r2.has("pending/old.json")).toBe(false);
+  expect(await writer.findSequencedDecisionForOp("old")).toBeNull();
+});
+
+it("preserves an undecided checkpoint when retirement requires a signing key", async () => {
+  const { open, fake } = await interruptedCheckpoint("absent");
+  fake.r2.set("pending/old.json", { body: "pending", etag: '"old"' });
+  await expect(open().ledger.writeBaselineCheckpoint(2, "new")).rejects.toThrow("Decision signing key required");
+  expect(fake.r2.has("pending/old.json")).toBe(true);
+});
+
+it("excludes void proposals from the checkpoint image but retains genuinely open proposals", async () => {
+  const { writer, open, signing, ref } = await interruptedCheckpoint("void");
+  const { seq } = await writer.writeBaselineCheckpoint(2, "new");
+  const { logA, cipher } = open();
+  const cp = new Checkpoints(logA, cipher, signing);
+  const proposal = await writer.findProposalForOp("new");
+  const image = await cp.load(await writer.getProposalPayload("new"), proposal!, seq);
+  expect(image.open.map(e => e.op_id)).toEqual([ref.op_id]);
 });
 
 it.each(["COMMIT", "ABORT"] as const)("finished operations return the original %s before epoch comparison", async decision => {
@@ -228,12 +269,12 @@ it.each(["wrong proposal", "wrong epoch", "wrong signature"])("getDecision valid
 
 it("typed outcomes for the rollback path distinguish unsealed decisions", async () => {
   const { writer, ref, fake, open } = await fixture(true);
-  expect(await open().ledger.tryAbortGrant(ref)).toEqual({ sealed: false, reason: "no_signing_key" });
+  expect(await open().ledger.tryAbortGrant(ref)).toEqual({ sealed: false, reason: "no_signing_key", epoch: 1 });
   fake.r2.set(decisionKey("bad"), { body: "{}", etag: '"bad"' });
   expect(await writer.tryAbortGrant({ epoch: 1, op_id: "bad", ref_intent_id: "i" }))
-    .toEqual({ sealed: false, reason: "occupied_without_valid_proof" });
+    .toEqual({ sealed: false, reason: "occupied_without_valid_proof", epoch: 1 });
   await writer.writeAtomicDecision({ ...ref, decision: "COMMIT" });
-  await expect(open().ledger.tryAbortGrant(ref)).rejects.toThrow(/committed/);
+  for (const ledger of [writer, open().ledger]) await expect(ledger.tryAbortGrant(ref)).rejects.toThrow("Already committed");
   await writer.recordRestriction(bump);
   expect(await writer.tryAbortGrant(ref)).toEqual({ sealed: false, reason: "superseded", epoch: 2 });
   expect(await writer.tryAbortGrant({ op_id: "free", epoch: 1, ref_intent_id: "i" }))
@@ -250,4 +291,60 @@ it("recordRestriction stays durable behind an unwitnessed COMMIT with invalid pr
   expect(result.witnessed).toBe(false);
   expect(fake.r2.has(entryKey(result.entry.seq))).toBe(true);
   expect(fake.versions.length).toBe(result.entry.seq - 2);
+});
+
+it.each([1, 3])("seals an existing ABORT at its signed epoch on a retry at epoch %i", async epoch => {
+  const { writer, ref } = await fixture(true);
+  await writer.writeAtomicDecision({ ...ref, decision: "ABORT", epoch: 2 });
+  expect((await writer.abortGrant({ ...ref, epoch })).entry).toMatchObject({ kind: "ABORT", epoch: 2 });
+});
+
+it.each(["superseded", "occupied_without_valid_proof"])("reports %s on an intent retry after a delayed proposal", async reason => {
+  const { writer, fake } = await fixture(true);
+  const intent = { op_id: "late", epoch: 1, ref_intent_id: "intent" };
+  await writer.writeAtomicDecision({ ...intent, decision: "ABORT" });
+  await writer.recordRestriction(bump);
+  await writer.proposeGrant({ ...grant, epoch: 2, op_id: intent.op_id });
+  if (reason !== "superseded") fake.r2.get(decisionKey(intent.op_id))!.body = "{}";
+  expect(await writer.tryAbortGrant(intent)).toEqual({ sealed: false, reason, epoch: 2 });
+});
+
+it("reports an occupied name before a missing signing key with the ledger epoch", async () => {
+  const { writer, ref, open, fake } = await fixture(true);
+  await writer.recordRestriction(bump);
+  const { ledger } = open();
+  expect(await ledger.tryAbortGrant(ref)).toEqual({ sealed: false, reason: "no_signing_key", epoch: 2 });
+  fake.r2.set(decisionKey(ref.op_id), { body: "{}", etag: '"bad"' });
+  expect(await ledger.tryAbortGrant(ref)).toEqual({ sealed: false, reason: "occupied_without_valid_proof", epoch: 2 });
+});
+
+it.each(["append", "reconcile"])("handles an epoch increment winning the %s race", async mode => {
+  const { writer, ref, open, events } = await fixture(true);
+  const { ledger, logA } = open(true);
+  if (mode === "reconcile") {
+    await writer.writeAtomicDecision({ ...ref, decision: "COMMIT" });
+    await writer.writeAtomicDecision({ op_id: "next", epoch: 2, decision: "ABORT", ref_intent_id: "i" });
+  }
+  const put = logA.putIfAbsent.bind(logA);
+  vi.spyOn(logA, "putIfAbsent").mockImplementation(async (key, body) => {
+    if (key === entryKey(5)) await writer.recordRestriction(bump);
+    return put(key, body);
+  });
+  events.length = 0;
+  if (mode === "append") await expect(ledger.commitGrant(ref)).rejects.toBeInstanceOf(SupersededByEpochError);
+  else expect(await ledger.reconcilePendingDecisions(1)).toEqual({ drivenCommits: [], drivenAborts: ["next"] });
+  expect(events.filter(e => e.kind === "decision-proof")).toHaveLength(1);
+  expect(await ledger.findSequencedDecisionForOp(ref.op_id)).toBeNull();
+});
+
+it.each(["sequenced mismatch", "newer proposal", "unwitnessed proposal"])("getDecisionOutcome rejects a %s", async fault => {
+  const { writer, ref, entry, open, signing, fake, events } = await fixture(false);
+  if (fault === "sequenced mismatch") await writer.abortGrant(ref);
+  if (fault === "unwitnessed proposal") fake.versions.shift();
+  const record = { decision: "COMMIT" as const, op_id: ref.op_id, ref_seq: ref.ref_seq, decided_at: runtime.now().toISOString() };
+  const body = new DecisionProof(signing).seal({ record, epoch: fault === "newer proposal" ? 0 : 1, proposalHash: entry.entry_hash });
+  fake.r2.set(decisionKey(ref.op_id), { body, etag: '"proof"' });
+  events.length = 0;
+  expect(await open().ledger.getDecisionOutcome(ref.op_id)).toEqual({ status: "invalid" });
+  expect(events.filter(e => e.kind === "decision-proof")).toHaveLength(1);
 });
