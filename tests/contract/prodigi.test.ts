@@ -1,9 +1,10 @@
-import type { z } from "zod";
+import { z } from "zod";
 import { CONTRACT_VERSION } from "../../src/contract/jan-v1-contract.js";
 import { expect, expectTypeOf, it } from "vitest";
 import {
   ProdigiCancelResponseSchema, ProdigiErrorSchema, ProdigiOrderResponseSchema,
-  ProdigiOrdersListSchema, ProdigiQuoteResponseSchema, type ProdigiMoney, type ProdigiQuoteResponse,
+  ProdigiOrdersListSchema, ProdigiQuoteResponseSchema, type ProdigiCancelResponse, type ProdigiMoney,
+  type ProdigiOrderResponse, type ProdigiOrdersList, type ProdigiQuoteResponse,
 } from "../../src/contract/provisional.js";
 import fixtures from "./fixtures/prodigi.json" with { type: "json" };
 
@@ -65,10 +66,38 @@ it("retains order timestamps, warnings, shipment details and pagination", () => 
   }
 });
 
-it("compiles as a generic Zod quote schema with a literal contract version", () => {
-  const schema: z.ZodType<ProdigiQuoteResponse> = ProdigiQuoteResponseSchema;
+it("retains null order issues and tracking URLs when a shipping flag is unreadable", () => {
+  const shipment = { status: "Shipped", tracking: { url: null } };
+  const parsed = ProdigiOrderResponseSchema.parse({
+    outcome: "Ok", order: { ...order, issues: null, shipments: [{ ...shipment, cancelled: "unknown" }] },
+  });
+  expect(parsed.order.issues).toBeNull();
+  expect(parsed.order.shipments).toStrictEqual([shipment]);
+});
+
+it("preserves 1.0.0 Zod object methods and quote options", () => {
+  const status = ProdigiOrdersListSchema.shape.orders.element.shape.status;
+  const extended = ProdigiOrdersListSchema.shape.orders.element.extend({ extra: z.boolean() });
+  const identity = ProdigiOrderResponseSchema.options[0].shape.order.pick({ id: true });
+  const cancelled = ProdigiCancelResponseSchema.options[0].shape.order.shape.status;
+  const options = ProdigiQuoteResponseSchema.innerType().options;
+  expect(status.parse(order.status)).toEqual(order.status);
+  expect(extended.parse({ ...order, extra: true }).extra).toBe(true);
+  expect(identity.parse(order)).toEqual({ id: order.id });
+  expect(cancelled.parse(fixtures.cancel.order.status)).toEqual(fixtures.cancel.order.status);
+  expect(options).toHaveLength(2);
+});
+
+it("accepts all four generic Zod response schemas and a literal contract version", () => {
+  const orders: z.ZodType<ProdigiOrderResponse> = ProdigiOrderResponseSchema;
+  const cancellations: z.ZodType<ProdigiCancelResponse> = ProdigiCancelResponseSchema;
+  const pages: z.ZodType<ProdigiOrdersList> = ProdigiOrdersListSchema;
+  const quotes: z.ZodType<ProdigiQuoteResponse> = ProdigiQuoteResponseSchema;
+  expect(orders.parse({ outcome: "Ok", order }).order).toEqual(order);
+  expect(cancellations.parse({ ...fixtures.cancel, order: { ...order, ...fixtures.cancel.order } }).order?.id).toBe(order.id);
+  expect(pages.parse(fixtures.list)).toEqual(fixtures.list);
   expectTypeOf<typeof CONTRACT_VERSION>().toEqualTypeOf<"1.1.0">();
-  expect(schema.parse({ outcome: "CreatedWithIssues", quotes: [{ costSummary, issues }] }).issues).toEqual([]);
+  expect(quotes.parse({ outcome: "CreatedWithIssues", quotes: [{ costSummary, issues }] }).issues).toEqual([]);
 });
 
 const compatible = "accepted by 1.0.0, accepted by 1.1.0";
@@ -84,7 +113,7 @@ it.each([
   ["too many shipments", { shipments: Array(257).fill({ status: "Shipped" }) }],
 ] as const)(compatible + " — order with %s", (_, patch) => {
   const parsed = ProdigiOrderResponseSchema.parse({ outcome: "Ok", order: { ...order, ...patch } });
-  expect(parsed.order).toStrictEqual(order);
+  expect(parsed.order).toEqual(order);
 });
 
 it.each([
@@ -122,6 +151,7 @@ it(compatible + " — page with one unreadable shipment", () => {
 
 it.each([
   ["null items", null, undefined],
+  ["unreadable item", [null, { unitCost: money }], [{}, { unitCost: money }]],
   ["too many items", Array(257).fill({}), undefined],
   ["null unit cost", [{ unitCost: null }], [{}]],
   ["numeric amount", [{ unitCost: { ...money, amount: 2.25 } }], [{}]],

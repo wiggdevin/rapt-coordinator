@@ -50,11 +50,11 @@ export const ProdigiOrderResponseSchema = z.discriminatedUnion("outcome", [
     outcome: z.enum(["Created", "created", "CreatedWithIssues", "createdWithIssues",
       "AlreadyExists", "alreadyExists", ...Ok.options]),
     issues: Issues.nullish(),
-    order: Order.transform(omitUndefined),
+    order: Order,
   }),
   z.object({
     outcome: z.enum(["OnHold", "onHold"]),
-    order: Order.partial({ status: true }).transform(omitUndefined),
+    order: Order.partial({ status: true }),
   }),
 ]);
 export type ProdigiOrderResponse = z.infer<typeof ProdigiOrderResponseSchema>;
@@ -63,12 +63,11 @@ export type ProdigiOrderResponse = z.infer<typeof ProdigiOrderResponseSchema>;
 export const ProdigiCancelResponseSchema = z.discriminatedUnion("outcome", [
   z.object({
     outcome: z.enum(["Cancelled", "cancelled"]),
-    order: Order.extend({ status: Order.shape.status.extend({ stage: z.enum(["Cancelled", "cancelled"]) }) })
-      .transform(omitUndefined),
+    order: Order.extend({ status: Order.shape.status.extend({ stage: z.enum(["Cancelled", "cancelled"]) }) }),
   }),
   z.object({
     outcome: z.enum(["FailedToCancel", "failedToCancel", "ActionNotAvailable", "actionNotAvailable", "NotCancellable"]),
-    order: Order.transform(omitUndefined).nullish(),
+    order: Order.nullish(),
   }),
 ]);
 export type ProdigiCancelResponse = z.infer<typeof ProdigiCancelResponseSchema>;
@@ -76,7 +75,7 @@ export type ProdigiCancelResponse = z.infer<typeof ProdigiCancelResponseSchema>;
 /** @provisional unverified-live */
 export const ProdigiOrdersListSchema = z.object({
   outcome: Ok,
-  orders: z.array(Order.transform(omitUndefined)).max(1000),
+  orders: z.array(Order).max(1000),
   hasMore: optionalField(z.boolean()),
 });
 export type ProdigiOrdersList = z.infer<typeof ProdigiOrdersListSchema>;
@@ -137,15 +136,17 @@ export const ProdigiQuoteResponseSchema = z.discriminatedUnion("outcome", [
     issues: Issues.nullish().transform(value => value ?? []) as z.ZodType<z.infer<typeof Issues>>,
     quotes: Quotes,
   }),
-]).refine(({ outcome, issues, quotes }) =>
-  (outcome !== "CreatedWithIssues" && outcome !== "createdWithIssues") ||
-  !!issues?.length || quotes.some(quote => quote.issues?.length),
-  "CreatedWithIssues requires at least one warning",
-).refine(({ quotes }) => {
+]).superRefine(({ outcome, issues, quotes }, ctx) => {
+  if ((outcome === "CreatedWithIssues" || outcome === "createdWithIssues") &&
+      !issues?.length && !quotes.some(quote => quote.issues?.length)) {
+    ctx.addIssue({ code: "custom", message: "CreatedWithIssues requires at least one warning" });
+  }
   const currency = quotes[0]?.costSummary.items.currency;
-  return quotes.every(({ costSummary }) =>
-    Object.values(costSummary).every(money => !money || money.currency === currency));
-}, "Mixed quote currencies");
+  if (quotes.some(({ costSummary }) =>
+    Object.values(costSummary).some(money => money && money.currency !== currency))) {
+    ctx.addIssue({ code: "custom", message: "Mixed quote currencies" });
+  }
+});
 export type ProdigiQuoteResponse = z.infer<typeof ProdigiQuoteResponseSchema>;
 
 function jsonError<S extends number, O extends [string, ...string[]]>(status: S, outcomes: O) {

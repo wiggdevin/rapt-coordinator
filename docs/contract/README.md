@@ -11,7 +11,9 @@ order warnings, pagination and quote-only warnings still need live checks.
 The core records are unchanged.
 
 The parser keeps each well-formed new field and treats malformed or
-oversized additions as absent, preserving replies accepted by 1.0.0.
+oversized additions as absent or `undefined`, preserving replies accepted by 1.0.0.
+An absent `hasMore` does not prove the last page, and an absent `issues` list
+does not prove there were no warnings.
 Shipments and quote items are limited to 256 entries per list. An unreadable
 entry keeps its position as an empty object. Timestamps, shipment IDs,
 carrier names and tracking numbers allow up to 512 characters each.
@@ -21,14 +23,17 @@ A `CreatedWithIssues` quote response needs a warning at the top level or on
 at least one quote. A missing or null top-level list becomes an empty array
 so existing callers can still iterate it. Warnings remain on their own quotes.
 Callers must check `quotes[].issues` as well as the top-level `issues`.
+Do not sum item prices unless every item has one. Use `costSummary.items`.
 Check the selected option before ordering. A unit price in a different
 currency from the summary is omitted. The summaries must still agree on
 currency. The adapter additionally requires USD and checks the totals.
 
 The parser keeps `Cancelled`, `Processing` and `Shipped` shipment statuses.
-An unknown status leaves the rest of that shipment intact. Carrier and tracking
-data can be absent or null. Treat tracking URLs as untrusted input. The adapter
-filters cancelled shipments, checks URLs and validates the effective event
+An unknown status leaves the rest of that shipment intact. A shipment with
+`status: "Shipped"` and an unreadable `cancelled` value stays a shipped shipment.
+Carrier and tracking data can be absent or null. Treat tracking URLs as
+untrusted input. The adapter filters cancelled shipments, checks URLs and
+validates the effective event
 time from `lastUpdated` or `created`. A page with `hasMore` set to true cannot prove
 a unique order match.
 
@@ -142,7 +147,7 @@ show which forms the sandbox actually returned.
 | Operation | Reference and sandbox evidence | Consumer rule |
 | --- | --- | --- |
 | Create or retrieve | The create table lists `onHold`. The pause section says a held order returns only its ID. The adapter in PR #6 also handles `OnHold`. The sandbox returned `Created`, `AlreadyExists` and `Ok`. | Permit missing status only on held orders. Keep the ID on hold, replay or warning. A paused order can return 404 until it enters fulfillment. |
-| Quote | The reference's `Created` example includes only items and shipping in the summary. Its `Ok` example and the sandbox's `CreatedWithIssues` include branding, tax and total. | Accept absent branding, total tax and total cost. Validate a single currency across all supplied costs. Missing totals do not establish zero tax. |
+| Quote | The reference's `Created` example includes only items and shipping in the summary. Its `Ok` example and the sandbox's `CreatedWithIssues` include branding, tax and total. | Accept absent branding, total tax and total cost. Validate a single currency across all supplied summary costs. Missing totals do not establish zero tax. |
 | Cancel | The table uses `cancelled`, `failedToCancel` and `actionNotAvailable`. The reference example and sandbox show `Cancelled` in outcome and stage. | Require both cancellation fields to agree before treating cancellation as complete. Check current order state when ambiguous. |
 | Errors | The general table distinguishes `entityNotFound` and `endpointDoesNotExist` on 404. The sandbox returned `EntityNotFound`. The adapter in PR #6 also distinguishes `EndpointDoesNotExist`. | Only the entity outcome indicates a missing order. Treat an unknown endpoint as an integration error. |
 
