@@ -148,7 +148,7 @@ function nodeOptions(env: Env): string {
 }
 
 /** Node writes what these ask for past this tool, or takes further options from a file. */
-const UNSAFE_OPTION = /--(trace-tls|tls-keylog|inspect|experimental-(default-)?config-file)/;
+const UNSAFE_OPTION = /--(trace-tls|tls-keylog|inspect|(experimental-)?(default-)?config-file)/;
 
 /**
  * Node writes these to stderr itself, past anything this tool prints: request

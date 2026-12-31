@@ -151,6 +151,8 @@ describe("the live target", () => {
     ["with TLS keys written out", { NODE_OPTIONS: "--tls-keylog=keys.txt" }, UNSAFE],
     ["with a debugger", { NODE_OPTIONS: "--inspect-brk" }, UNSAFE],
     ["with a Node config file", { NODE_OPTIONS: "--experimental-config-file=node.json" }, UNSAFE],
+    ["with a config file as newer Node names it", { NODE_OPTIONS: "--config-file=node.json" }, UNSAFE],
+    ["with the default config file", { NODE_OPTIONS: "--default-config-file" }, UNSAFE],
     ["with an option spelled with quotes and _", { NODE_OPTIONS: '--trace_t"l"s' }, UNSAFE],
   ])("is refused %s", (_name, change, message) => {
     refused(workflow(change), message);
