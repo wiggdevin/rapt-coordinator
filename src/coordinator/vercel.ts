@@ -3,6 +3,7 @@ import {
   ApprovalEnvelope,
   ApprovalEnvelopeSchema,
   ExternalShellLease,
+  ExternalShellLeaseSchema,
   ShellMutationIntent,
   VercelAliasRequest,
   VercelAliasRequestSchema,
@@ -353,23 +354,33 @@ export class SerializedShellCoordinator {
     token: string;
     maxRetries?: number;
     beforeSend?: () => Promise<void>;
-    onConflict?: () => Promise<void>;
+    onRefused?: (status: 401 | 403 | 409) => Promise<void>;
     retryBackoffMs?: number;
   }): Promise<void> {
     const maxRetries = params.maxRetries ?? 5;
     const retryBackoffMs = params.retryBackoffMs ?? 250;
     for (let i = 0; i < maxRetries; i++) {
       if (params.beforeSend) await params.beforeSend();
-      const res =
-        params.action === "PROMOTE"
+      let res: MutationReply;
+      try {
+        res = params.action === "PROMOTE"
           ? await this.vercel.promote(this.projectId, params.targetDeploymentId, params.token)
           : await this.vercel.rollback(this.projectId, params.targetDeploymentId, params.token);
+      } catch (error) {
+        // Only a refusal from this POST is evidence. A failed read or lost reply is not.
+        if (error instanceof RevokedTokenError) await params.onRefused?.(error.statusCode);
+        throw error;
+      }
+      if (res.status === 401) {
+        await params.onRefused?.(401);
+        throw new RevokedTokenError(401, "Vercel rejected token (401)");
+      }
       // Stop sending. The caller still requires a newer, matching terminal alias job.
       if (res.alreadyCurrent) return;
       if (params.action === "PROMOTE" && (res.status === 201 || res.status === 202)) return;
       if (params.action === "ROLLBACK" && res.status >= 200 && res.status < 300) return;
       if (res.status === 409) {
-        await params.onConflict?.();
+        await params.onRefused?.(409);
         if (retryBackoffMs > 0 && i + 1 < maxRetries) {
           await new Promise((r) => setTimeout(r, retryBackoffMs));
         }
@@ -452,8 +463,8 @@ export class SerializedShellCoordinator {
         }
         held = await this.journal.advance(held, "DISPATCHING");
       },
-      onConflict: async () => {
-        held = await this.journal.advance(held, "REJECTED", { refusals: [...held.lease.dispatch!.refusals, 409] });
+      onRefused: async status => {
+        held = await this.journal.advance(held, "REJECTED", { refusals: [...held.lease.dispatch!.refusals, status] });
       },
     });
     held = await this.journal.advance(held, "ACCEPTED");
@@ -628,6 +639,37 @@ export class SerializedShellCoordinator {
     return { status: "cancelled" as const, opId: intent.op_id };
   }
 
+  private async resumeTakeover(existing: Held, params: Recovery) {
+    const { intent, dispatch } = existing.lease;
+    if (dispatch?.context.kind !== "takeover" || !dispatch.epoch_seq ||
+        intent.target_deployment_id !== params.rollbackTargetDeploymentId ||
+        dispatch.context.shell_version !== params.rollbackTargetShellVersion) {
+      throw new SettlementFreezeError("Rollback intent changed. Lease retained.");
+    }
+    const state = await this.ledger.reconstruct();
+    if (state.epoch !== intent.expected_epoch || state.witnessedSeq < dispatch.epoch_seq ||
+        state.logASeq !== state.witnessedSeq || state.orphanedDecisions.size || state.pendingLogACommits.size) {
+      throw new SettlementFreezeError("Rollback epoch no longer confirmed. Lease retained.");
+    }
+    const minima = [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)];
+    if (minima.some(min => compareSemver(params.rollbackTargetShellVersion, min) < 0)) {
+      throw new IncompatibleShellError("Incompatible rollback target");
+    }
+    const check = async (etag: string) => {
+      const current = await this.vercel.getSettlementInfo(this.projectId, params.newToken);
+      if (current.productionDeploymentId !== intent.prev_deployment_id ||
+          canonicalJson(current.lastAliasRequest) !== canonicalJson(intent.prev_last_alias_request)) {
+        throw new SettlementFreezeError("Rollback baseline changed. Lease retained.");
+      }
+      await this.assertCurrentLease(etag);
+    };
+    await check(existing.etag);
+    const held = await this.journal.claim(existing, {
+      holderId: params.newHolderId, tokenId: params.newTokenId === params.newToken ? "unlabelled" : params.newTokenId,
+    });
+    return this.finishRollback(params, held, intent.expected_epoch, dispatch.context.source_op_id, check);
+  }
+
   /**
    * Global §2.2 + §2.4 Takeover & Primary-DB-Down Emergency Rollback Gate.
    */
@@ -651,6 +693,11 @@ export class SerializedShellCoordinator {
     if (lease.dispatch?.context.kind === "publication" &&
         ["PREPARED", "REJECTED", "CANCELLING"].includes(lease.dispatch.phase)) {
       return this.cancelUnsentPublication(existing, params);
+    }
+
+    if (lease.dispatch?.context.kind === "takeover" &&
+        (lease.dispatch.phase === "EPOCH_WITNESSED" || lease.dispatch.phase === "REJECTED")) {
+      return this.resumeTakeover(existing, params);
     }
 
     // A fresh authorization must bind the next generation and the epoch actually recorded.
@@ -810,14 +857,15 @@ export class SerializedShellCoordinator {
     const nextLease: ExternalShellLease = {
       lease_generation: lease.lease_generation + 1,
       holder_id: params.newHolderId,
-      token_id: params.newTokenId,
+      token_id: params.newTokenId === params.newToken ? "unlabelled" : params.newTokenId,
       acquired_at: this.now().toISOString(),
       expires_at: new Date(this.now().getTime() + 5 * 60 * 1000).toISOString(),
       intent: rollbackIntent,
     };
     const claim = await writeLease(this.leaseStore, SHELL_LEASE_KEY, { ...nextLease, intent }, etag);
 
-    await this.witnessRollbackEpoch(newEpoch, `epoch-inc-${newEpoch}-${intent.intent_id}`);
+    const epoch_op_id = `epoch-inc-${newEpoch}-${intent.intent_id}`;
+    const epoch_seq = await this.witnessRollbackEpoch(newEpoch, epoch_op_id);
 
     if (unsealed) {
       const prior = await ledger.findSequencedDecisionForOp(intent.op_id);
@@ -833,8 +881,14 @@ export class SerializedShellCoordinator {
     const unchanged = intent.action === "PROMOTE" && priorSettlement.outcome !== "succeeded" &&
       priorSettlement.productionDeploymentId === intent.prev_deployment_id &&
       params.rollbackTargetDeploymentId === intent.prev_deployment_id;
-    const finalLease = unchanged ? { ...nextLease, intent } : nextLease;
-    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, finalLease, claim.etag);
+    const finalLease: ExternalShellLease = unchanged ? { ...nextLease, intent } : {
+      ...nextLease,
+      dispatch: {
+        project_id: this.projectId, phase: "EPOCH_WITNESSED", epoch_seq, refusals: [],
+        context: { kind: "takeover", source_op_id: intent.op_id, epoch_op_id, shell_version: params.rollbackTargetShellVersion },
+      },
+    };
+    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, ExternalShellLeaseSchema.parse(finalLease), claim.etag);
     return this.finishRollback(params, { lease: finalLease, etag: stored.etag }, newEpoch, intent.op_id);
   }
 
@@ -897,10 +951,13 @@ export class SerializedShellCoordinator {
         token: params.newToken, retryBackoffMs: params.retryBackoffMs,
         beforeSend: async () => {
           await check(held.etag);
+          if (held.lease.dispatch?.refusals.length === 16) {
+            throw new SettlementFreezeError("Rollback refusal history full. Lease retained.");
+          }
           if (dispatch) held = await this.journal.advance(held, "DISPATCHING");
         },
-        onConflict: dispatch && (async () => {
-          held = await this.journal.advance(held, "REJECTED", { refusals: [...held.lease.dispatch!.refusals, 409] });
+        onRefused: dispatch && (async status => {
+          held = await this.journal.advance(held, "REJECTED", { refusals: [...held.lease.dispatch!.refusals, status] });
         }),
       });
     } catch (error) {
