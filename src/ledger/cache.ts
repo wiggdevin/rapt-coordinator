@@ -38,13 +38,18 @@ export class LedgerCache {
     try { void Promise.resolve(this.onEvent?.(event)).catch(() => {}); } catch {}
   }
 
-  discard() {
+  accept() {
+    this.#anchor = undefined;
+  }
+
+  discard(report = true) {
     if (!this.#anchor) return false;
     const { seq, size } = this.#anchor;
     this.#anchor = undefined;
     this.#objects.clear();
     this.witness.resetVersions?.();
-    this.report({ kind: "read", sequence: seq, size });
+    if (report) this.report({ kind: "read", sequence: seq, size });
+    else this.#primed = false;
     return true;
   }
 
@@ -92,7 +97,7 @@ export class LedgerCache {
   }
 
   async prime(cipher: PayloadCipher) {
-    if (this.#primed || !this.store.listObjects || !this.witness.primeVersions || !this.witness.resetVersions) return;
+    if (this.#primed || this.#objects.size || !this.store.listObjects || !this.witness.primeVersions || !this.witness.resetVersions) return;
     this.#primed = true;
     let sequence = 0;
     let size = 0;

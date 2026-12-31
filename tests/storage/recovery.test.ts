@@ -1,7 +1,7 @@
 import { PlaintextTestCipher } from "./plaintext.js";
 import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
-import { entryKey, toWitness } from "../../src/ledger/protocol.js";
+import { checkEpoch, entryKey, toWitness } from "../../src/ledger/protocol.js";
 import {
   canonicalJson, decisionKey, PreconditionFailedError, RecoveryFailClosedError,
   sha256Hex, StorageUnavailableError, TwoPhaseLedger, type CacheEvent,
@@ -523,4 +523,183 @@ it("revalidates cached bodies against the current ETag", async () => {
   await ledger.reconstruct();
   fake.r2.set(entryKey(1), { body: "invalid", etag: '"new"' });
   await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+async function cachedCheckpoint() {
+  const f = fixture();
+  await f.ledger.proposeGrant(pointer);
+  await f.ledger.commitGrant(commit);
+  await f.ledger.writeBaselineCheckpoint(1, "base");
+  const key = [...f.fake.r2.keys()].find(k => k.startsWith("checkpoints/"))!;
+  const context = { epoch: 4, op_type: "CACHE", op_id: key.slice(-69, -5) };
+  const object = f.fake.r2.get(key)!;
+  const bundle: { versions: [string, string][]; objects: [string, { body: string; etag: string }][] } =
+    JSON.parse(f.cipher.decrypt(object.body, context));
+  const save = () => { object.body = f.cipher.encrypt(JSON.stringify(bundle), context); };
+  return { ...f, bundle, save };
+}
+
+function forgeCachedSuffix(bundle: Awaited<ReturnType<typeof cachedCheckpoint>>["bundle"], first: number) {
+  // Rehash both cached histories while retaining the real ETags and B2 version IDs.
+  // They agree with each other but fail the checkpoint anchor.
+  let previous: string | undefined;
+  for (let seq = first; seq <= 4; seq++) {
+    const object = bundle.objects.find(([key]) => key === entryKey(seq))![1];
+    const { entry_hash, ...fields } = JSON.parse(object.body);
+    if (previous) fields.prev_hash = previous;
+    else fields.ts = "2026-01-01T00:00:01.000Z";
+    previous = sha256Hex(canonicalJson(fields));
+    const entry = { ...fields, entry_hash: previous };
+    object.body = canonicalJson(entry);
+    const version = bundle.versions.find(([, body]) => JSON.parse(body).seq === seq)!;
+    version[1] = canonicalJson(toWitness(entry));
+  }
+}
+
+it.each(["head", "anchor"])("rejects a poisoned cache %s without disrupting an outage withdrawal", async fault => {
+  const { bundle, save, open, fake, events } = await cachedCheckpoint();
+  if (fault === "anchor") forgeCachedSuffix(bundle, 4);
+  else {
+    const version = bundle.versions.find(([, body]) => JSON.parse(body).seq === 4)!;
+    version[1] = canonicalJson({ ...JSON.parse(version[1]), head_hash: "0".repeat(64) });
+  }
+  save();
+  const warm = open();
+  expect((await warm.reconstruct()).witnessedSeq).toBe(4);
+  expect(events).toHaveLength(1);
+  fake.unavailable = true;
+  expect(await warm.recordRestriction(withdraw)).toMatchObject({ witnessed: false, entry: { seq: 5 } });
+});
+
+it("never remembers a mismatched witness outside the cache", async () => {
+  const { fake, ledger, open } = fixture();
+  await ledger.proposeGrant(pointer);
+  const version = fake.versions[0]!;
+  version.body = canonicalJson({ ...JSON.parse(version.body), head_hash: "0".repeat(64) });
+  const cold = open();
+  await expect(cold.reconstruct()).rejects.toThrow(/mismatch/);
+  fake.unavailable = true;
+  expect((await cold.recordRestriction(withdraw)).witnessed).toBe(false);
+});
+
+it("retires a verified cache anchor before a later authoritative fault", async () => {
+  const { open, events, remove, fake } = await cachedCheckpoint();
+  const warm = open();
+  await warm.reconstruct();
+  remove(entryKey(4));
+  await expect(warm.reconstruct()).rejects.toThrow(/truncated/);
+  expect(events).toHaveLength(0);
+  fake.unavailable = true;
+  await expect(warm.recordRestriction(withdraw)).rejects.toThrow(/truncated/);
+});
+
+it.each(["cache", "authority"])("handles malformed restriction schema in the %s after a checkpoint", async source => {
+  const { bundle, save, open, fake, events, ledger } = await cachedCheckpoint();
+  const { entry } = await ledger.recordRestriction(withdraw);
+  const { entry_hash, ...fields } = entry;
+  const invalid = { ...fields, payload: {} };
+  const bad = { ...invalid, entry_hash: sha256Hex(canonicalJson(invalid)) };
+  const version = fake.versions[0]!;
+  const object = fake.r2.get(entryKey(5))!;
+  if (source === "cache") {
+    bundle.objects.push([entryKey(5), { ...object, body: canonicalJson(bad) }]);
+    bundle.versions.push([JSON.stringify([version.key, version.id]), canonicalJson(toWitness(bad))]);
+    save();
+    expect((await open().reconstruct()).withdrawnEditions.has("ed")).toBe(true);
+    expect(events).toHaveLength(1);
+  } else {
+    object.body = canonicalJson(bad);
+    version.body = canonicalJson(toWitness(bad));
+    await expect(open().reconcilePendingDecisions(1)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  }
+});
+
+it.each([
+  ...[null, 0, -5, 1.5, "", "2"].map(new_epoch => ["EPOCH_INCREMENT", { new_epoch }] as const),
+  ["WITHDRAW_EDITION", {}], ["WITHDRAW_COPY", { copy_id: 1 }], ["DELETE_ORDER", { order_id: null }],
+] as const)("rejects a malformed pre-checkpoint %s payload (%#)", async (op_type, payload) => {
+  const { ledger, fake, open } = fixture();
+  await ledger.recordRestriction({ ...withdraw, epoch: 2 });
+  await ledger.writeBaselineCheckpoint(2, "base");
+  // Recompute the complete chain and witness so the payload is the only error.
+  let prev_hash = "0".repeat(64);
+  for (let seq = 1; seq <= 3; seq++) {
+    const object = fake.r2.get(entryKey(seq))!;
+    const { entry_hash, ...fields } = JSON.parse(object.body);
+    if (seq === 1) Object.assign(fields, { op_type, payload });
+    fields.prev_hash = prev_hash;
+    prev_hash = sha256Hex(canonicalJson(fields));
+    const entry = { ...fields, entry_hash: prev_hash };
+    object.body = canonicalJson(entry);
+    object.etag = '"' + prev_hash + '"';
+    fake.versions[3 - seq]!.body = canonicalJson(toWitness(entry));
+  }
+  for (const key of fake.r2.keys()) if (key.startsWith("checkpoints/")) fake.r2.delete(key);
+  await expect(open().reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+it("rejects an unsafe epoch increment before comparing it with the enclosing epoch", () => {
+  const unsafe = Number.MAX_SAFE_INTEGER + 1;
+  expect(() => checkEpoch({ op_type: "EPOCH_INCREMENT", epoch: unsafe, payload: { new_epoch: unsafe } }))
+    .toThrow(RecoveryFailClosedError);
+});
+
+it.each([
+  ["1A", "forged", false, false],
+  ["1B", "corrupt", false, false],
+  ["1C", "forged", false, true],
+  ["1D", "corrupt", true, false],
+] as const)("%s preserves withdrawals after an interrupted checkpoint read", async (_, fault, alreadyWarm, restored) => {
+  const { bundle, save, open, fake, events } = await cachedCheckpoint();
+  if (fault === "forged") forgeCachedSuffix(bundle, 4);
+  else bundle.objects.find(([key]) => key === entryKey(4))![1].body = "bad";
+  save();
+  const ledger = open();
+  if (alreadyWarm) {
+    const first = await ledger.recordRestriction({ ...withdraw, op_id: "wd-5", payload: { edition_id: "other" } });
+    expect(first.witnessed).toBe(true);
+  }
+  fake.requests.length = 0;
+  fake.unavailable = true;
+  await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+  expect(events).toEqual([]);
+  const loaded = fake.requests.some(r => r.method === "GET" && r.key.startsWith("checkpoints/"));
+  fake.unavailable = !restored;
+  const result = await ledger.recordRestriction(withdraw);
+  expect(result).toMatchObject({ witnessed: restored, entry: { seq: alreadyWarm ? 6 : 5 } });
+  fake.unavailable = false;
+  const cold = await open().reconstruct();
+  expect(cold.withdrawnEditions.has("ed")).toBe(true);
+  expect(cold.witnessedSeq).toBe(alreadyWarm || restored ? 5 : 4);
+  expect(loaded).toBe(!alreadyWarm);
+});
+
+it.each([[2, 0], [1, 2]])("rejects new_epoch outside the range 1 through %i (received %i)", (epoch, new_epoch) => {
+  expect(() => checkEpoch({ op_type: "EPOCH_INCREMENT", epoch, payload: { new_epoch } }))
+    .toThrow(RecoveryFailClosedError);
+});
+
+it("drops the forged prefix even when the authoritative retry fails", async () => {
+  const { bundle, save, logA, witnessB, cipher, open } = await cachedCheckpoint();
+  forgeCachedSuffix(bundle, 2);
+  save();
+  const history = witnessB.getHistory.bind(witnessB);
+  vi.spyOn(witnessB, "getHistory").mockImplementationOnce(history).mockRejectedValueOnce(new StorageUnavailableError());
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+  expect((await ledger.proposeGrant({ ...pointer, op_id: "next" })).entry.seq).toBe(5);
+  expect((await open().reconstruct()).witnessedSeq).toBe(5);
+});
+
+it("allows outage withdrawals after online recovery confirms a repaired truncation", async () => {
+  const { ledger, fake, open, remove } = fixture();
+  await ledger.proposeGrant(pointer);
+  const warm = open();
+  const entry = fake.r2.get(entryKey(1))!;
+  remove(entryKey(1));
+  await expect(warm.reconstruct()).rejects.toThrow(/truncated/);
+  fake.r2.set(entryKey(1), entry);
+  expect((await warm.reconstruct()).witnessedSeq).toBe(1);
+  fake.unavailable = true;
+  expect(await warm.recordRestriction(withdraw)).toMatchObject({ witnessed: false, entry: { seq: 2 } });
 });

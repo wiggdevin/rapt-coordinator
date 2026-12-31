@@ -2,7 +2,7 @@ import { PlaintextTestCipher } from "./storage/plaintext.js";
 import { createStoresFromEnv } from "../src/config/index.js";
 import { releaseLease } from "../src/ledger/lease.js";
 import { fakeStores, runtime } from "./storage/fakes.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   IncompatibleShellError, SHELL_LEASE_KEY,
   PrimaryPublicationAdapter,
@@ -16,7 +16,7 @@ import {
 } from "../src/coordinator/vercel.js";
 import {
   InMemoryObjectStore, PreconditionFailedError,
-  InMemoryWitnessStore,
+  InMemoryWitnessStore, StorageUnavailableError,
   TwoPhaseLedger,
   sha256Hex,
 } from "../src/ledger/wal.js";
@@ -139,7 +139,7 @@ describe.each([
         pollIntervalMs: 0,
         retryBackoffMs: 0,
         primary,
-        approval: {
+        approval: Object.freeze({
           approval_id: "appr-fwd-1",
           edition_id: "date-book-v1",
           release_epoch: 1,
@@ -154,10 +154,10 @@ describe.each([
           approver_id: "devin-passkey",
           pre_signed_rollback_targets: ["dpl-A"],
           nonce: "n1",
-          ...{ issued_at: new Date().toISOString() },
+          issued_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           signature: "sig-ok",
-        },
+        }),
       }),
     ).rejects.toBeInstanceOf(PublicationRejectedError);
 
@@ -368,7 +368,7 @@ describe.each([
         pollIntervalMs: 0,
         retryBackoffMs: 0,
         primary,
-        approval: {
+        approval: Object.freeze({
           approval_id: "appr-postprop",
           edition_id: "date-book-v1",
           release_epoch: 1,
@@ -383,10 +383,10 @@ describe.each([
           approver_id: "devin-passkey",
           pre_signed_rollback_targets: ["dpl-A"],
           nonce: "n2",
-          ...{ issued_at: new Date().toISOString() },
+          issued_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           signature: "sig-ok",
-        },
+        }),
       }),
     ).rejects.toBeInstanceOf(PublicationRejectedError);
 
@@ -688,4 +688,51 @@ it("rejects a release marker missing its nonce", async () => {
   const { coord, fake } = publication();
   fake.r2.set(SHELL_LEASE_KEY, { body: JSON.stringify({ state: "released", generation: 1 }), etag: '"marker"' });
   await expect(coord.readLease()).rejects.toMatchObject({ name: "RecoveryFailClosedError" });
+});
+
+it.each([
+  ["orphan", false, true], ["sequenced", false, false], ["sequenced", false, true],
+  ["orphan", true, true], ["sequenced", true, false],
+] as const)("honours a late %s COMMIT (witness offline %s, activated %s)", async (mode, offline, activated) => {
+  const { ledger, forward, fake, provider, coord } = publication();
+  const commit = ledger.commitGrant.bind(ledger);
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const reconstruct = vi.spyOn(ledger, "reconstruct");
+  const abort = vi.spyOn(ledger, "abortGrant");
+  const get = ledger.getDecision.bind(ledger);
+  let reconstructedBeforeDecision = false;
+  ledger.getDecision = async id => {
+    const result = await get(id);
+    ledger.getDecision = get;
+    reconstructedBeforeDecision = reconstruct.mock.calls.length > 0;
+    if (mode === "orphan") await ledger.writeAtomicDecision({ decision: "COMMIT", op_id: id, ref_seq: 1 });
+    else await commit({ epoch: 1, op_id: id, ref_seq: 1 });
+    fake.unavailable = offline;
+    return result;
+  };
+  const recovery = coord.recoverOrEmergencyRollback({
+    newHolderId: "owner", newTokenId: "tok-new", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
+    rollbackTargetShellVersion: activated ? "1.0.0" : "0.9.0", primaryDbRecovered: activated,
+    primaryPointerActivatedAndApprovalConsumed: activated, activeEditionMinShellVersions: ["1.0.0"],
+    pollIntervalMs: 0, retryBackoffMs: 0,
+  });
+  if (offline) await expect(recovery).rejects.toBeInstanceOf(StorageUnavailableError);
+  else expect((await recovery).status).toBe(activated ? "rolled_back" : "blocked_pending_primary_activation");
+  expect(reconstructedBeforeDecision).toBe(true);
+  expect(abort).not.toHaveBeenCalled();
+  if (offline || !activated) {
+    expect(provider.rollbackCalls).toEqual([]);
+    expect(await coord.readLease()).not.toBeNull();
+  } else expect(await coord.readLease()).toBeNull();
+});
+
+it("skips abortGrant when recovery observes an existing ABORT", async () => {
+  const { ledger, forward, recover } = publication();
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  await ledger.abortGrant({ epoch: 1, op_id: "forward", ref_seq: 1 });
+  const abort = vi.spyOn(ledger, "abortGrant");
+  expect((await recover()).status).toBe("rolled_back");
+  expect(abort).not.toHaveBeenCalled();
 });
