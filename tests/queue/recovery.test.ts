@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AcceptancePending, printHandler, PrintFailure, PrintHttpError, PrintRouter, ProdigiFulfillmentAdapter,
   type PrintStore, type StoredOrder } from "../../src/print/index.js";
 import { PostgresPrintQueue, type PrintQueueOptions, type PrintTask } from "../../src/queue/index.js";
-import { job, json } from "../print/fixtures.js";
+import { job, json, submission } from "../print/fixtures.js";
 
 const connectionString = process.env.DATABASE_DIRECT_URL || process.env.DATABASE_URL;
 const task: PrintTask = { type: "print.submit", vendor: "prodigi", generation: 1, orderId: job.client_order_id };
@@ -31,7 +31,7 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     schema = "test_" + randomUUID().replaceAll("-", "");
     db = new Client({ connectionString });
     await db.connect();
-    vi.stubEnv("PRINT_ASSET_ALLOWED_HOSTS", "example.invalid");
+    vi.stubEnv("PRINT_ASSET_ALLOWED_HOSTS", "example.invalid/print/");
     vi.stubEnv("PRINT_CALLBACK_BASE_URL", undefined);
   });
   afterEach(async () => {
@@ -51,7 +51,7 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     let current = bound ? saved : null;
     const store: PrintStore = {
       order: async () => current, clientOrderId: async t => t.orderId, canSubmit: async () => true,
-      loadForSubmission: async t => ({ ...job, client_order_id: t.orderId }),
+      loadForSubmission: async t => submission({ ...job, client_order_id: t.orderId }),
       recordOrder: async (_, order) => current = { ...saved, order },
       recordCancellation: vi.fn(), recordDeletion: vi.fn(),
     };
@@ -182,9 +182,9 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await queue.enqueue({ ...task, generation: 21 });
     await new Promise(resolve => setTimeout(resolve, 700));
     expect(load).toHaveBeenCalledOnce();
-    // Existing pending rows were held in place, without creating successor rows.
+    // Only the 429 recipient and the arrival during cooldown need new physical IDs.
     await vi.waitFor(async () => expect(await sql(`SELECT 1 FROM ${schema}.job WHERE state='completed'`))
-      .toHaveLength(1), { timeout: 500 });
+      .toHaveLength(2), { timeout: 500 });
     expect(await queue.cancel({ ...task, generation: 20 })).toBe(true);
     expect(await queue.cancel({ ...task, generation: 21 })).toBe(true);
     await vi.waitFor(async () => expect(await queue.stats()).toMatchObject({ pending: 0, active: 0, retrying: 0, dead: 0 }), wait);
@@ -196,14 +196,21 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await open();
     let attempts = 0;
     await queue.enqueue(cancel);
+    await sql(`UPDATE ${schema}.job SET created_on=date_trunc('second',now()-interval '1 hour')`);
+    const [original] = await sql(`SELECT created_on FROM ${schema}.job`);
     await queue.work(async () => {
       if (++attempts <= 8) throw new AcceptancePending();
       if (attempts === 9) throw new PrintHttpError(503);
     });
     // Advance only acceptance waits. Leave the vendor failure delay intact.
     for (let i = 1; i <= 8; i++) {
-      await vi.waitFor(async () => expect(attempts === i &&
-        (await sql(`UPDATE ${schema}.job SET start_after=now() WHERE state<'active' RETURNING 1`)).length === 1).toBe(true), wait);
+      await vi.waitFor(async () => expect(attempts === i && (await queue.stats()).retrying === 1).toBe(true), wait);
+      const [row] = await sql(`SELECT created_on, output, start_after>now()+interval '3 seconds' AS backed_off
+        FROM ${schema}.job WHERE state='retry'`);
+      expect(row.created_on).toEqual(original.created_on);
+      expect(row.output.deferrals).toBe(i);
+      if (i === 2) expect(row.backed_off).toBe(true);
+      await sql(`UPDATE ${schema}.job SET start_after=now() WHERE state='retry'`);
     }
     await vi.waitFor(async () => expect(attempts === 9 && (await queue.stats()).retrying === 1).toBe(true), wait);
     const [row] = await sql(`SELECT retry_count, start_after < now()+interval '5 seconds' AS soon FROM ${schema}.job WHERE state='retry'`);
@@ -214,6 +221,7 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
   it("defers a clock step without lease expiry, replay or losing a non-JSON retry", async () => {
     await open({ expireSeconds: 2 });
     await sql(`INSERT INTO ${schema}.vendor_rate(vendor,available_at) VALUES ('prodigi',now()+interval '60 seconds')`);
+    const seeded = await sql(`SELECT available_at FROM ${schema}.vendor_rate`);
     await queue.enqueue(task);
     const replay: boolean[] = [];
     await queue.work(async (_, _key, _signal, attempt) => {
@@ -223,6 +231,7 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     });
     await vi.waitFor(async () => expect((await sql(`SELECT id FROM ${schema}.job
       WHERE state='created' AND start_after>now()+interval '30 seconds'`)).length).toBe(1), { timeout: 1500 });
+    expect(await sql(`SELECT available_at FROM ${schema}.vendor_rate`)).toEqual(seeded);
     await sql(`UPDATE ${schema}.vendor_rate SET available_at=now(); UPDATE ${schema}.job SET start_after=now() WHERE state='created'`);
     await vi.waitFor(() => expect(replay).toEqual([false, true]), wait);
     expect(alerts).toEqual([]);
@@ -240,7 +249,14 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await open();
     expect(await queue.redrive(task)).toBe(1);
     expect(await queue.cancel(task)).toBe(false);
+    await sql(`INSERT INTO ${schema}.vendor_rate(vendor,available_at,blocked_until)
+      VALUES ('prodigi',now(),now()+interval '1 minute')`);
     await work();
+    await vi.waitFor(async () => expect((await sql(`SELECT 1 FROM ${schema}.job WHERE state='created'
+      AND output->>'deferrals'='1'`)).length).toBe(1), wait);
+    expect(await queue.cancel(task)).toBe(false);
+    await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now(); UPDATE ${schema}.job SET start_after=now()
+      WHERE state='created' AND output->>'deferrals'='1'`);
     await vi.waitFor(async () => expect(await queue.stats()).toMatchObject({ pending: 1, active: 0 }), wait);
     expect((await queue.stats()).dead).toBe(0);
     expect((await store.order(task, new AbortController().signal))?.order.attention).toBeUndefined();
@@ -274,7 +290,18 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     const plan = (await db.query("EXPLAIN " + query, args)).rows.map(r => r["QUERY PLAN"]).join("\n");
     expect.soft(plan).toMatch(/Index/);
     expect.soft(plan).not.toMatch(/Seq Scan on job_common/);
+    await queue.enqueue(task);
+    await queue.work(async () => { throw new PrintHttpError(429, 7200000); });
+    await vi.waitFor(async () => expect((await queue.stats()).retrying).toBe(1), wait);
+    const [block, params] = spy.mock.calls.find(([q]) => q.includes("WITH cooldown"))!;
+    const bulkPlan = (await db.query("EXPLAIN " + block, params)).rows.map(r => r["QUERY PLAN"]).join("\n");
+    expect(bulkPlan).not.toMatch(/Seq Scan on job_common/);
+    expect(await sql(`SELECT blocked_until BETWEEN now()+interval '59 minutes' AND now()+interval '1 hour' AS capped
+      FROM ${schema}.vendor_rate`)).toEqual([{ capped: true }]);
     await sql(`INSERT INTO ${schema}.vendor_rate(vendor,available_at) VALUES ('callback-expired',now()-interval '1 day')`);
+    expect(await queue.claimCallback("fixture")).toBe(true);
+    expect(await queue.claimCallback("fixture")).toBe(false);
+    await sql(`UPDATE ${schema}.vendor_rate SET available_at=now()-interval '1 minute' WHERE vendor LIKE 'callback-%'`);
     expect(await queue.claimCallback("fixture")).toBe(true);
     expect(await queue.claimCallback("fixture")).toBe(false);
     expect(await sql(`SELECT 1 FROM ${schema}.vendor_rate WHERE vendor LIKE 'callback-%'`)).toHaveLength(1);
@@ -333,6 +360,231 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
       signal.throwIfAborted();
     });
     await vi.waitFor(async () => expect((await queue.stats()).retrying).toBe(1), wait);
+    expect(alerts).toEqual([]);
+  });
+
+  it("defers the 429 recipient for the full delay without spending a retry", async () => {
+    await open({ retryLimit: 1 });
+    await queue.enqueue(task);
+    await queue.work(async () => { throw new PrintHttpError(429, 6000); });
+    await vi.waitFor(async () => expect((await queue.stats()).retrying).toBe(1), wait);
+    expect(await sql(`SELECT retry_count, start_after >= blocked_until AS honored
+      FROM ${schema}.job CROSS JOIN ${schema}.vendor_rate WHERE state='retry'`)).toEqual([{ retry_count: 0, honored: true }]);
+    expect(await queue.cancel(task)).toBe(false);
+  });
+
+  it("survives repeated create 429s at retryLimit and looks up before every replay", async () => {
+    await open({ retryLimit: 1 });
+    const { work, fetchImpl, store } = setup(false);
+    for (let i = 0; i < 2; i++) {
+      fetchImpl.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "1" } }))
+        .mockResolvedValueOnce(json({ outcome: "Ok", orders: [] }));
+    }
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Created", order: wire }));
+    await queue.enqueue(task);
+    await work();
+    await vi.waitFor(async () => expect((await queue.stats()).dead || (await queue.stats()).pending &&
+      await store.order(task, new AbortController().signal)).toBeTruthy(), wait);
+    expect((await queue.stats()).dead).toBe(0);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "GET", "POST", "GET", "POST"]);
+    expect(alerts).toEqual([]);
+  });
+
+  it("reclaims both expired callback rows for 60 concurrent rounds without deadlock", async () => {
+    await open();
+    const other = await PostgresPrintQueue.open({ schema });
+    try {
+      const claim = () => Promise.allSettled([queue.claimCallback("a"), other.claimCallback("b")]);
+      await claim();
+      let successful = 0;
+      for (let i = 0; i < 60; i++) {
+        await sql(`UPDATE ${schema}.vendor_rate SET available_at=now()-interval '1 minute'`);
+        const results = await claim();
+        successful += results.filter(r => r.status === "fulfilled" && r.value).length;
+      }
+      expect(successful).toBe(120);
+      expect(await sql(`SELECT 1 FROM ${schema}.vendor_rate WHERE available_at>now()`)).toHaveLength(2);
+    } finally { await other.stop(); }
+  }, 90000);
+
+  it.each(["on_hold", "unknown_status"] as const)("polls through a paused %s 404 until release", async attention => {
+    await open();
+    const { work, fetchImpl, store, saved } = setup();
+    saved.order.attention = attention;
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "EntityNotFound" }, 404))
+      .mockResolvedValueOnce(json({ outcome: "Ok", order: { ...wire, status: { stage: "Complete" }, shipments: [{ status: "Shipped" }] } }));
+    await queue.enqueue(poll);
+    await work();
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce(), wait);
+    await vi.waitFor(async () => expect((await queue.stats()).active).toBe(0), wait);
+    expect((await queue.stats()).dead).toBe(0);
+    await sql(`UPDATE ${schema}.job SET start_after=now() WHERE state<'active'`);
+    await vi.waitFor(async () => expect((await store.order(task, new AbortController().signal))?.order.status).toBe("shipped"), wait);
+    expect(alerts).toEqual([]);
+  });
+
+  it("cancels an invisible id-only AlreadyExists after release", async () => {
+    await open();
+    const { work, fetchImpl, store, saved, vendor } = setup();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "AlreadyExists", order: { id: wire.id } }));
+    saved.order = await vendor.submit(job, randomUUID());
+    expect(saved.order.attention).toBe("unknown_status");
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "EntityNotFound" }, 404))
+      .mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+      .mockResolvedValueOnce(json({ outcome: "Cancelled" }))
+      .mockResolvedValueOnce(json({ outcome: "Ok", order: { ...wire, status: { stage: "Cancelled" } } }));
+    await queue.enqueue(cancel);
+    await work();
+    await vi.waitFor(async () => expect((await queue.stats()).dead || (await queue.stats()).retrying).toBe(1), wait);
+    expect((await queue.stats()).dead).toBe(0);
+    await vi.waitFor(() => expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: true }), wait);
+  });
+
+  it("honors a cooldown imposed during an already reserved sleep", async () => {
+    await open();
+    await sql(`INSERT INTO ${schema}.vendor_rate(vendor,available_at) VALUES ('prodigi',now()+interval '1 second')`);
+    await queue.enqueue(task);
+    let sent = false;
+    await queue.work(async (_, _key, _signal, attempt) => {
+      await attempt.beforeRequest();
+      sent = true;
+    });
+    await vi.waitFor(async () => expect((await queue.stats()).active).toBe(1), wait);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now()+interval '3 seconds'`);
+    await vi.waitFor(async () => expect((await queue.stats()).active).toBe(0), wait);
+    expect(sent).toBe(false);
+    expect((await queue.stats()).pending).toBe(1);
+  });
+
+  it.each(["entry", "reservation"])("caps a day-long clock step at %s", async phase => {
+    await open();
+    const seed = () => sql(`INSERT INTO ${schema}.vendor_rate(vendor,available_at,blocked_until)
+      VALUES ('prodigi',now(),now()+interval '1 day')`);
+    if (phase === "entry") await seed();
+    await queue.enqueue(task);
+    await queue.work(async (_, _key, _signal, attempt) => {
+      if (phase === "reservation") await seed();
+      await attempt.beforeRequest();
+    });
+    await vi.waitFor(async () => expect((await sql(`SELECT 1 FROM ${schema}.job WHERE output->>'deferrals'='1'`)).length).toBe(1), wait);
+    expect(await sql(`SELECT start_after BETWEEN now()+interval '59 minutes' AND now()+interval '1 hour' AS capped
+      FROM ${schema}.job WHERE state='created'`)).toEqual([{ capped: true }]);
+  });
+
+  it.each(["block", "defer"] as const)("sanitizes an exhausted %s database failure", async method => {
+    await open({ retryLimit: 0 });
+    const worker = queue as unknown as Record<typeof method, () => Promise<void>>;
+    vi.spyOn(worker, method).mockRejectedValueOnce(disconnect);
+    await queue.enqueue(task);
+    await queue.work(async () => { throw new PrintHttpError(429, 6000); });
+    await vi.waitFor(async () => expect((await queue.stats()).dead).toBe(1), wait);
+    expect(alerts).toEqual(["internal"]);
+    expect(await sql(`SELECT source_output FROM ${schema}.job WHERE name='print_dead'`))
+      .toEqual([{ source_output: { code: "internal" } }]);
+  });
+
+  it("carries the internal alert through HTTP retries and worker-written lease failures", async () => {
+    await open();
+    await queue.enqueue(task);
+    await sql(`UPDATE ${schema}.job SET retry_delay=0,retry_backoff=false`);
+    let calls = 0;
+    await queue.work(async () => {
+      if (++calls === 2) throw new PrintHttpError(503);
+      if (calls < 4) throw disconnect;
+    });
+    await vi.waitFor(() => expect(calls).toBe(4), wait);
+    expect(alerts).toEqual(["internal"]);
+    const worker = queue as unknown as { process(job: object, handle: () => Promise<void>): Promise<{ output: object }> };
+    const aborted = await worker.process({ data: task, signal: AbortSignal.abort(), output: { internalAlerted: true } },
+      async () => { throw disconnect; });
+    expect(aborted.output).toMatchObject({ internalAlerted: true });
+  });
+
+  it.each(["deferral", "poll"])("does not create a successor after losing a %s lease", async mode => {
+    await open();
+    await queue.enqueue(poll);
+    const complete = vi.spyOn(boss(), "complete").mockResolvedValueOnce({ affected: 0, requested: 1, jobs: [] });
+    const send = vi.spyOn(boss(), "send");
+    await queue.work(async () => {
+      if (mode === "deferral") throw new AcceptancePending();
+      return new Date(Date.now() + 60000);
+    });
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledOnce(), wait);
+    await vi.waitFor(async () => expect((await queue.stats()).active).toBe(0), wait);
+    expect(send).not.toHaveBeenCalled();
+    expect(alerts).toEqual([]);
+  });
+
+  it("retains real retry count and replay through a cooldown", async () => {
+    await open();
+    await queue.enqueue(task);
+    let calls = 0;
+    const replay: boolean[] = [];
+    await queue.work(async (_, _key, _signal, attempt) => {
+      replay.push(attempt.replay);
+      if (++calls === 1) throw new PrintHttpError(503);
+      if (calls === 2) await sql(`INSERT INTO ${schema}.vendor_rate(vendor,available_at,blocked_until)
+        VALUES ('prodigi',now(),now()+interval '1 second')`);
+      await attempt.beforeRequest();
+    });
+    await vi.waitFor(() => expect(replay).toEqual([false, true, true]), wait);
+    expect(await sql(`SELECT retry_count FROM ${schema}.job WHERE output->>'deferrals'='1' OR id<>(
+      SELECT id FROM ${schema}.job ORDER BY completed_on LIMIT 1)`)).toEqual([{ retry_count: 1 }]);
+  });
+
+  it("keeps one-shot tombstones, refuses attempted withdrawal and isolates live counts", async () => {
+    await open();
+    await queue.enqueue(task);
+    await queue.enqueue(poll);
+    expect(await sql(`SELECT data->>'type' AS type, deletion_seconds=0 AS permanent FROM ${schema}.job ORDER BY type`))
+      .toEqual([{ type: "print.reconcile", permanent: false }, { type: "print.submit", permanent: true }]);
+    await sql(`UPDATE ${schema}.job SET retry_count=1;
+      INSERT INTO ${schema}.job(name,state,source_name,output) VALUES ('print_dead','created','other',NULL),
+        ('print_dead','failed','print_work','{"reason":"other"}')`);
+    expect(await queue.cancel(task)).toBe(false);
+    await sql(`UPDATE ${schema}.job SET state='active', started_on=now(),heartbeat_on=now()-interval '1 minute'
+      WHERE data->>'type'='print.submit'`);
+    expect(await queue.stats()).toMatchObject({ dead: 0, redriveConflicts: 0, stuck: 1 });
+  });
+
+  it("allows the follow-up POST slot after a lookup near the lease wait limit", async () => {
+    await open({ expireSeconds: 16, limits: { prodigi: { concurrency: 1, requestsPerHour: 2400 },
+      cardly: { concurrency: 1, requestsPerHour: 2400 } } });
+    const { fetchImpl, work, store } = setup(false);
+    await queue.enqueue(task);
+    await sql(`UPDATE ${schema}.job SET retry_count=1`);
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", orders: [] }))
+      .mockResolvedValueOnce(json({ outcome: "Created", order: wire }));
+    await work();
+    await vi.waitFor(async () => expect(await store.order(task, new AbortController().signal)).toBeTruthy(), wait);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "POST"]);
+  });
+
+  it("alerts and refuses a short-lived artwork link", async () => {
+    await open();
+    const { store, fetchImpl, work } = setup(false);
+    vi.spyOn(store, "loadForSubmission").mockResolvedValue({ job, artworkExpiresAt: new Date(Date.now() + 60000) });
+    await queue.enqueue(task);
+    await work();
+    await vi.waitFor(async () => expect((await queue.stats()).dead).toBe(1), wait);
+    expect(alerts).toEqual(["artwork_expiring"]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("recovers an unreadable create after lookup, found=%s", async found => {
+    await open();
+    const { store, fetchImpl, work } = setup(false);
+    fetchImpl.mockResolvedValueOnce(new Response("<html>"))
+      .mockResolvedValueOnce(json({ outcome: "ok", orders: found ? [wire] : [] }))
+      .mockResolvedValueOnce(json({ outcome: "AlreadyExists", order: wire }));
+    await queue.enqueue(task);
+    await work();
+    await vi.waitFor(async () => expect(await store.order(task, new AbortController().signal)).toBeTruthy(), wait);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(found ? ["POST", "GET"] : ["POST", "GET", "POST"]);
+    const keys = fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST")
+      .map(([, init]) => JSON.parse(String(init?.body)).idempotencyKey);
+    expect(new Set(keys).size).toBe(1);
     expect(alerts).toEqual([]);
   });
 });

@@ -208,11 +208,11 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     const result = { vendor: "prodigi" as const, clientOrderId: "example", vendorOrderId: "sample", status: "shipped" as const };
     const lookup = vi.spyOn(primary, "lookup").mockResolvedValue(result);
     const submit = vi.spyOn(primary, "submit").mockResolvedValue(result);
-    const { job } = await import("../print/fixtures.js");
+    const { job, submission } = await import("../print/fixtures.js");
     let recorded = false;
     const store: PrintStore = {
       clientOrderId: async () => result.clientOrderId, order: async () => null,
-      loadForSubmission: async () => ({ ...job, client_order_id: result.clientOrderId }), canSubmit: async () => true,
+      loadForSubmission: async () => submission({ ...job, client_order_id: result.clientOrderId }), canSubmit: async () => true,
       recordOrder: async () => {
         if (!lookup.mock.calls.length) throw new PrintHttpError(401);
         recorded = true;
@@ -261,7 +261,8 @@ describe.skipIf(!url)("pg-boss print queue", () => {
 
   it("interrupts throttle waits without discarding the job", async () => {
     freshSchema();
-    const q = await open({ limits: { prodigi: { concurrency: 1, requestsPerHour: 360 } }, stopTimeoutMs: 5000 });
+    const onError = vi.fn();
+    const q = await open({ limits: { prodigi: { concurrency: 1, requestsPerHour: 360 } }, stopTimeoutMs: 5000, onError });
     await q.enqueue(task);
     const waiting = Promise.withResolvers<void>();
     await q.work(async (_, _key, _signal, attempt) => {
@@ -276,6 +277,8 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     queues.pop();
     expect(Date.now() - start).toBeLessThan(2000);
     expect(await (await open()).stats()).toMatchObject({ dead: 0, retrying: 1 });
+    expect(onError).not.toHaveBeenCalled();
+    expect(await query(`SELECT retry_count FROM ${schema}.job WHERE state='retry'`)).toEqual([{ retry_count: 0 }]);
   });
 });
 
@@ -285,7 +288,8 @@ it("rejects livelocking limits, transaction poolers and production fallback", as
     await expect(PostgresPrintQueue.open({ limits: { prodigi: { concurrency: 4, requestsPerHour: 60 } } })).rejects.toThrow(/expiry/);
     for (const options of [{ expireSeconds: NaN }, { stopTimeoutMs: -5 }, { stopTimeoutMs: 999 }])
       await expect.soft(PostgresPrintQueue.open(options)).rejects.toThrow(/Invalid print worker/);
-    for (const host of ["localhost/db?pool_mode=TRANSACTION", "localhost:6543/db", "localhost/db?pgbouncer=true"]) {
+    for (const host of ["localhost/db?POOL_MODE=transaction", "localhost/db?PgBouncer=true",
+      "localhost:6432/db", "localhost/db?PORT=6432", "db-pooler.example.invalid/db", "localhost/db?pool_mode=TRANSACTION", "localhost:6543/db", "localhost/db?pgbouncer=true"]) {
       vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://" + host);
       await expect(PostgresPrintQueue.open()).rejects.toThrow(/Direct Postgres/);
     }

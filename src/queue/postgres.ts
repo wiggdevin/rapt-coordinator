@@ -7,13 +7,18 @@ import { priority, printKey, type PrintHandler, type PrintTask, type QueuePort, 
 
 const WORK = "print_work";
 const DEAD = "print_dead";
+const HOUR = 3600000;
 const YEAR = 365 * 86400;
 class Cooldown extends Error {
-  constructor(readonly delay: number) { super("cooldown"); }
+  readonly delay: number;
+  constructor(delay: number) {
+    super("cooldown");
+    this.delay = Math.max(0, Math.min(HOUR, Math.ceil(delay)));
+  }
 }
 function progress(job: JobWithMetadata<PrintTask>) {
-  const output = job.output as { deferrals?: number; internalAlerted?: boolean } | null;
-  return { deferrals: output?.deferrals ?? 0, internalAlerted: output?.internalAlerted === true };
+  const output = job.output as { deferrals?: number; internalAlerted?: boolean; replay?: boolean } | null;
+  return { replay: output?.replay === true, deferrals: output?.deferrals ?? 0, internalAlerted: output?.internalAlerted === true };
 }
 
 type Limit = { concurrency: number; requestsPerHour: number };
@@ -41,10 +46,14 @@ export class PostgresPrintQueue implements QueuePort {
     const direct = process.env.DATABASE_DIRECT_URL?.trim();
     const connectionString = direct || process.env.DATABASE_URL?.trim();
     const url = URL.parse(connectionString ?? "");
+    const poolPort = (value: string) => ["6432", "6543"].includes(value);
     if (!url || !["postgres:", "postgresql:"].includes(url.protocol) ||
-        (!direct && process.env.NODE_ENV === "production") || url.port === "6543" ||
-        url.searchParams.get("port") === "6543" || /^(true|1)$/i.test(url.searchParams.get("pgbouncer") ?? "") ||
-        /^transaction$/i.test(url.searchParams.get("pool_mode") ?? ""))
+        (!direct && process.env.NODE_ENV === "production") || poolPort(url.port) || /-pooler\./i.test(url.hostname) ||
+        [...url.searchParams].some(([name, value]) =>
+          (/^port$/i.test(name) && poolPort(value)) ||
+          (/^host$/i.test(name) && /-pooler\./i.test(value)) ||
+          (/^pgbouncer$/i.test(name) && /^(true|1)$/i.test(value)) ||
+          (/^pool_mode$/i.test(name) && /^transaction$/i.test(value))))
       throw new Error("Direct Postgres connection required");
     this.schema = options.schema ?? "print_queue";
     if (!/^[a-z][a-z0-9_]{0,39}$/.test(this.schema)) throw new Error("Invalid queue schema");
@@ -167,12 +176,14 @@ export class PostgresPrintQueue implements QueuePort {
   async claimCallback(vendorOrderId: string): Promise<boolean> {
     const digest = createHash("sha256").update(vendorOrderId).digest("hex");
     const result = await this.boss.getDb().executeSql(`
-      WITH prune AS (DELETE FROM ${this.schema}.vendor_rate
-        WHERE vendor LIKE 'callback-%' AND vendor<>$1 AND available_at <= now())
       INSERT INTO ${this.schema}.vendor_rate AS r (vendor, available_at)
       VALUES ($1, clock_timestamp() + interval '30 seconds')
       ON CONFLICT (vendor) DO UPDATE SET available_at=excluded.available_at
       WHERE r.available_at <= clock_timestamp() RETURNING 1`, ["callback-" + digest]);
+    // Commit the claim before acquiring any other callback row lock.
+    await this.boss.getDb().executeSql(`DELETE FROM ${this.schema}.vendor_rate WHERE vendor IN (
+      SELECT vendor FROM ${this.schema}.vendor_rate WHERE vendor LIKE 'callback-%' AND available_at <= now()
+      ORDER BY vendor LIMIT 100 FOR UPDATE SKIP LOCKED)`);
     return result.rows.length === 1;
   }
 
@@ -186,12 +197,12 @@ export class PostgresPrintQueue implements QueuePort {
       extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked
       FROM ${this.schema}.vendor_rate WHERE vendor=$1`, [vendor]);
     const blocked = Number(rows[0]?.blocked ?? 0);
-    if (blocked > 0) throw new Cooldown(Math.ceil(blocked));
+    if (blocked > 0) throw new Cooldown(blocked);
   }
 
   // Only reserve at the HTTP boundary. Recheck a shared cooldown after sleeping
   // so a concurrent 429 also stops requests already waiting for a slot.
-  private async throttle({ data, signal, expireInSeconds }: JobWithMetadata<PrintTask>) {
+  private async throttle({ data, signal, expireInSeconds }: JobWithMetadata<PrintTask>, firstRequest: boolean) {
     const waitSignal = AbortSignal.any([signal, this.stopping.signal]);
     waitSignal.throwIfAborted();
     const maxWait = expireInSeconds * 1000 / 8;
@@ -200,18 +211,22 @@ export class PostgresPrintQueue implements QueuePort {
     const { rows } = await db.executeSql(`
       INSERT INTO ${this.schema}.vendor_rate AS r (vendor, available_at)
       VALUES ($1, clock_timestamp() + $2 * interval '1 ms')
-      ON CONFLICT (vendor) DO UPDATE SET available_at = CASE
-        WHEN r.blocked_until > clock_timestamp()
-          OR r.available_at > clock_timestamp() + ($3::double precision - $2) * interval '1 ms' THEN r.available_at
-        ELSE greatest(r.available_at, clock_timestamp()) + $2 * interval '1 ms' END
-      RETURNING extract(epoch FROM available_at - clock_timestamp()) * 1000 - $2 AS wait,
-        extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked,
-        extract(epoch FROM available_at - clock_timestamp()) * 1000 AS available`,
-      [data.vendor, interval, maxWait]);
-    const blocked = Number(rows[0].blocked);
-    if (blocked > 0) throw new Cooldown(Math.ceil(blocked));
-    if (Number(rows[0].available) > maxWait)
-      throw new Cooldown(Math.min(3600000, Math.ceil(Number(rows[0].available))));
+      ON CONFLICT (vendor) DO UPDATE
+        SET available_at=greatest(r.available_at, clock_timestamp()) + $2 * interval '1 ms'
+        WHERE r.blocked_until <= clock_timestamp()
+          AND r.available_at <= clock_timestamp() + $3 * interval '1 ms'
+      RETURNING extract(epoch FROM available_at - clock_timestamp()) * 1000 - $2 AS wait`,
+      // Leave a slot of headroom on entry. Follow-up calls can use the
+      // whole wait window so lookup cannot perpetually crowd out create.
+      [data.vendor, interval, firstRequest ? maxWait - interval : maxWait]);
+    // Only RETURNING a row proves that this request owns a slot. A later read
+    // may shorten the deferral, but can never grant permission to send.
+    if (!rows.length) {
+      const { rows: [rate] } = await db.executeSql(`SELECT
+        extract(epoch FROM greatest(available_at, blocked_until) - clock_timestamp()) * 1000 AS delay
+        FROM ${this.schema}.vendor_rate WHERE vendor=$1`, [data.vendor]);
+      throw new Cooldown(Number(rate.delay));
+    }
     const delay = Math.ceil(Number(rows[0].wait));
     if (delay > 0) {
       await sleep(delay, undefined, { signal: waitSignal });
@@ -227,13 +242,13 @@ export class PostgresPrintQueue implements QueuePort {
       ON CONFLICT (vendor) DO UPDATE SET blocked_until=greatest(r.blocked_until, excluded.blocked_until)
       RETURNING blocked_until)
       UPDATE ${this.schema}.job SET start_after=cooldown.blocked_until FROM cooldown
-      WHERE name=$3 AND group_id=$1 AND state<'active' AND start_after<cooldown.blocked_until`,
-      [vendor, Math.min(3600000, delay), WORK]);
+      WHERE name=$3 AND group_id=$1 AND state<'active' AND NOT blocked AND start_after<cooldown.blocked_until`,
+      [vendor, Math.min(HOUR, delay), WORK]);
   }
 
   // Use a new physical id so a late acknowledgement for the old claim cannot
   // complete the next one. The first row remains the one-shot tombstone.
-  private async defer(job: JobWithMetadata<PrintTask>, delay: number, pending = false) {
+  private async defer(job: JobWithMetadata<PrintTask>, delay: number, pending = false, replay = false) {
     await this.transaction(async db => {
       const result = await this.boss.complete(WORK, job, null, { db });
       if (!result.affected) return;
@@ -244,12 +259,13 @@ export class PostgresPrintQueue implements QueuePort {
       });
       if (!id) throw new Error("Deferral conflict");
       const { deferrals, internalAlerted } = progress(job);
-      const state = pending || retryCount || this.stopping.signal.aborted ? "retry" : "created";
+      replay ||= progress(job).replay;
+      const state = pending || replay || retryCount || this.stopping.signal.aborted ? "retry" : "created";
       await db.executeSql(`UPDATE ${this.schema}.job SET state=$3, created_on=$4, retry_count=$5,
         source_root_id=$6, start_after=clock_timestamp()+$7*interval '1 ms',
         output=$8::jsonb WHERE name=$1 AND id=$2`,
         [WORK, id, state, createdOn, retryCount, sourceRootId, delay,
-          JSON.stringify({ internalAlerted, deferrals: deferrals + 1 })]);
+          JSON.stringify({ internalAlerted, replay, deferrals: deferrals + 1 })]);
     });
   }
 
@@ -262,9 +278,10 @@ export class PostgresPrintQueue implements QueuePort {
     try {
       // Also cover new arrivals and claims racing the bulk hold in block().
       await this.checkBlock(job.data.vendor);
+      let requests = 0;
       const next = await handle(job.data, printKey(job.data), job.signal, {
-        replay: job.retryCount > 0 || !!job.sourceRootId, redriven: !!job.sourceRootId,
-        beforeRequest: () => this.throttle(job), reportWarning: () => this.report("vendor_attention"),
+        replay: job.retryCount > 0 || !!job.sourceRootId || progress(job).replay, redriven: !!job.sourceRootId,
+        beforeRequest: () => this.throttle(job, requests++ === 0), reportWarning: () => this.report("vendor_attention"),
       });
       if (next) {
         if (job.data.type !== "print.reconcile") throw new Error("Only polls can repeat");
@@ -276,13 +293,19 @@ export class PostgresPrintQueue implements QueuePort {
       return { id, status: "completed" };
     } catch (error) {
       // pg-boss already owns recovery when it aborts an expired or stopped lease.
-      if (job.signal.aborted) return { id, status: "failed" };
+      if (job.signal.aborted) return { id, status: "failed", output: progress(job) };
       if (error instanceof Cooldown || this.stopping.signal.aborted && error instanceof Error && error.name === "AbortError") {
         await this.defer(job, error instanceof Cooldown ? error.delay : 0);
         return { id, status: "completed" };
       }
-      if (error instanceof PrintHttpError && (error.status === 429 || error.retryAfterMs))
-        await this.block(job.data.vendor, error.retryAfterMs ?? 60000);
+      if (error instanceof PrintHttpError && (error.status === 429 || error.retryAfterMs)) {
+        const delay = error.retryAfterMs ?? 60000;
+        await this.block(job.data.vendor, delay);
+        if (error.status === 429) {
+          await this.defer(job, Math.min(HOUR, delay), true, true);
+          return { id, status: "completed" };
+        }
+      }
       // A cleanup task may beat the in-flight create. Await the binding
       // without consuming the vendor error budget or declaring false success.
       const deadline = error instanceof AcceptancePending && error.deadline !== undefined
@@ -291,14 +314,17 @@ export class PostgresPrintQueue implements QueuePort {
         await this.defer(job, Math.min(deadline - Date.now(), 300000, 2000 * 2 ** Math.min(8, progress(job).deferrals)), true);
         return { id, status: "completed" };
       }
-      const { code, retry } = error instanceof AcceptancePending
-        ? { code: "unresolved_acceptance", retry: false } : failure(error, job.retryCount);
-      const terminal = !retry || job.retryCount >= job.retryLimit;
-      const { internalAlerted: alerted } = progress(job);
-      if (terminal || (code === "internal" && !alerted)) this.report(code);
-      const output = { code, ...(!terminal && (alerted || code === "internal") && { internalAlerted: true }) };
-      return { id, status: terminal ? "deadletter" : "failed", output };
+      return this.failed(job, error instanceof AcceptancePending
+        ? { code: "unresolved_acceptance", retry: false } : failure(error, job.retryCount));
     }
+  }
+
+  private failed(job: JobWithMetadata<PrintTask>, { code, retry }: ReturnType<typeof failure>): JobResult {
+    const terminal = !retry || job.retryCount >= job.retryLimit;
+    const { internalAlerted: alerted } = progress(job);
+    if (terminal || (code === "internal" && !alerted)) this.report(code);
+    const output = { code, ...(!terminal && (alerted || code === "internal") && { internalAlerted: true }) };
+    return { id: job.id, status: terminal ? "deadletter" : "failed", output };
   }
 
   async work(handle: PrintHandler) {
@@ -310,7 +336,7 @@ export class PostgresPrintQueue implements QueuePort {
     }, async ([job]: JobWithMetadata<PrintTask>[]) => {
       if (!job) return [];
       try { return [await this.process(job, handle)]; }
-      catch { throw new Error("Print queue settlement failed"); }
+      catch { return [this.failed(job, { code: "internal", retry: true })]; }
     });
   }
 

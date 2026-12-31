@@ -39,7 +39,9 @@ await queue.work(printHandler(router, store, queue));
 
 ### Store contract
 
-All methods return promises. Reads honor the supplied abort signal. Writes
+All methods return promises. Every read method uses the primary with strong
+consistency, including reference lookups and reads after lease loss. Honor
+the supplied abort signal. Writes
 must be idempotent and preserve the vendor reference even after a worker
 loses its lease. Use the pinned vendor and generation for every operation.
 Let transient errors propagate without wrapping them. Reserve `PrintFailure`
@@ -49,16 +51,20 @@ Prodigi account because its idempotency keys have no expiry.
 | PrintStore method | Required result and behavior |
 | --- | --- |
 | clientOrderId(task, signal) | Return the generation's immutable client reference even during deletion. |
-| loadForSubmission(task, signal) | Return a PrintJob with an artwork URL valid throughout vendor download retries, or null for deleted, unpaid or stale orders. Verify the SHA-256 at the asset source. |
-| canSubmit(task, signal) | Read payment and deletion with strong consistency, ordered against the deletion transaction. Never read from a lagging replica. The adapter checks again after waiting for capacity and immediately before POST. |
+| loadForSubmission(task, signal) | Return `PrintSubmission` containing `{ job: PrintJob, artworkExpiresAt: Date }`, or null for deleted, unpaid or stale orders. Verify the SHA-256 at the asset source. Keep the exact same artwork URL per generation across retries. |
+| canSubmit(task, signal) | Check payment, deletion and that task.generation is still current, ordered against edits and the deletion transaction. The adapter checks again after waiting for capacity and immediately before POST. |
 | order(task, signal) | Return StoredOrder or null. Return the current disposition with the historical binding without loading media. |
-| recordOrder(task, order) | Atomically persist vendor acceptance including ID, warning, attention and shipments. Resolve only after durable commit. Return StoredOrder. Always journal stale or deleting generations and return cleanup. Reject identity changes. Treat a state regression as a no-op and return the current record without throwing. |
+| recordOrder(task, order) | Lock the parent order row with SELECT FOR UPDATE before computing disposition, using the same lock as deletion. Atomically persist vendor acceptance including ID, warning, attention and shipments. Resolve only after durable commit. Return StoredOrder. Always journal stale or deleting generations and return cleanup. Throw `PrintFailure("order_mismatch")` on identity mismatch. Apply same-status metadata updates, including clearing attention and adding split shipments. Treat a state regression as a no-op and return the current record without throwing. |
 | recordCancellation(task, result) | Persist confirmation or refusal. Mark confirmed cancellations terminal and escalate refusals. |
 | recordDeletion(task, record) | Persist the vendor, vendor order ID, recordedAt, ticketId, expectedCompletionDays, proofReference, status and nextAction when applicable. Escalate manual requests. |
 
 The [Prodigi download guidance](https://www.prodigi.com/print-api/docs/v4/)
 lists ten attempts without giving their intervals. Require at least **24 hours**
-of artwork access after submission as an operating assumption. Extend access
+of artwork access after submission as an operating assumption. The worker
+checks the supplied expiry at load and again immediately before POST.
+A shorter lifetime or invalid expiry raises `artwork_expiring` and alerts.
+Provision enough time for queueing and retries. Renew access behind the
+stable URL without changing the signed request body. Extend access
 through any hold or remaining retries and until download succeeds or the
 vendor reports a final failure. Deletion still revokes access immediately.
 
@@ -66,8 +72,24 @@ vendor reports a final failure. Deletion still revokes access immediately.
 and `disposition: "active" | "cleanup"`. Preserve the first acceptance time
 on every update. Returning cleanup schedules both cancellation and deletion.
 A restart after the write reads the same disposition and repairs the fan-out.
-The private deletion transaction must also write cleanup triggers for every
-possibly submitted generation. An external vendor can start printing before
+While holding the order-row lock, the private deletion transaction must
+write cleanup triggers for every generation for which a submit was ever
+enqueued, including generations with no saved vendor ID. Retain opaque
+order, generation, client and vendor ID bindings until both cancellation
+and vendor deletion are final. A deletion ticket alone is provisional.
+
+Serialize poll and callback writes under that same lock. Persist a separate
+callback watermark per binding and deduplicate event IDs. Reject callbacks
+older than the watermark. Apply the same forward-only transitions and
+same-status metadata rules to both paths. A poll has no vendor timestamp,
+so never advance the callback watermark from the local poll time. Have the
+private worker capture the binding revision before the GET. If a concurrent
+callback changed it, discard stale poll metadata and fetch again before
+overwriting it. If an incoming callback conflicts with newer polled metadata,
+reconcile by fresh GET before committing conflicting changes. Preserve
+terminal states and escalate conflicting terminal evidence.
+
+An external vendor can start printing before
 cancellation arrives. Never promise a recall without confirmation.
 
 ### Producer and worker API
@@ -89,8 +111,10 @@ and HTTP admission hook `beforeRequest()`. When no order
 is stored, retries and dead-letter redrives look up the client reference
 before any submit. Cleanup does the same. A not-yet-visible acceptance
 defers cleanup with increasing waits for up to eight hours, then escalates
-as `unresolved_acceptance`. For a stored `on_hold` order, cancellation
-retries a 404 until 21 days from original acceptance. Reconciliation stops on terminal results or
+as `unresolved_acceptance`. For `on_hold` and `unknown_status`, both polls
+and cancellation treat a 404 as temporarily invisible until 21 days from
+original acceptance. An odd poll response saves attention and alerts once
+when the flag changes. Pending orders keep their next poll. Reconciliation stops on terminal results or
 after 21 days with `reconcile_horizon_exceeded`.
 
 ## Delivery and operations
@@ -113,15 +137,21 @@ creation settings. Migrate existing queues before starting a new policy.
 The worker heartbeats every 15 seconds. The 30-second heartbeat timeout
 and job expiry are evaluated on supervisor passes.
 
-Timeouts, network failures, HTTP 429, 409 InProgress and 5xx back off with jitter from
+A 429 defers the recipient and other queued work for the same vendor for
+Retry-After (default 60 seconds, capped at one hour). It consumes no retry
+budget. A create with an unreadable success body retries as `uncertain_create`.
+Both paths look up prior acceptance before another POST with the same key.
+Timeouts, network failures, 409 InProgress and 5xx back off with jitter from
 two seconds up to one hour. Twenty retries give a minimum nominal
 36,494 seconds of delay. Non-JSON 500 gets only one retry. Other HTTP
 failures, invalid responses, unqualified routes and
 missing configuration go straight to dead letters. A terminal refusal
 from the private store completes quietly. Unexpected errors retry as
 `internal`. They alert on the first occurrence and on exhaustion. Stopping
-a worker or losing a lease causes recovery without a false alert. Never
-include raw diagnostics in error codes.
+a worker or losing a lease causes recovery without a false alert. Worker
+settlement preserves the alert marker across retries. A pg-boss hard timeout
+can replace the job output before the worker settles it, so a later internal
+error can alert again. Never include raw diagnostics in error codes.
 Alert on `onError`, any dead or stuck jobs and sustained oldest-ready age.
 Inspect `print_dead.source_output` on the job table, reconcile the vendor
 state, then call `queue.redrive(task)` for one exact task after remediation.
@@ -186,8 +216,11 @@ attention. Cancellation requires a matching GET showing Cancelled.
 
 Use `PRODIGI_API_KEY`. `PRODIGI_BASE_URL` must be the official sandbox
 (default) or production v4.0 HTTPS endpoint and agree with any explicit
-sandbox setting. Set `PRINT_ASSET_ALLOWED_HOSTS` to comma-separated exact
-HTTPS asset hosts. Empty configuration refuses submission. The default
+sandbox setting. Set `PRINT_ASSET_ALLOWED_HOSTS` to comma-separated
+`host/path-prefix/` entries, such as `example.invalid/print/`. Each entry must
+cover print files only. Use the exact HTTPS host including any non-default
+port and a non-root, case-sensitive directory prefix. Host-only entries,
+private paths outside the prefix and empty configuration refuse submission. The default
 `PRODIGI_DEFAULT_SKU` is GLOBAL-GRE-MOH-7X5-BLA for blank envelopes.
 Only GB with GLOBAL-GRE-MOH-7X5-DIR qualifies for Prodigi direct mail.
 Only the US sales-tax warning is tolerated on quotes. Non-zero tax, branding or
@@ -197,13 +230,16 @@ Configure `PRINT_CALLBACK_BASE_URL` with the full HTTPS POST endpoint and
 `PRINT_CALLBACK_TOKEN_SECRET` with a high-entropy secret. Omit the endpoint
 for polling only. Supply `PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS` during
 rotation until the prior orders finish. Redact the query in logs, traces
-and errors. Pass raw body and query parameter `token` to verifyWebhook.
+and errors. Limit the request body to **64 KiB (65,536 bytes)** before
+buffering at ingress. The adapter checks the UTF-8 byte size before parsing.
+Pass raw body and query parameter `token` to verifyWebhook.
 The HMAC binds vendor, client reference and generation. Resolve
 `callbackBinding(ref)` locally to a Prodigi-only {generation, vendorOrderId}
 or null. Reject mismatches before any vendor read. Inject
 `claimCallback(id)` using the database gate above (one read per order
 per 30 seconds across replicas). Missing bindings or gates fail closed.
-Return a retryable response for early or throttled callbacks. Deduplicate
+Return a retryable response for `callback_pending` (binding not saved yet)
+and `callback_throttled`. An invalid token is `invalid_callback`. Deduplicate
 event_id and compare occurred_at atomically before updating state.
 
 ### Deletion
@@ -228,9 +264,10 @@ cover POST /orders/quote, POST /orders/place and GET /orders/{id}.
 All three are unverified live. Inject the key, immutable pre-uploaded
 artworkId resolver, private vendorOrderId resolver and contracted USD
 pricing function. The resolvers accept an abort signal. The published
-order status is a free string. Unknown states preserve the placed order ID
-and raise attention. Held timings flag `on_hold`. Test responses are refused
-unless the adapter explicitly sets `testMode: true`. Qualify the explicit mapping, WARN handling,
+order status is a free string. Unreadable placement metadata preserves the order ID
+and raises attention. Held timings flag `on_hold`. Reply mode must match
+the configured `testMode` (default false, absent response flag means live).
+Never configure test mode with `NODE_ENV=production`. Qualify the explicit mapping, WARN handling,
 rates, delivery and artwork before use. Missing local ID mappings cannot
 prove absence at Cardly. Preserve identical bodies and idempotency keys
 and reconcile uncertain orders manually before late redrive. Cancellation

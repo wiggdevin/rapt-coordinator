@@ -47,10 +47,15 @@ export interface StoredOrder {
   disposition: "active" | "cleanup";
 }
 
+export interface PrintSubmission {
+  job: PrintJob;
+  artworkExpiresAt: Date;
+}
+
 /** Keep the immutable binding even after deletion. Never recreate media on cleanup. */
 export interface PrintStore {
   clientOrderId(task: PrintTask, signal: AbortSignal): Promise<string>;
-  loadForSubmission(task: PrintTask, signal: AbortSignal): Promise<PrintJob | null>;
+  loadForSubmission(task: PrintTask, signal: AbortSignal): Promise<PrintSubmission | null>;
   canSubmit(task: PrintTask, signal: AbortSignal): Promise<boolean>;
   order(task: PrintTask, signal: AbortSignal): Promise<StoredOrder | null>;
   recordOrder(task: PrintTask, order: PrintOrderResult): Promise<StoredOrder>;
@@ -73,6 +78,15 @@ function nextPoll(saved: StoredOrder, now: number) {
   return new Date(Math.min(start + HORIZON, now + interval));
 }
 
+function awaitingVisibility(order: PrintOrderResult) {
+  return order.attention === "on_hold" || order.attention === "unknown_status";
+}
+
+function checkLifetime(expiry: Date) {
+  if (!(expiry instanceof Date && expiry.getTime() - Date.now() >= 24 * HOUR))
+    throw new PrintFailure("artwork_expiring");
+}
+
 export class AcceptancePending extends Error {
   constructor(readonly deadline?: number) { super("unresolved_acceptance"); }
 }
@@ -84,9 +98,24 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
     let saved = await store.order(task, signal);
     signal.throwIfAborted();
     if (saved && saved.order.vendor !== task.vendor) throw new PrintFailure("order_mismatch");
-    const refresh = async ({ vendorOrderId: id, clientOrderId }: PrintOrderResult) => {
-      const current = adapter.lookupByVendorId
-        ? await adapter.lookupByVendorId(id, clientOrderId, context) : await adapter.lookup(clientOrderId, context);
+    const refresh = async (binding: StoredOrder) => {
+      const previous = binding.order;
+      const { vendorOrderId: id, clientOrderId } = previous;
+      let current: PrintOrderResult | null;
+      try {
+        current = adapter.lookupByVendorId
+          ? await adapter.lookupByVendorId(id, clientOrderId, context) : await adapter.lookup(clientOrderId, context);
+      } catch (error) {
+        const missing = error instanceof PrintHttpError && error.status === 404;
+        const unreadable = error instanceof PrintFailure &&
+          ["invalid_response", "unknown_status", "response_too_large"].includes(error.code);
+        if (task.type !== "print.reconcile" || (!missing && !unreadable)) throw error;
+        current = missing ? null : { ...previous, attention: "unknown_status" };
+      }
+      if (!current && task.type === "print.reconcile") {
+        if (awaitingVisibility(previous)) return binding;
+        current = { ...previous, attention: "unknown_status" };
+      }
       if (!current || current.vendorOrderId !== id) throw new PrintFailure("order_mismatch");
       return store.recordOrder(task, current);
     };
@@ -107,9 +136,11 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
     }
     if (task.type === "print.submit") {
       if (!saved) {
-        const job = await store.loadForSubmission(task, signal);
+        const submission = await store.loadForSubmission(task, signal);
         signal.throwIfAborted();
-        if (!job) return;
+        if (!submission) return;
+        const { job, artworkExpiresAt } = submission;
+        checkLifetime(artworkExpiresAt);
         if (job.client_order_id !== await store.clientOrderId(task, signal)) throw new PrintFailure("order_mismatch");
         if (!await store.canSubmit(task, signal)) return;
         if (router.route(job) !== task.vendor) throw new PrintFailure("order_mismatch");
@@ -117,7 +148,11 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
         try {
           signal.throwIfAborted();
           order = await adapter.submit(job, key, {
-            ...context, beforeSubmit: () => store.canSubmit(task, signal),
+            ...context, beforeSubmit: async () => {
+              if (!await store.canSubmit(task, signal)) return false;
+              checkLifetime(artworkExpiresAt);
+              return true;
+            },
           });
         } catch (error) {
           if (error instanceof SubmissionRefused) return;
@@ -128,7 +163,7 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
       }
       if (saved.disposition === "cleanup") return cleanup();
       if (attempt.redriven && saved.order.attention) {
-        saved = await refresh(saved.order);
+        saved = await refresh(saved);
         if (saved.disposition === "cleanup") return cleanup();
       }
       if (pending(saved.order))
@@ -148,9 +183,10 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
       case "print.reconcile": {
         if (!pending(order)) return;
         nextPoll(saved, Date.now());
-        const updated = await refresh(order);
+        const updated = await refresh(saved);
         if (updated.disposition === "cleanup") return cleanup();
-        checkAttention(updated.order);
+        if ((updated.order.attention && updated.order.attention !== order.attention) ||
+            (updated.order.warning && updated.order.warning !== order.warning)) attempt.reportWarning?.();
         if (pending(updated.order)) return nextPoll(updated, Date.now());
         return;
       }
@@ -159,7 +195,7 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
         try {
           result = order.status === "cancelled" ? { cancelled: true } : await adapter.cancel(id, context);
         } catch (error) {
-          if (!(error instanceof PrintHttpError && error.status === 404 && order.attention === "on_hold")) throw error;
+          if (!(error instanceof PrintHttpError && error.status === 404 && awaitingVisibility(order))) throw error;
           const deadline = saved.acceptedAt.getTime() + HORIZON;
           if (!(Date.now() < deadline)) throw new PrintFailure("reconcile_horizon_exceeded");
           throw new AcceptancePending(deadline);

@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { ProdigiFulfillmentAdapter, PrintRouter, printHandler, type PrintStore, type StoredOrder } from "../../src/print/index.js";
 import type { PostgresPrintQueue } from "../../src/queue/index.js";
-import { job } from "../print/fixtures.js";
+import { job, submission } from "../print/fixtures.js";
 
 export function worker(queue: PostgresPrintQueue, port: number, orders: Map<string, StoredOrder>, crash = false) {
-  process.env.PRINT_ASSET_ALLOWED_HOSTS = "example.invalid";
+  process.env.PRINT_ASSET_ALLOWED_HOSTS = "example.invalid/print/";
   delete process.env.PRINT_CALLBACK_BASE_URL;
   const vendor = new ProdigiFulfillmentAdapter({
     apiKey: randomUUID(), sandbox: true,
@@ -17,7 +17,7 @@ export function worker(queue: PostgresPrintQueue, port: number, orders: Map<stri
     order: async t => orders.get(t.orderId) ?? null,
     clientOrderId: async t => t.orderId,
     canSubmit: async () => true,
-    loadForSubmission: async t => ({ ...job, client_order_id: t.orderId }),
+    loadForSubmission: async t => submission({ ...job, client_order_id: t.orderId }),
     recordOrder: async (t, order) => {
       if (crash) {
         process.send!({ accepted: true });

@@ -29,8 +29,9 @@ export interface ProdigiAdapterConfig extends Transport {
 
 const money = z.object({ amount: z.string(), currency: z.literal("USD") });
 const issues = z.array(z.object({ errorCode: z.string() })).optional();
+const ok = z.string().toLowerCase().pipe(z.literal("ok"));
 const quoteResponse = z.object({
-  outcome: z.enum(["Created", "CreatedWithIssues", "Ok"]), issues,
+  outcome: z.string().toLowerCase().pipe(z.enum(["created", "createdwithissues", "ok"])), issues,
   quotes: z.array(z.object({
     shipmentMethod: z.string().optional(), issues,
     costSummary: z.object({ items: money, shipping: money, branding: money.optional(), totalTax: money.optional(), totalCost: money.optional() }),
@@ -104,7 +105,7 @@ function recover(order: z.infer<typeof identity>, ref: string, envelope?: unknow
   try {
     if (envelope && !response.success) throw new PrintFailure("invalid_response");
     return result(parse(orderSchema, order), ref, response.data?.issues,
-      response.success && !["Created", "AlreadyExists"].includes(response.data.outcome));
+      response.success && !["created", "alreadyexists"].includes(response.data.outcome.toLowerCase()));
   } catch (error) {
     if (!(error instanceof PrintFailure)) throw error;
     return { ...accepted, attention: "unknown_status" };
@@ -121,6 +122,18 @@ export function prepareProdigi(job: PrintJob) {
     ? parsed.recipient.country_code !== "GB" || parsed.sku !== DIRECT
     : parsed.sku.toUpperCase().endsWith("-DIR")) throw new PrintFailure("validation");
   return parsed;
+}
+
+function permittedAsset(asset: URL) {
+  if (asset.protocol !== "https:" || asset.username || asset.password || /%(?:2f|5c|25)/i.test(asset.pathname))
+    return false;
+  return process.env.PRINT_ASSET_ALLOWED_HOSTS?.split(",").some(entry => {
+    const rule = entry.trim();
+    const slash = rule.indexOf("/");
+    if (slash <= 0 || rule.slice(0, slash).toLowerCase() !== asset.host) return false;
+    const prefix = rule.slice(slash).replace(/\/+$/, "");
+    return prefix.length > 0 && asset.pathname.startsWith(prefix + "/");
+  });
 }
 
 function validId(id: string) {
@@ -178,7 +191,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     const quote = data.quotes.find(q => !q.shipmentMethod || q.shipmentMethod.toLowerCase() === "standard");
     if (!quote) throw new PrintFailure("invalid_response");
     const warnings = [...data.issues ?? [], ...quote.issues ?? []];
-    if ((data.outcome === "CreatedWithIssues" && !warnings.length) ||
+    if ((data.outcome === "createdwithissues" && !warnings.length) ||
         warnings.some(i => i.errorCode !== "destinationCountryCode.UsSalesTaxWarning" || recipient.country_code !== "US"))
       throw new PrintFailure("vendor_attention");
     const unit = quote.items?.[0]?.unitCost;
@@ -199,9 +212,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     if (!idempotencyKey.trim()) throw new PrintFailure("validation");
     const { sku, recipient: r, client_order_id: ref, artwork_url, copies } = prepareProdigi(job);
     const asset = URL.parse(artwork_url);
-    const hosts = process.env.PRINT_ASSET_ALLOWED_HOSTS?.split(",").map(v => v.trim().toLowerCase());
-    if (!asset || asset.protocol !== "https:" || asset.username || asset.password || !hosts?.includes(asset.host))
-      throw new PrintFailure("validation");
+    if (!asset || !permittedAsset(asset)) throw new PrintFailure("validation");
     const data = await this.request("/orders", {
       merchantReference: ref, idempotencyKey, callbackUrl: this.callbackUrl(ref, context?.generation), shippingMethod: "Standard",
       recipient: { name: r.name, email: r.email, phoneNumber: r.phone, address: {
@@ -211,12 +222,14 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
       items: [{ merchantReference: ref + "-item-1", sku, copies, sizing: "fillPrintArea",
         assets: [{ printArea: "default", url: asset.href }] }],
     }, context, idempotencyKey);
-    return recover(parse(z.object({ order: identity }), data).order, ref, data);
+    const reply = z.object({ order: identity }).safeParse(data);
+    if (!reply.success) throw new PrintFailure("uncertain_create");
+    return recover(reply.data.order, ref, data);
   }
 
   async lookup(clientOrderId: string, context?: PrintRequest) {
     const data = await this.request("/orders?merchantReferences=" + encodeURIComponent(clientOrderId), undefined, context);
-    const { orders, hasMore } = parse(z.object({ outcome: z.literal("Ok"), orders: z.array(identity), hasMore: z.boolean().optional() }), data);
+    const { orders, hasMore } = parse(z.object({ outcome: ok, orders: z.array(identity), hasMore: z.boolean().optional() }), data);
     if (hasMore || orders.length > 1) throw new PrintFailure("order_mismatch");
     return orders[0] ? recover(orders[0], clientOrderId) : null;
   }
@@ -224,7 +237,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   private async fetchOrder(id: string, context?: PrintRequest) {
     try {
       const data = await this.request("/orders/" + validId(id), undefined, context);
-      const { order } = parse(z.object({ outcome: z.literal("Ok"), order: orderSchema }), data);
+      const { order } = parse(z.object({ outcome: ok, order: orderSchema }), data);
       if (order.id !== id) throw new PrintFailure("order_mismatch");
       return order;
     } catch (error) {
@@ -240,14 +253,15 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
 
   async cancel(id: string, context?: PrintRequest) {
     const path = "/orders/" + validId(id) + "/actions";
-    const actions = parse(z.object({ outcome: z.literal("Ok"), cancel: z.object({ isAvailable: z.string() }) }),
+    const actions = parse(z.object({ outcome: ok, cancel: z.object({ isAvailable: z.unknown() }) }),
       await this.request(path, undefined, context));
     let lostReply: unknown;
-    if (actions.cancel.isAvailable === "Yes") {
+    if (actions.cancel.isAvailable !== "No") {
       try { await this.request(path + "/cancel", {}, context); }
       catch (error) {
-        if (!(error instanceof PrintHttpError) || error.status === 429) throw error;
-        lostReply = error;
+        const unreadable = error instanceof PrintFailure && ["invalid_response", "response_too_large"].includes(error.code);
+        if (!unreadable && (!(error instanceof PrintHttpError) || error.status === 429)) throw error;
+        if (!unreadable) lostReply = error;
       }
     }
     const current = await this.fetchOrder(id, context);
@@ -258,6 +272,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   }
 
   async verifyWebhook(rawBody: string, callbackToken: string | null) {
+    if (Buffer.byteLength(rawBody) > 64 * 1024) throw new PrintFailure("invalid_callback");
     if (!callbackToken || !/^[a-f0-9]{64}$/.test(callbackToken)) throw new PrintFailure("invalid_callback");
     let body: unknown;
     try { body = JSON.parse(rawBody); } catch { throw new PrintFailure("invalid_callback"); }
@@ -267,6 +282,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     const { id, merchantReference: ref } = payload.data.order;
     const secrets = [this.secret(), this.config.previousWebhookSecret || process.env.PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS];
     const binding = await this.config.callbackBinding?.(ref);
+    if (binding === null) throw new PrintFailure("callback_pending");
     if (!binding || binding.vendorOrderId !== id) throw new PrintFailure("invalid_callback");
     const matches = secrets.map(secret => secret &&
       timingSafeEqual(Buffer.from(token(secret, ref, binding.generation)), Buffer.from(callbackToken)));

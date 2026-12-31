@@ -1,5 +1,6 @@
 export type FailureCode = "validation" | "configuration" | "invalid_response" | "response_too_large"
   | "vendor_attention" | "reconcile_horizon_exceeded" | "missing_dispatcher" | "unknown_status"
+  | "callback_pending" | "artwork_expiring" | "uncertain_create"
   | "unresolved_acceptance" | "invalid_callback" | "callback_throttled" | "order_mismatch";
 
 export class PrintFailure extends Error {
@@ -20,13 +21,15 @@ export function failure(error: unknown, retryCount: number) {
       (status >= 500 && status < 600 && !(status === 500 && nonJson && retryCount > 0));
     return { code: status ? `http_${status}` : "timeout", retry };
   }
-  if (error instanceof PrintFailure) return { code: error.code, retry: false };
+  if (error instanceof PrintFailure) return { code: error.code, retry: ["uncertain_create", "callback_pending"].includes(error.code) };
   return { code: "internal", retry: true };
 }
 
 function retryDelay(value: string | null) {
   if (!value) return undefined;
-  const delay = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  const input = value.trim();
+  if (input.startsWith("-")) return undefined;
+  const delay = /^\d+(?:\.\d+)?$/.test(input) ? Math.ceil(Number(input)) * 1000 : Date.parse(input) - Date.now();
   return Number.isNaN(delay) ? undefined : Math.min(3600000, Math.max(0, delay));
 }
 
@@ -90,6 +93,7 @@ export async function requestJson(config: Transport, url: string, headers: Recor
     if (data === undefined) throw new PrintFailure("invalid_response");
     return data;
   } catch (error) {
+    if (create && error instanceof PrintFailure) throw new PrintFailure("uncertain_create");
     if (error instanceof PrintHttpError || error instanceof PrintFailure) throw error;
     throw new PrintHttpError(0);
   }

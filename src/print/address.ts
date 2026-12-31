@@ -17,15 +17,17 @@ export function normalize(job: PrintJob) {
   const r = job.recipient;
   if (Object.values(r).some(value => value && /[\p{Cc}\p{Bidi_Control}]/u.test(value)))
     throw new PrintFailure("validation");
-  const country = r.country_code.trim().toUpperCase();
-  const state = r.state?.trim().toUpperCase();
+  const rawCountry = r.country_code.trim();
+  if (!/^[A-Za-z]{2}$/.test(rawCountry)) throw new PrintFailure("validation");
+  const country = rawCountry.toUpperCase();
+  const state = r.state?.trim().toUpperCase() || undefined;
   if (!countries.has(country) || (country === "US" &&
       (!states.has(state ?? "") || !/^\d{5}(-\d{4})?$/.test(r.postal_code.trim()))))
     throw new PrintFailure("validation");
   const recipient = {
     name: r.name.trim(), line1: r.line1.trim(), line2: r.line2?.trim() || undefined,
     city: r.city.trim(), postal_code: r.postal_code.trim().toUpperCase(), country_code: country, state,
-    ...(country !== "US" && { email: r.email?.trim() || undefined, phone: r.phone?.trim() }),
+    ...(country !== "US" && { email: r.email?.trim() || undefined, phone: r.phone?.trim() || undefined }),
   };
   if (Object.values(recipient).some(v => v && v.length > 100) ||
       recipient.postal_code.length > 20) throw new PrintFailure("validation");
