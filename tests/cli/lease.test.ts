@@ -122,7 +122,7 @@ describe("freeze explain", () => {
 
   it("warns when the lease's epoch is behind the ledger", async () => {
     const w = await held({}, { expected_epoch: 0 });
-    expect(((await explain(w)).next as string[]).join(" ")).toContain("use the manual release, not a takeover");
+    expect(((await explain(w)).next as string[]).join(" ")).toContain("do not run the takeover");
   });
 });
 

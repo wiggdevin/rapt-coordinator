@@ -8,7 +8,7 @@ import { readLocks, reportLocks, type ShellLock } from "./locks.js";
 import { Reads } from "./reads.js";
 import type { Collector } from "./report.js";
 import { timestamp } from "./safe.js";
-import { isDecision, notReplayed, readDecision, steady, walkLedger, type Walk } from "./walk.js";
+import { isDecision, NOT_DAMAGE, notReplayed, readDecision, steady, walkLedger, type Walk } from "./walk.js";
 
 export async function leaseShow(ctx: Context, _options: Options, out: Collector) {
   const locks = await readLocks(ctx.logA, out);
@@ -19,9 +19,6 @@ export async function leaseShow(ctx: Context, _options: Options, out: Collector)
   out.unchecked.add("whether the holder process is alive, and whether its token is revoked");
 }
 
-/** Findings that are work left half done, not a ledger that reconstruct() would refuse. */
-const NOT_DAMAGE = new Set(["unwitnessed", "orphaned_decision"]);
-
 const SAYS = {
   ledger_fail_closed: "Go to witness-fork-or-gap.md. Do not reconcile, take over, roll back or release.",
   unclear: "The lease or a decision changed during the run, or the records disagree. " +
@@ -31,7 +28,7 @@ const SAYS = {
   commit_requires_primary_confirmation: "The COMMIT is witnessed. Do not roll back or release the lease until the " +
     "primary pointer and the approval are confirmed. Go to stuck-shell-lease.md.",
   malformed_lease: "Do not edit the lease. Escalate.",
-  no_lease: "No shell lease is held.",
+  no_lease: "No shell lease is held. That alone never shows that a publication is safe to undo.",
   wait: "The publisher may still be working. Run again.",
   check_console: "No COMMIT is recorded for this operation. Find the alias request in the Vercel console, " +
     "then take the matching row.",
@@ -39,31 +36,35 @@ const SAYS = {
 
 type Verdict = keyof typeof SAYS;
 
+/** The runbooks have no protected workflow that acts on a row, and allow nothing by hand. */
+const FROZEN = "No protected workflow acts on these rows yet: keep production and publishing frozen, " +
+  "escalate, and change nothing by hand.";
+
 const CONSOLE_ROWS = {
   PROMOTE: [
     "Matching promote still pending: wait and run again.",
     "Matching promote succeeded: check that production points to the intended deployment, " +
       "then emergency-rollback.md.",
-    "Matching promote failed or was skipped, production unchanged: stuck-shell-lease.md, manual release.",
-    "No matching request: stuck-shell-lease.md. No code clears this.",
+    "Matching promote failed or was skipped, production unchanged: stuck-shell-lease.md. The ABORT is " +
+      "sealed and verified before any release.",
+    "No matching request: stuck-shell-lease.md. No code clears this. Keep the locks.",
   ],
   ROLLBACK: [
     "Matching rollback still pending: wait and run again.",
     "Matching rollback succeeded: check that production points to the intended deployment, then " +
       "stuck-shell-lease.md, manual release. Do not run the takeover again.",
-    "Matching rollback failed or was skipped: emergency-rollback.md.",
-    "No matching request: stuck-shell-lease.md. No code clears this.",
+    "Matching rollback failed or was skipped: emergency-rollback.md, once production is confirmed unchanged.",
+    "No matching request: stuck-shell-lease.md. No code clears this. Keep the locks.",
   ],
 };
 
 // A publication that seals an ABORT then rolls the shell back itself, and keeps
-// its PROMOTE lease if that fails. A takeover cannot settle such a lease.
+// its PROMOTE lease if that fails. Once that rollback has reached Vercel it is the
+// last alias request, so nothing can settle the lease any more.
 const REVERSION_ROWS = [
   "Rollback still pending: wait and run again.",
-  "Rollback succeeded: check that production points to the previous deployment, then stuck-shell-lease.md, " +
-    "manual release. Do not run a takeover.",
-  "Rollback failed or was skipped: freeze. Revert the primary pointers, then the shell, by hand. " +
-    "Then stuck-shell-lease.md, manual release.",
+  "Rollback succeeded, failed or was skipped: no code can settle the lease now. Keep the locks for human " +
+    "verification (stuck-shell-lease.md). No takeover and no release.",
   "No such rollback: take the matching promote row.",
 ];
 
@@ -174,8 +175,10 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
   // A COMMIT of any operation that is still on its way is reconciled before anything is rolled back.
   const commits = !walk ? 0 : walk.orphans.filter(({ record: { decision } }) => decision === "COMMIT").length +
     walk.unwitnessed.filter(({ kind }) => kind === "COMMIT").length;
-  // With the walk incomplete, a COMMIT with no entry among those read may or may not be waiting.
-  const unmatched = walk && !walk.complete ? unsequencedCommit(walk) : false;
+  // A COMMIT entry the witness is not known to hold, or with the walk incomplete a COMMIT with no
+  // entry among those read, may be waiting.
+  const unmatched = walk !== undefined && (!walk.complete && unsequencedCommit(walk) ||
+    [...walk.entries.values()].some(({ kind, seq }) => kind === "COMMIT" && walk.witnessed(seq) !== true));
 
   if (shell.state === "held") {
     const [own, original] = gates as [Gate, Gate | undefined];
@@ -209,7 +212,8 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
 
   out.data.verdict = verdict;
   if (verdict === "unclear") out.unknown("records_changed_or_disagree");
-  out.say(verdict ? `verdict ${verdict}: ${SAYS[verdict]}` : "no verdict: not everything could be read");
+  out.say(verdict ? `verdict ${verdict}: ${SAYS[verdict]}`
+    : "no verdict: not everything could be read. Do not roll back or release on this result.");
   // Said whatever the verdict and the lease are.
   if (!verdict?.startsWith("commit_")) {
     if (committed) out.say("A COMMIT is recorded for this operation. Do not roll back or release the lease.");
@@ -228,10 +232,11 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
     describeRequest(shell, aborted, out);
     const next = [...CONSOLE_ROWS[intent.action]];
     if (intent.action === "PROMOTE" && intent.expected_epoch < Number(out.data.ledger_epoch)) {
-      next.push("The lease's epoch is below the ledger's: if the promote succeeded, roll back by hand " +
-        "and use the manual release, not a takeover.");
+      next.push("The lease's epoch is below the ledger's: if the promote succeeded, do not run the takeover. " +
+        "Keep production and publishing frozen and escalate.");
     }
     if (aborted) next.unshift(...REVERSION_ROWS);
+    next.unshift(FROZEN);
     out.data.next = next;
     for (const row of next) out.say(row);
   }
@@ -239,7 +244,8 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
   if (verdict === "no_lease" && !out.data.replay) out.say(NOT_REPLAYED);
   if (shell.state === "held" && (!out.data.replay || !matched)) {
     const how = ctx.replayAvailable ? "run again with --replay and --expect"
-      : "run again with --expect. Replay is off here, so payloads and baselines stay unchecked";
+      : `${matched ? "a full inspection is still needed" : "run again with --expect"}. ` +
+        'Replay is off here, so this is not the inspection that "Before you reconcile" asks for';
     out.unchecked.add(`before any write, ${how}`);
     out.say(`Before any write, ${how}.`);
   }

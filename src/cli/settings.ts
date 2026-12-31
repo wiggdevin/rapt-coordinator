@@ -102,8 +102,10 @@ function localTarget(env: Env, replay: boolean, runtime: StorageRuntime, limits:
     if (env[name]?.trim()) throw new UsageError(`Unset ${name}: local mode takes no live setting`);
   }
   // Node can send fetch through a proxy, which would take loopback requests off this machine.
-  if (env.NODE_USE_ENV_PROXY?.trim() || env.NODE_OPTIONS?.includes("--use-env-proxy") ||
-      process.execArgv.includes("--use-env-proxy")) {
+  // Node takes _ for - in an option name.
+  const nodeOptions = [env.NODE_OPTIONS, process.env.NODE_OPTIONS, ...process.execArgv].join(" ").replaceAll("_", "-");
+  if (env.NODE_USE_ENV_PROXY?.trim() || process.env.NODE_USE_ENV_PROXY?.trim() ||
+      nodeOptions.includes("--use-env-proxy")) {
     throw new UsageError("Unset NODE_USE_ENV_PROXY and --use-env-proxy: local mode sends nothing through a proxy");
   }
   let url: URL;

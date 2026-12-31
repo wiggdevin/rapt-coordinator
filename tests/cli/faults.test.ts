@@ -382,7 +382,9 @@ describe("a publication that rolled itself back", () => {
       look_first: { type: "rollback" },
       look_for: { type: "promote", previous_request_exists: false },
     });
-    expect((report.data.next as string[])[2]).toContain("Rollback failed or was skipped: freeze.");
+    expect((report.data.next as string[])[0]).toContain("change nothing by hand");
+    expect((report.data.next as string[])[2]).toContain("no code can settle the lease now");
+    expect((report.data.next as string[]).join(" ")).not.toMatch(/by hand, |manual release\. Do not run a takeover/);
     expect(report.summary.join("\n")).toContain("look first for: a rollback from the target back");
     expect(JSON.stringify(report)).not.toContain("dpl_");
   });

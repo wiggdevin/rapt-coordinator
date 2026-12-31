@@ -29,11 +29,16 @@ export function notReplayed(stores: LedgerStores) {
   return `payload contents and baselines (${stores.replayAvailable ? "use --replay" : "replay is off here"})`;
 }
 
+/** Findings that are work left half done, not a ledger that reconstruct() would refuse. */
+export const NOT_DAMAGE: ReadonlySet<string> = new Set(["unwitnessed", "orphaned_decision"]);
+
 /**
  * A write can land during a run, and two listings are not one snapshot. When the
  * second look differs from the first, checks once more. A second look that read
- * everything replaces the first. One that did not cannot take back what the first
- * one found. If the records still move, the result is not to be relied on.
+ * everything replaces the first, except that a read that failed and damage that
+ * was seen still stand: only work in progress can go away. One that did not read
+ * everything cannot take back what the first one found, and the lists of the first
+ * are then out of date. If the records still move, the result is not to be relied on.
  */
 export async function steady<T extends { changed: boolean }>(
   stores: LedgerStores, out: Collector, check: (attempt: Collector) => Promise<T>,
@@ -53,12 +58,16 @@ export async function steady<T extends { changed: boolean }>(
     }
     if (again && !second.unknowns.length) {
       if (again.changed) second.unknown("changed_during_check");
+      // A failed witness read is not turned into a pass by a later one that worked.
+      if (first.unknowns.length || first.findings.some(({ code }) => !NOT_DAMAGE.has(code))) {
+        second.add(first, (code) => !NOT_DAMAGE.has(code));
+      }
       kept = second;
       return again;
     }
     second.unknown("changed_during_check");
     first.add(second);
-    return result;
+    return { ...result, complete: false, unwitnessedKnown: false };
   } finally {
     // Also when the check stops early: what it found stands.
     out.merge(kept);

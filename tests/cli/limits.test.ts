@@ -184,6 +184,83 @@ describe("a second look that fails", () => {
     expect(report.summary.join("\n")).toMatch(/Do not roll back or release/);
   });
 
+  it("shows no list of the first look as complete when the second could not read everything", async () => {
+    const w = await healthy();
+    await w.ledger.proposeGrant(pointer(2));
+    const { logA } = w.open();
+    let sealed = false;
+    const store: ConditionalObjectStore = {
+      get: async (key) => {
+        if (sealed && key === entryKey(2)) throw new StorageUnavailableError("S3 unavailable");
+        return logA.get(key);
+      },
+      list: (prefix) => logA.list(prefix),
+      putIfAbsent: (key, body) => logA.putIfAbsent(key, body),
+      putIfMatch: (key, body, etag) => logA.putIfMatch(key, body, etag),
+      deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
+    };
+    // A COMMIT is sealed while the first look waits for the witness to catch up.
+    const sleep = async () => {
+      if (sealed) return;
+      await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
+      sealed = true;
+    };
+    const report = await w.run("ledger pending", {}, { logA: store, witnessB: flickering(w, 3), sleep });
+    expect(unknownCodes(report)).toEqual(expect.arrayContaining(["storage_unavailable", "changed_during_check"]));
+    expect(report.data.orphaned_decisions).toBeNull();
+    expect(report.data.unwitnessed).toBeNull();
+    expect(report.summary.join("\n")).not.toContain("orphaned decisions: 0");
+  });
+
+  it("does not turn a failed witness read into a pass", async () => {
+    const w = await healthy();
+    await w.ledger.proposeGrant(pointer(2));
+    await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "ABORT", ref_seq: 4 });
+    const { witnessB } = w.open();
+    let reads = 0;
+    const failsOnce: WitnessStore = {
+      getHead: () => witnessB.getHead(),
+      commitHead: (head) => witnessB.commitHead(head),
+      getHistory: async () => {
+        if (!reads++) throw new StorageUnavailableError("Witness B unreachable");
+        return witnessB.getHistory();
+      },
+    };
+    // The decision's entry lands while the first look waits, so the second look is clean.
+    let landed = false;
+    const sleep = async () => {
+      if (landed) return;
+      landed = true;
+      await w.ledger.abortGrant({ epoch: 1, op_id: "publish-2", ref_seq: 4 });
+    };
+    const report = await w.run("ledger verify", {}, { witnessB: failsOnce, sleep });
+    expect(codes(report)).toEqual([]);
+    expect(unknownCodes(report)).toContain("storage_unavailable");
+    expect(report.status).toBe("unknown");
+  });
+
+  it("warns of an unwitnessed COMMIT when the witness cannot be read a second time", async () => {
+    const w = await healthy();
+    await w.ledger.proposeGrant(pointer(2));
+    const { witnessB } = w.open();
+    const before = await witnessB.getHistory();
+    await w.ledger.commitGrant({ epoch: 1, op_id: "publish-2", ref_seq: 4 });
+    let reads = 0;
+    const behindThenGone: WitnessStore = {
+      getHead: () => witnessB.getHead(),
+      commitHead: (head) => witnessB.commitHead(head),
+      getHistory: async () => {
+        if (reads++) throw new StorageUnavailableError("Witness B unreachable");
+        return before;
+      },
+    };
+    const report = await w.run("freeze explain", {}, { witnessB: behindThenGone });
+    expect(report.data.verdict).toBeNull();
+    const said = report.summary.join("\n");
+    expect(said).toContain("A COMMIT may be waiting");
+    expect(said).toContain("no verdict: not everything could be read. Do not roll back or release on this result.");
+  });
+
   it("is said when freeze explain cannot walk at all", async () => {
     const w = await healthy();
     const { logA } = w.open();

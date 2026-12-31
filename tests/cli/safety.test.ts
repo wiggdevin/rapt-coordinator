@@ -180,7 +180,8 @@ describe("the live target", () => {
     const report = await call(w, "freeze explain");
     expect(report.unchecked).toContain("payload contents and baselines (replay is off here)");
     expect(report.summary).toContain(
-      "Before any write, run again with --expect. Replay is off here, so payloads and baselines stay unchecked.");
+      "Before any write, run again with --expect. Replay is off here, so this is not the inspection that " +
+      "\"Before you reconcile\" asks for.");
     expect(report.summary.join("\n")).not.toContain("--replay");
   });
 
@@ -276,6 +277,7 @@ describe("the local target", () => {
 
   it.each([
     { NODE_USE_ENV_PROXY: "1" }, { NODE_OPTIONS: "--max-old-space-size=64 --use-env-proxy" },
+    { NODE_OPTIONS: "--use_env_proxy" },
   ])("refuses to run where Node would use a proxy: %o", async (setting) => {
     const w = await healthy();
     const local = localServer(w);
