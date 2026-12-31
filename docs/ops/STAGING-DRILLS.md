@@ -112,7 +112,11 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-**Not built yet.** The workflow has no provider step and passes neither `PROVIDERS_OUTCOME` nor `PROVIDER_DIGEST`, so `all` always fails today. The rest of this section is the contract for that step.
+The `all` job currently runs provider drills **02, 06 and 07** on R2 and B2.
+The gate reports seven missing proofs even if all three pass. The runner
+uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
+It deletes objects and B2 versions and verifies both inventories before
+writing proof. After an interruption, check that prefix for leftovers.
 
 Keep the provider step in the same job as the gate.
 [provider-manifest.json](provider-manifest.json) lists the required providers
