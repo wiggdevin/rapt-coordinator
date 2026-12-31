@@ -1,6 +1,7 @@
 // Run without provider credentials. Never log reporter messages, test names or evidence values.
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import { providerEvidence } from "./provider-evidence.mjs";
 import manifest from "./drill-manifest.json" with { type: "json" };
 import skips from "./allowed-skips.json" with { type: "json" };
 import limits from "./load-thresholds.json" with { type: "json" };
@@ -169,6 +170,10 @@ for (const suite of selected) {
       fail("Missing or invalid load metrics");
     }
   }
+}
+if (SUITE === "all") {
+  summary.provider_proofs = providerEvidence(temp, process.env, retain);
+  if (summary.provider_proofs.issues.length) fail("Incomplete provider evidence. See summary.json");
 }
 summary.deployment_gate = SUITE === "all" && summary.ref === "refs/heads/main" && summary.success;
 retain("summary", summary);
