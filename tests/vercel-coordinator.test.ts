@@ -566,7 +566,7 @@ function publication() {
     async isPointerActivatedAndApprovalConsumed() { return consumed; },
     async revertEditionPointersBeforeShellRollback() {},
   };
-  const forward = (minShellVersion = "1.0.0") => coord.executeForwardPublication({
+  const request = (minShellVersion = "1.0.0") => ({
     holderId: "owner", tokenId: "tok-old", token: "tok-old", opId: "forward", intentId: "intent",
     minShellVersion, publicationRev: 1, pollIntervalMs: 0, retryBackoffMs: 0, primary,
     approval: {
@@ -577,12 +577,13 @@ function publication() {
       nonce: "nonce", expires_at: new Date(Date.now() + 3600000).toISOString(), signature: "fixture",
     },
   });
+  const forward = (minimum?: string) => coord.executeForwardPublication(request(minimum));
   const recover = (adapter?: PrimaryPublicationAdapter, recovered = true) => coord.recoverOrEmergencyRollback({
     newHolderId: "owner", newTokenId: "tok-new", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
     rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
     activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
   });
-  return { fake, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+  return { fake, ledger, provider, coord, primary, forward, recover, logA, request, consumed: () => consumed };
 }
 
 it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
@@ -943,5 +944,152 @@ describe("conditional shell dispatch journal", () => {
     };
     await expect(journal.advance(held, "CANCELLING")).rejects.toBeInstanceOf(StorageUnavailableError);
     expect((await journal.read())?.lease.lease_generation).toBe(2);
+  });
+});
+
+describe("fenced promotion retries", () => {
+  function setup() {
+    const f = publication();
+    const alerts = vi.fn();
+    const open = () => new SerializedShellCoordinator("fixture", f.provider, f.logA, f.ledger,
+      () => new Date(), { onUncertainDispatch: alerts });
+    const request = f.request();
+    const publish = () => open().executeForwardPublication(request);
+    const resume = () => open().executeForwardPublication({
+      ...request, resume: true, holderId: "fresh", tokenId: "operator", token: "tok-new",
+    });
+    return { ...f, alerts, open, request, publish, resume };
+  }
+
+  it("persists five refusals before backoff and retries only the same approved intent", async () => {
+    const f = setup();
+    const promote = f.provider.promote.bind(f.provider);
+    let calls = 0;
+    f.provider.promote = async (...args) => {
+      const lease = (await f.coord.readLease())!.lease;
+      expect(lease.dispatch).toMatchObject({ phase: "DISPATCHING", refusals: Array(calls).fill(409) });
+      expect(lease.lease_generation).toBe(calls === 5 ? 2 : 1);
+      return ++calls <= 5 ? { status: 409 } : promote(...args);
+    };
+    await expect(f.publish()).rejects.toThrow(/repeatedly returned 409/);
+    const held = await f.coord.readLease();
+    expect(held?.lease.dispatch).toMatchObject({ phase: "REJECTED", refusals: Array(5).fill(409) });
+    f.provider.productionDeploymentId = "other";
+    await expect(f.resume()).rejects.toThrow(/baseline changed/);
+    f.provider.productionDeploymentId = "dpl-A";
+    f.request.minShellVersion = "1.0.1";
+    await expect(f.resume()).rejects.toBeInstanceOf(PreconditionFailedError);
+    f.request.minShellVersion = "1.0.0";
+    expect(await f.coord.readLease()).toEqual(held);
+    await expect(f.resume()).resolves.toMatchObject({ status: "LIVE_VERIFIED" });
+    expect(calls).toBe(6);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("only treats a revoked mutation credential as proof of refusal", async () => {
+    const f = setup();
+    const send = f.provider.promote.bind(f.provider);
+    const promote = vi.spyOn(f.provider, "promote")
+      .mockRejectedValueOnce(new RevokedTokenError(403, "private response"))
+      .mockImplementationOnce(async (...args) => {
+        const result = await send(...args);
+        vi.spyOn(f.provider, "getSettlementInfo").mockRejectedValueOnce(new RevokedTokenError(401, "private response"));
+        return result;
+      });
+    await expect(f.publish()).rejects.toBeInstanceOf(RevokedTokenError);
+    expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({ phase: "REJECTED", refusals: [403] });
+    await expect(f.resume()).rejects.toBeInstanceOf(RevokedTokenError);
+    expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({ phase: "ACCEPTED", refusals: [403] });
+    expect((await f.logA.get(SHELL_LEASE_KEY))!.body).not.toContain("private response");
+    expect(f.alerts).toHaveBeenCalledTimes(1);
+    await expect(f.resume()).rejects.toBeInstanceOf(PreconditionFailedError);
+    expect(promote).toHaveBeenCalledTimes(2);
+    await expect(f.recover(f.primary)).resolves.toMatchObject({ status: "rolled_back" });
+  });
+
+  it("fences the old publisher if a new generation claims PREPARED", async () => {
+    const f = setup();
+    const send = vi.spyOn(f.provider, "promote");
+    const save = f.logA.putIfMatch.bind(f.logA);
+    f.logA.putIfMatch = async (key, body, etag) => {
+      if (key === SHELL_LEASE_KEY && JSON.parse(body).dispatch?.phase === "DISPATCHING") {
+        f.logA.putIfMatch = save;
+        await f.resume();
+      }
+      return save(key, body, etag);
+    };
+    await expect(f.publish()).rejects.toBeInstanceOf(PreconditionFailedError);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("finishes a fenced cancellation even if ABORT was interrupted", async () => {
+    const f = setup();
+    const promote = vi.spyOn(f.provider, "promote").mockResolvedValue({ status: 401 });
+    await expect(f.publish()).rejects.toBeInstanceOf(RevokedTokenError);
+    vi.spyOn(f.ledger, "abortGrant").mockRejectedValueOnce(new StorageUnavailableError());
+    await expect(f.recover()).rejects.toBeInstanceOf(StorageUnavailableError);
+    expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("CANCELLING");
+    await expect(f.resume()).rejects.toBeInstanceOf(PreconditionFailedError);
+    await expect(f.recover()).resolves.toMatchObject({ status: "cancelled" });
+    expect((await f.ledger.getDecision("forward"))?.record.decision).toBe("ABORT");
+    expect(promote).toHaveBeenCalledTimes(1);
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+
+  it("freezes without resending when dispatch is ambiguous", async () => {
+    const f = setup();
+    const promote = vi.spyOn(f.provider, "promote").mockRejectedValueOnce(new Error("timeout"));
+    await expect(f.publish()).rejects.toThrow("timeout");
+    await expect(f.resume()).rejects.toBeInstanceOf(PreconditionFailedError);
+    await expect(f.recover()).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(f.alerts).toHaveBeenCalledWith({ action: "PROMOTE", generation: 1 });
+    expect(promote).toHaveBeenCalledTimes(1);
+    expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("DISPATCHING");
+  });
+
+  it("sweeps crashes and lost acknowledgements at each observed promotion lease write", async () => {
+    function instrument(stop?: number, when?: "before" | "after" | "lost") {
+      const f = setup();
+      const trace: string[] = [];
+      const send = vi.spyOn(f.provider, "promote").mockResolvedValueOnce({ status: 409 });
+      for (const method of ["putIfAbsent", "putIfMatch"] as const) {
+        const write = f.logA[method].bind(f.logA);
+        f.logA[method] = async (key: string, body: string, etag = "") => {
+          if (key !== SHELL_LEASE_KEY) return write(key, body, etag);
+          const lease = JSON.parse(body);
+          const fire = trace.push(lease.dispatch?.phase ?? lease.state) - 1 === stop;
+          if (fire && when === "before") throw new Error("stopped");
+          const result = await write(key, body, etag);
+          if (fire && when === "lost") throw new StorageUnavailableError();
+          if (fire && when === "after") throw new Error("stopped");
+          return result;
+        };
+      }
+      return { ...f, trace, send };
+    }
+    const control = instrument();
+    await control.publish();
+    expect(control.trace).toContain("REJECTED");
+    expect(control.trace.at(-1)).toBe("released");
+    for (const index of control.trace.keys()) {
+      for (const when of ["before", "after", "lost"] as const) {
+        const f = instrument(index, when);
+        if (when === "lost") await expect(f.publish()).resolves.toMatchObject({ status: "LIVE_VERIFIED" });
+        else await expect(f.publish()).rejects.toThrow("stopped");
+        expect(f.trace[index]).toBe(control.trace[index]);
+        const held = await f.coord.readLease();
+        const phase = held?.lease.dispatch?.phase;
+        if (phase === "PREPARED" || phase === "REJECTED") await f.resume();
+        else if (phase === "DISPATCHING" && f.provider.productionDeploymentId === "dpl-A") {
+          await expect(f.recover(f.primary)).rejects.toBeInstanceOf(SettlementFreezeError);
+          expect(await f.coord.readLease()).toEqual(held);
+        } else if (held) {
+          await f.recover(f.primary);
+          expect(await f.coord.readLease()).toBeNull();
+        }
+        expect(f.send.mock.calls.length).toBeLessThanOrEqual(2);
+      }
+    }
   });
 });

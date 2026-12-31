@@ -8,7 +8,7 @@ import {
 } from "../contract/jan-v1-contract.js";
 import { ShellJournal, SHELL_LEASE_KEY, type Held } from "./dispatch.js";
 import { writeLease, releaseLease } from "../ledger/lease.js";
-import { ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
+import { canonicalJson, sha256Hex, ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
 
 export { SHELL_LEASE_KEY };
 export const VERCEL_STALE_JOB_MS = 3 * 60 * 1000;
@@ -202,6 +202,22 @@ export interface PrimaryPublicationAdapter {
   revertEditionPointersBeforeShellRollback(newEpoch: number): Promise<void>;
 }
 
+type MutationOptions = { token: string; pollIntervalMs?: number; retryBackoffMs?: number };
+interface CoordinatorOptions {
+  onUncertainDispatch?: (event: { action: ShellMutationIntent["action"]; generation: number }) => void;
+}
+
+function requireBaseline(intent: ShellMutationIntent, info: VercelProjectSettlementInfo) {
+  if (info.productionDeploymentId !== intent.prev_deployment_id ||
+      canonicalJson(info.lastAliasRequest) !== canonicalJson(intent.prev_last_alias_request)) {
+    throw new SettlementFreezeError("Provider baseline changed. Lease retained.");
+  }
+}
+
+function safeId(id: string, token: string) {
+  return id === token ? "unlabelled" : id;
+}
+
 /**
  * Serialized Vercel Shell Promotion & Emergency Takeover Coordinator (Target Architecture v2.7).
  */
@@ -214,6 +230,7 @@ export class SerializedShellCoordinator {
     private readonly leaseStore: ConditionalObjectStore,
     private readonly ledger: TwoPhaseLedger,
     private readonly now: () => Date = () => new Date(),
+    private readonly options: CoordinatorOptions = {},
   ) {
     this.journal = new ShellJournal(leaseStore, projectId, now);
   }
@@ -288,6 +305,74 @@ export class SerializedShellCoordinator {
     );
   }
 
+  private async settle(held: Held, token: string, pollIntervalMs?: number) {
+    const { intent, dispatch } = held.lease;
+    let result: SettlementResult;
+    try {
+      result = await this.waitForPositiveSettlement({ intent, token, pollIntervalMs });
+    } catch (error) {
+      this.alert(held);
+      throw error;
+    }
+    const { outcome, productionDeploymentId } = result;
+    if (dispatch && dispatch.phase !== "SETTLED") {
+      held = await this.journal.advance(held, "SETTLED", { settlement: { outcome, productionDeploymentId } });
+    }
+    return { held, result };
+  }
+
+  private alert(held: Held) {
+    const event = { action: held.lease.intent.action, generation: held.lease.lease_generation };
+    try {
+      if (this.options.onUncertainDispatch) return this.options.onUncertainDispatch(event);
+    } catch { /* Keep the original failure visible even if the alert sink is unavailable. */ }
+    console.warn("Shell settlement uncertain. Lease retained.", event);
+  }
+
+  private async dispatch(held: Held, params: MutationOptions, approvalExpiry?: string) {
+    const { action, target_deployment_id: target } = held.lease.intent;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const context = held.lease.dispatch!.context;
+      const expiry = context.kind === "emergency" ? context.expires_at : approvalExpiry;
+      if (expiry && Date.parse(expiry) <= this.now().getTime()) {
+        throw new PublicationRejectedError("Dispatch authorization expired");
+      }
+      held = await this.journal.advance(held, "DISPATCHING");
+      let status: number;
+      try {
+        const response = action === "PROMOTE"
+          ? await this.vercel.promote(this.projectId, target, params.token)
+          : await this.vercel.rollback(this.projectId, target, params.token);
+        status = response.status;
+      } catch (error) {
+        if (error instanceof RevokedTokenError) {
+          await this.refused(held, error.statusCode);
+        } else {
+          this.alert(held);
+        }
+        throw error;
+      }
+      if (status === 409 || status === 401) {
+        held = await this.refused(held, status);
+        if (status === 401) throw new RevokedTokenError(401, "Vercel rejected token (401)");
+        const delay = params.retryBackoffMs ?? 250;
+        if (delay > 0 && attempt < 5) await new Promise(resolve => setTimeout(resolve, delay));
+        continue;
+      }
+      if (action === "PROMOTE" ? status !== 201 && status !== 202 : status < 200 || status >= 300) {
+        this.alert(held);
+        throw new Error(`Vercel ${action} rejected (${status})`);
+      }
+      held = await this.journal.advance(held, "ACCEPTED");
+      return this.settle(held, params.token, params.pollIntervalMs);
+    }
+    throw new SettlementFreezeError(`Vercel ${action} to ${target} repeatedly returned 409. Locks retained.`);
+  }
+
+  private refused(held: Held, status: 409 | 401 | 403) {
+    return this.journal.advance(held, "REJECTED", { refusals: [...held.lease.dispatch!.refusals, status] });
+  }
+
   private async executeProviderMutationWith409Backoff(params: {
     action: "PROMOTE" | "ROLLBACK";
     targetDeploymentId: string;
@@ -328,6 +413,7 @@ export class SerializedShellCoordinator {
     opId: string;
     intentId: string;
     approval: ApprovalEnvelope;
+    resume?: boolean;
     minShellVersion: string;
     publicationRev: number;
     primary: PrimaryPublicationAdapter;
@@ -350,6 +436,8 @@ export class SerializedShellCoordinator {
       throw new PublicationRejectedError(`Preconditions failed: ${preCheck.reason ?? "unknown"}`);
     }
 
+    const snapshot = params.resume ? null : await this.journal.snapshot();
+    const prior = params.resume ? await this.journal.read() : null;
     const baseline = await this.vercel.getSettlementInfo(this.projectId, params.token);
     if (!baseline.productionDeploymentId) {
       throw new PublicationRejectedError("Cannot establish current production deployment baseline");
@@ -367,29 +455,39 @@ export class SerializedShellCoordinator {
       started_at: this.now().toISOString(),
     };
 
-    const { lease, etag } = await this.acquireLease({
-      holderId: params.holderId,
-      tokenId: params.tokenId,
-      intent,
-    });
-
-    // Step 1: Forward shell promotion -> positive terminal settlement
-    await this.executeProviderMutationWith409Backoff({
-      action: "PROMOTE",
-      targetDeploymentId: approval.deployment_id,
-      token: params.token,
-      retryBackoffMs: params.retryBackoffMs,
-    });
-    const settled = await this.waitForPositiveSettlement({
-      intent,
-      token: params.token,
-      pollIntervalMs: params.pollIntervalMs,
-    });
+    const context = {
+      kind: "publication" as const,
+      approval_hash: sha256Hex(canonicalJson({ approval, minShellVersion: params.minShellVersion })),
+    };
+    const owner = { holderId: params.holderId, tokenId: safeId(params.tokenId, params.token) };
+    let prepared: Held;
+    if (!params.resume) {
+      prepared = await this.journal.acquire(this.journal.vacancy(snapshot), owner, intent, context);
+    } else {
+      const d = prior?.lease.dispatch;
+      if (!prior || !d || (d.phase !== "PREPARED" && d.phase !== "REJECTED") ||
+          d.context.kind !== "publication" || d.context.approval_hash !== context.approval_hash ||
+          prior.lease.intent.intent_id !== intent.intent_id || prior.lease.intent.op_id !== intent.op_id ||
+          prior.lease.intent.publication_rev !== intent.publication_rev ||
+          prior.lease.intent.target_deployment_id !== intent.target_deployment_id ||
+          prior.lease.intent.expected_epoch !== intent.expected_epoch) {
+        throw new PreconditionFailedError("No matching unsent promotion");
+      }
+      requireBaseline(prior.lease.intent, baseline);
+      const state = await this.ledger.reconstruct();
+      if (state.epoch > intent.expected_epoch || state.consumedApprovals.has(approval.approval_id) ||
+          state.withdrawnEditions.has(approval.edition_id) || await this.ledger.getDecision(intent.op_id) ||
+          await this.ledger.findProposalForOp(intent.op_id)) {
+        throw new PublicationRejectedError("Publication no longer eligible");
+      }
+      prepared = await this.journal.claim(prior, owner);
+    }
+    const { held, result: settled } = await this.dispatch(prepared, params, approval.expires_at);
     if (settled.outcome !== "succeeded" || settled.productionDeploymentId !== approval.deployment_id) {
       if (settled.productionDeploymentId !== intent.prev_deployment_id) {
         throw new SettlementFreezeError("Rejected promotion left an unexpected live deployment. Lease retained.");
       }
-      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
+      await this.journal.release(held);
       throw new PublicationRejectedError(`Vercel promote terminated with outcome=${settled.outcome}`);
     }
 
@@ -428,7 +526,7 @@ export class SerializedShellCoordinator {
       if (rbSettled.outcome !== "succeeded" || rbSettled.productionDeploymentId !== intent.prev_deployment_id) {
         throw new SettlementFreezeError(`Reversion rollback failed (${rbSettled.outcome}). Lease retained.`);
       }
-      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
+      await this.journal.release(held);
       throw new PublicationRejectedError(`Concurrent invalidation after shell settle: ${postShellCheck.reason}`);
     }
 
@@ -480,7 +578,7 @@ export class SerializedShellCoordinator {
       if (rbSettled.outcome !== "succeeded" || rbSettled.productionDeploymentId !== intent.prev_deployment_id) {
         throw new SettlementFreezeError(`Post-PROPOSE reversion rollback failed (${rbSettled.outcome}). Lease retained.`);
       }
-      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
+      await this.journal.release(held);
       throw new PublicationRejectedError(`Withdrawal occurred during WAL PROPOSE for ${approval.edition_id}`);
     }
 
@@ -510,7 +608,7 @@ export class SerializedShellCoordinator {
     if (!await params.primary.isPointerActivatedAndApprovalConsumed(approval.approval_id)) {
       throw new SettlementFreezeError("Primary activation unconfirmed. Lease retained.");
     }
-    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
+    await this.journal.release(held);
     if (postCommitState.withdrawnEditions.has(approval.edition_id)) {
       throw new PublicationRejectedError(`Edition ${approval.edition_id} withdrawn concurrently during COMMIT; never LIVE_VERIFIED.`);
     }
@@ -537,6 +635,7 @@ export class SerializedShellCoordinator {
     pollIntervalMs?: number;
     retryBackoffMs?: number;
   }): Promise<
+    | { status: "cancelled"; opId: string }
     | { status: "blocked_pending_primary_activation"; opId: string; drivenCommits: string[] }
     | { status: "rolled_back"; opId: string; newEpoch: number; productionDeploymentId: string }
   > {
@@ -545,15 +644,31 @@ export class SerializedShellCoordinator {
       throw new Error("No active external shell lease found to recover");
     }
 
-    const { lease, etag } = existing;
-    const { intent } = lease;
+    const { intent, dispatch } = existing.lease;
+    if (dispatch?.context.kind === "publication" &&
+        ["PREPARED", "REJECTED", "CANCELLING"].includes(dispatch.phase)) {
+      requireBaseline(intent, await this.vercel.getSettlementInfo(this.projectId, params.newToken));
+      if (params.rollbackTargetDeploymentId !== intent.prev_deployment_id) {
+        throw new PreconditionFailedError("Cannot change an unsent intent");
+      }
+      const state = await this.ledger.reconstruct();
+      const minima = [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)];
+      if (minima.some(min => compareSemver(params.rollbackTargetShellVersion, min) < 0)) {
+        throw new IncompatibleShellError("Incompatible cancellation target");
+      }
+      let held = await this.journal.claim(existing, {
+        holderId: params.newHolderId, tokenId: safeId(params.newTokenId, params.newToken),
+      });
+      if (dispatch.phase !== "CANCELLING") held = await this.journal.advance(held, "CANCELLING");
+      await this.ledger.abortGrant({
+        epoch: intent.expected_epoch, op_id: intent.op_id, ref_intent_id: intent.intent_id,
+      });
+      await this.journal.release(held);
+      return { status: "cancelled", opId: intent.op_id };
+    }
 
-    // Step 1: Positively settle prior provider intent before mutating anything
-    await this.waitForPositiveSettlement({
-      intent,
-      token: params.newToken,
-      pollIntervalMs: params.pollIntervalMs,
-    });
+    // Legacy leases and uncertain POSTs must settle before any change of ownership.
+    const { held: { lease, etag } } = await this.settle(existing, params.newToken, params.pollIntervalMs);
 
     // Step 2: Reconcile any orphaned atomic decisions & unwitnessed COMMIT/ABORT entries first
     const reconciled = await this.ledger.reconcilePendingDecisions(intent.expected_epoch);
