@@ -38,10 +38,10 @@ one step to take by hand, by the Lead or the owner
 [who runs live operations](README.md#who-runs-live-operations).
 
 Use these steps for a leaked key, and for a refused key that you cannot explain.
-Assume someone could write or delete with a leaked key. One refusal is
-different: a read-only inspection of a damaged or fenced signed ledger throws
-`StorageAuthError` too. Do not revoke a key on that sign alone. Keep writers
-stopped and follow [witness fork or gap](witness-fork-or-gap.md).
+Assume someone could write or delete with a leaked key. Treat an authorization
+error during signed-ledger inspection as possible damage, and do not revoke a
+key on that signal alone. Keep writers stopped and follow
+[witness fork or gap](witness-fork-or-gap.md).
 
 1. Block first. Deny affected playback, printing, media access and new grants at
    once. If you cannot tell what is affected, deny all of it. Keep every
@@ -211,6 +211,6 @@ a replacement to your machine. Overlap is for a planned rotation only.
 | Secret | Watch out |
 | --- | --- |
 | Vercel token | Do not take a successful read as proof that the token can promote. If a promote rejects the token and the lease stays held, follow [stuck shell lease](stuck-shell-lease.md) and escalate. |
-| `PRODIGI_API_KEY` | A missing or rejected key (`configuration`, `http_401`, `http_403`) dead-letters each print job that has to call Prodigi with it, with no retry. Jobs that make no Prodigi call are not affected. A dead-lettered cancel job leaves the cancellation unconfirmed: escalate ([print vendor outage](print-vendor-outage.md)). |
+| `PRODIGI_API_KEY` | A missing or rejected key (`configuration`, `http_401`, `http_403`) can dead-letter jobs immediately. Check active, retrying and dead jobs. Some polls continue after a 403, and an uncertain cancellation can retry. Verify every cancellation with the vendor. Redrive only confirmed dead jobs after fixing the key, cancellations first. Escalate ([print vendor outage](print-vendor-outage.md)). |
 | `PRINT_CALLBACK_TOKEN_SECRET` | Signs Prodigi callback tokens. In a planned rotation, keep the old value in `PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS` until earlier orders finish. Never put a leaked value there. No provider can revoke this one, so escalate a leak. |
 | Stripe webhook secret | Stripe can keep the old one [active for up to 7 days](https://docs.stripe.com/events/manage-webhook-endpoints) and signs with both. Swap inside that window. For a leak, expire the old one at once. Then hold fulfilment, check every refund and dispute in Stripe and escalate until the new one is deployed. Until then, confirm each event in Stripe before you act on it. |

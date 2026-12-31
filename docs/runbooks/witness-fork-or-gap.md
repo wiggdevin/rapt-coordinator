@@ -31,7 +31,7 @@ is live and whether the lease is held
 | `Missing replayable payload blob`, `Corrupt payload blob digest`, `Missing payload metadata`, `Invalid proposal payload` | A payload is missing or changed. |
 | `Invalid baseline checkpoint` | Without signed checkpoints: a checkpoint does not fit the witness, for example an empty or older Witness B. On a signed ledger: a reader built without the signed-checkpoint settings. Check those settings before you call it damage. |
 | `Invalid signed checkpoint` | On a signed ledger: an empty or older Witness B, a missing or changed checkpoint segment, or a wrong ledger ID or public key. Stop publishing, check the settings and escalate. |
-| `Full audit required after ...` | On a signed ledger: `audit/fence.json` is set. Grants stop, and a restriction returns `witnessed: false`. Stop publishing, keep every withdrawal and deletion, keep the checkpoint job stopped and escalate. Clearing it needs a protected operation, which does not exist yet. Never delete the object. |
+| `Full audit required after ...` | On a signed ledger, stop every ledger writer, the checkpoint job included. Keep every withdrawal and deletion, and escalate. Never delete `audit/fence.json`. |
 | `Atomic decision mutex mismatch for ...`, `Invalid decision record`, `Decision key mismatch` | A `decisions/` object is missing, changed or disagrees with the log. |
 | `Duplicate PROPOSE for op_id ... at seq N`, `Duplicate sequenced decision for op_id ...`, `ABORT ... ref_seq mismatch ...`, `COMMIT ... invalid proposal association ...` | The log itself is invalid. Write nothing and escalate. |
 | `Payload authentication failed` | Wrong or missing payload key or key label, or a `RAPT_ENVIRONMENT` different from the writer's. |
@@ -41,8 +41,7 @@ Related signals:
 
 - `recordRestriction` or `commitGrant` returns `witnessed: false`: the call could
   not confirm a witness record. It is not proof that the record did not arrive.
-  The Log A entry exists. An unavailable or slow Witness B causes this, and so
-  does an audit fence on a restriction.
+  The Log A entry exists.
 - After `StorageAuthError` from either call, read Log A before anything is
   retried.
 - For every restriction that returned `witnessed: false`, follow step 7 of
@@ -69,7 +68,7 @@ by hand:
 | `err.name` | Meaning and next step |
 | --- | --- |
 | `RecoveryFailClosedError` | Treat as damage. One message with this name, `Witness B unreachable`, reports a witness read that failed and is not damage by itself. Either way, write nothing and escalate. |
-| `StorageUnavailableError` | A store could not be reached. Not damage by itself. An inspection that hit it has failed. A write that threw it may still be recorded: read Log A before any repeat. If only Witness B is down, `recordRestriction` does not throw: it returns `witnessed: false`. |
+| `StorageUnavailableError` | A store could not be reached. Not damage by itself. An inspection that hit it has failed. A write that threw it may still be recorded: read Log A before any repeat. For a restriction that returned `witnessed: false`, follow step 7 of "Safe to do". |
 | `StorageAuthError` | See [storage credential rotation](storage-credential-rotation.md). From a read-only inspection of a signed ledger, treat it as possible damage: see step 6 of "Safe to do". |
 | `ReconcileBusyError` | A reconciler holds the lock, or this run stopped part way and may have done part of the work. Wait, then inspect again. |
 | `PayloadDecryptionError` | Wrong or missing payload key or key label, or a different `RAPT_ENVIRONMENT`. Do not change the key. Escalate ([the ledger keys](README.md#the-ledger-keys)). |

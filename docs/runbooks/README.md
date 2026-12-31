@@ -104,10 +104,13 @@ the new one is deployed, confirm each event in Stripe before you act on it.
 Expect genuine events, refunds and disputes included, to fail until then.
 Stripe retries for only up to three days.
 
-**Revoking `PRODIGI_API_KEY` stops print jobs** that call Prodigi, cancellations
-included. They fail with no retry and stay dead after the new key is in. Each
-needs a [redrive](print-vendor-outage.md#queue-redrive), cancellations first.
-Escalate, and have a person ask Prodigi to cancel the urgent orders.
+**Revoking `PRODIGI_API_KEY` can dead-letter print jobs immediately**,
+cancellations included. Check active, retrying and dead jobs. Some polls
+continue after a 403, and an uncertain cancellation can retry. Verify every
+cancellation with the vendor.
+[Redrive](print-vendor-outage.md#queue-redrive) only confirmed dead jobs after
+fixing the key, cancellations first. Escalate, and have a person ask Prodigi to
+cancel the urgent orders.
 
 For a leaked `PRINT_CALLBACK_TOKEN_SECRET`, escalate. The print
 database password and a Cardly key have no row yet: this repository names no

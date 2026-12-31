@@ -91,12 +91,12 @@ which needs both `PRINT_FALLBACK_VENDOR=cardly` and a Cardly adapter.
   queue's retries. Network errors, 5xx, a 409 `InProgress` reply,
   `uncertain_create` (an unreadable reply to a submit) and unexpected errors
   (`internal`) are retried for at least about 10 hours. A longer outage starts
-  dead-lettering. A 429 defers the job. Check `stats()` to see
-  that jobs are moving.
+  dead-lettering. A 429 defers the job without spending a retry. Check `stats()`
+  to see that jobs are moving.
 - **Exception:** a 500 with a body that is not JSON can dead-letter early as
   `http_500`. It can be an outage or a bad order.
-- A 429, or another error with `Retry-After`, pauses the whole vendor for up to 1
-  hour.
+- A 429, or another propagated HTTP error with a usable `Retry-After`, pauses
+  the whole vendor for up to 1 hour.
 
 ## Queue: redrive
 
@@ -110,12 +110,12 @@ and escalate. The steps below are requirements on that workflow.
 | `timeout`, `http_5xx` | Vendor down too long, or a non-JSON 500 | Confirm the vendor is back. On a submit the order may exist. For `http_500`, check the order itself too. |
 | `uncertain_create` | The reply to a submit stayed unreadable through every retry | The order may exist. Check with the vendor. |
 | `invalid_response`, `response_too_large`, other `http_4xx` | Unreadable reply or refused request | On a submit the order may exist. Check with the vendor and fix the cause. |
-| `http_401`, `http_403` | API key | The key must be fixed in its protected environment. Every job that called the vendor meanwhile died the same way. |
+| `http_401`, `http_403` | API key | The key must be fixed in its protected environment. A rejected key can dead-letter jobs immediately. Check active, retrying and dead jobs. Some polls continue after a 403, and an uncertain cancellation can retry. Verify every cancellation with the vendor. Redrive only confirmed dead jobs after fixing the key, cancellations first. |
 | `http_409` | Conflict | Look for an existing order first. |
 | `validation` | Bad input (for example a US postcode that is not a ZIP), or artwork outside every `host/path-prefix/` entry in `PRINT_ASSET_ALLOWED_HOSTS` (a host-only entry matches nothing) | Fix the input or setting. |
 | `artwork_expiring` | Less than 24 hours of artwork access left, or no valid expiry | Extend access behind the same URL, only for an order that passes step 2. |
 | `internal` | Unexpected error, such as a database blip or a bug, after all retries | Check the order store and database logs and fix the cause. |
-| `configuration`, `missing_dispatcher` | Setup, including a missing API key, a disabled or removed Cardly fallback, or a Cardly test-mode reply | Configure it. After a test-mode reply to a submit, check Cardly first. |
+| `configuration`, `missing_dispatcher` | Setup, including a missing API key, a disabled or removed Cardly fallback, or a Cardly mode mismatch on a quote or lookup | Configure it. After a submit with a Cardly mode mismatch, check for a saved vendor ID and `vendor_attention`, and verify the order with Cardly before redrive. |
 | `vendor_attention`, `unknown_status`, `order_mismatch` | The vendor order needs a person | Resolve it with the vendor. |
 | `unresolved_acceptance` | Cleanup or a poll found no order for 8 hours | Check the vendor by hand. |
 | `reconcile_horizon_exceeded` | Still open after 21 days. On `print.cancel`: the on-hold or unknown-status order never appeared | Resolve it with the vendor. Record the final status in the private order store before you redrive `print.reconcile`. |
