@@ -7,8 +7,8 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { afterEach, describe, expect, it } from "vitest";
-import { budgeted, LIMITS } from "../../src/cli/budget.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { budgeted, LIMITS, ReadBudgetError } from "../../src/cli/budget.js";
 import { guardTransport } from "../../src/cli/readonly.js";
 import { StorageUnavailableError } from "../../src/ledger/wal.js";
 import { R2ObjectStore } from "../../src/storage/index.js";
@@ -17,53 +17,67 @@ setFlagsFromString("--expose-gc");
 const collect = runInNewContext("gc") as () => void;
 
 let server: Server | undefined;
-afterEach(() => new Promise<void>((resolve) => {
-  server?.closeAllConnections();
-  if (server) server.close(() => resolve());
-  else resolve();
-  server = undefined;
-}));
+let sweep: ReturnType<typeof setInterval> | undefined;
+afterEach(() => {
+  clearInterval(sweep);
+  vi.useRealTimers();
+  return new Promise<void>((resolve) => {
+    server?.closeAllConnections();
+    if (server) server.close(() => resolve());
+    else resolve();
+    server = undefined;
+  });
+});
 
 /** A server that takes every request and never finishes answering it. */
 async function stalled(answer: (response: ServerResponse) => void) {
   const seen = { asked: 0, open: 0 };
+  let arrived = () => {};
   server = createServer((_request, response) => {
     seen.asked++;
     seen.open++;
     response.on("close", () => seen.open--);
     answer(response);
+    arrived();
   });
   await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
-  return { seen, port: (server.address() as { port: number }).port };
+  /** Settles once the server has taken that many requests. */
+  const received = (count: number) => new Promise<void>((resolve) => {
+    arrived = () => {
+      if (seen.asked >= count) resolve();
+    };
+    arrived();
+  });
+  return { seen, received, port: (server.address() as { port: number }).port };
 }
 
-/** Reads one object while garbage is collected. Gives how the read ended, and whether closing did. */
-async function read(port: number, timeoutMs: number, milliseconds: number) {
-  // Counted here: a busy machine can give up an attempt before the server has seen it.
-  let attempts = 0;
+/**
+ * Starts reading one object while garbage is collected. The budget's timers are
+ * faked from here, so that one runs out only when a test says the server has
+ * the request. Sockets, the client's back-off and the collector run as always.
+ */
+function read(port: number, timeoutMs: number, milliseconds: number) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const transport = guardTransport({}, true).runtime;
-  const budget = budgeted({
-    ...transport, timeoutMs, fetch: (request) => (attempts++, transport.fetch!(request)),
-  }, { ...LIMITS, milliseconds });
+  const budget = budgeted({ ...transport, timeoutMs }, { ...LIMITS, milliseconds });
   const store = new R2ObjectStore({
     endpoint: `https://127.0.0.1:${port}`, region: "test", bucket: "bucket",
     accessKeyId: "fixture", secretAccessKey: "fixture",
   }, budget.runtime);
-  const sweep = setInterval(collect, 25);
-  let error: unknown;
-  let ended: boolean;
-  try {
-    error = await store.get("log/seq-000000000001.json").then(() => null, (failed: unknown) => failed);
-  } finally {
-    clearInterval(sweep);
-    ended = await budget.close();
-  }
-  return { error, ended, attempts };
+  sweep = setInterval(collect, 25);
+  const error = store.get("log/seq-000000000001.json").then(() => null, (failed: unknown) => failed);
+  return { error, budget };
+}
+
+/** Lets a timer run out once the request has had a moment to reach its wait, and been collected over. */
+async function runOut(milliseconds: number) {
+  await delay(60);
+  collect();
+  await vi.advanceTimersByTimeAsync(milliseconds);
 }
 
 async function closed(seen: { open: number }) {
-  for (let i = 0; i < 100 && seen.open; i++) await delay(10);
-  return seen.open;
+  await vi.waitFor(() => expect(seen.open).toBe(0), 5_000);
 }
 
 describe.each([
@@ -74,21 +88,30 @@ describe.each([
   }],
 ])("a request that gets %s", (_name, answer) => {
   it("is given up at each attempt's own timeout", async () => {
-    const { seen, port } = await stalled(answer);
-    const { error, ended, attempts } = await read(port, 250, 60_000);
-    expect(error).toBeInstanceOf(StorageUnavailableError);
-    expect(ended).toBe(true);
-    expect(attempts).toBe(3);
-    expect(seen.asked).toBeGreaterThan(0);
-    expect(await closed(seen)).toBe(0);
+    const { seen, received, port } = await stalled(answer);
+    const { error, budget } = read(port, 1_000, 600_000);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await received(attempt);
+      await runOut(1_000);
+    }
+    expect(await error).toBeInstanceOf(StorageUnavailableError);
+    vi.useRealTimers();
+    expect(await budget.close()).toBe(true);
+    expect(seen.asked).toBe(3);
+    await closed(seen);
   }, 15_000);
 
-  it("is dropped at the run's deadline", async () => {
-    const { seen, port } = await stalled(answer);
-    const { error, ended } = await read(port, 60_000, 400);
-    expect(error).toBeInstanceOf(Error);
-    expect(ended).toBe(true);
-    expect(await closed(seen)).toBe(0);
+  it("is dropped at the run's deadline, as a budget stop", async () => {
+    const { seen, received, port } = await stalled(answer);
+    const { error, budget } = read(port, 120_000, 60_000);
+    await received(1);
+    await runOut(60_000);
+    expect(await error).toBeInstanceOf(ReadBudgetError);
+    expect(budget.spent()).toBe("time");
+    vi.useRealTimers();
+    expect(await budget.close()).toBe(true);
+    expect(seen.asked).toBe(1);
+    await closed(seen);
   }, 15_000);
 });
 
@@ -116,7 +139,8 @@ describe("the Requests of an attempt", () => {
     expect(await alive()).toEqual([true, true]);
     await response.text();
     response = undefined;
-    expect(await alive()).toEqual([false, false]);
+    // What is let go is collected in its own time.
+    await vi.waitFor(async () => expect(await alive()).toEqual([false, false]), 5_000);
     await budget.close();
   });
 });

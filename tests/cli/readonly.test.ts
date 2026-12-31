@@ -22,13 +22,19 @@ describe("the transport", () => {
     expect(guard.refused()).toBe(4);
   });
 
-  it("sends an https request as it is, and keeps the rest of the runtime", async () => {
+  it("follows no redirect over https either, and keeps the rest of the request and the runtime", async () => {
     let got: Request | undefined;
     const now = () => new Date(0);
     const guard = guardTransport({ timeoutMs: 7, now, fetch: async (sent) => (got = sent, new Response()) });
-    const request = new Request("https://example.invalid/x");
+    const caller = new AbortController();
+    const request = new Request("https://example.invalid/x", {
+      headers: { authorization: "fixture" }, redirect: "manual", signal: caller.signal,
+    });
     await guard.runtime.fetch!(request);
-    expect(got).toBe(request);
+    expect(got).toMatchObject({ url: "https://example.invalid/x", method: "GET", redirect: "error" });
+    expect(got!.headers.get("authorization")).toBe("fixture");
+    caller.abort();
+    expect(got!.signal.aborted).toBe(true);
     expect(guard.runtime).toMatchObject({ timeoutMs: 7, now });
   });
 
