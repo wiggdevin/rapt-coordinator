@@ -138,7 +138,7 @@ export const DEFAULT_LOAD_CONFIG: LoadConfig = {
   maxInterleaveYields: 3,
   roundTripMs: 20,
   reconcileMode: "quiesced",
-  singleFlightPropose: true,
+  singleFlightPropose: false,
   takeoverWitnessFaults: false,
 };
 
@@ -531,7 +531,8 @@ class FakePrintVendor {
 
     if (method === "POST" && url.pathname.endsWith("/quotes")) {
       return FakePrintVendor.json({
-        quotes: [{ costSummary: { items: { amount: "3.50" }, shipping: { amount: "1.20" } } }],
+        outcome: "Created",
+        quotes: [{ costSummary: { items: { amount: "3.50", currency: "USD" }, shipping: { amount: "1.20", currency: "USD" } } }],
       });
     }
 
@@ -561,13 +562,17 @@ class FakePrintVendor {
         this.timeoutsFired += 1;
         throw new Error("synthetic vendor timeout after accept");
       }
-      return FakePrintVendor.json({ order: { id: order.id } });
+      return FakePrintVendor.json({
+        outcome: "Created",
+        order: { id: order.id, merchantReference: order.reference, status: { stage: "InProgress" } },
+      });
     }
 
     if (method === "GET" && url.pathname.endsWith("/orders")) {
       const reference = url.searchParams.get("merchantReferences") ?? "";
       const ids = this.ordersByReference.get(reference) ?? [];
       return FakePrintVendor.json({
+        outcome: "Ok",
         orders: ids.map((id) => ({ id, merchantReference: reference, status: { stage: "InProgress" } })),
       });
     }
@@ -783,7 +788,7 @@ class LoadRun {
       store: { interleave: { random: seededRandom(config.seed + 1), maxYields: config.maxInterleaveYields } },
       // A fixture key derived from a public label. It protects nothing; it only makes the harness
       // use the production payload cipher (random IV per blob) rather than the plaintext test one.
-      cipher: new AesGcmPayloadCipher(createHash("sha256").update("rapt-load-harness-fixture").digest()),
+      cipher: new AesGcmPayloadCipher(createHash("sha256").update("rapt-load-harness-fixture").digest(), "staging"),
       maxAppendRetries: config.maxAppendRetries,
     });
     this.jitterRandom = seededRandom(config.seed + 2);
@@ -819,7 +824,7 @@ class LoadRun {
     this.vendor = new FakePrintVendor(seededRandom(config.seed + 4), this.meter);
     this.adapter = new ProdigiFulfillmentAdapter({
       apiKey: "synthetic-fixture-label",
-      baseUrl: "https://print-vendor.example.test/v4.0",
+      baseUrl: "https://api.sandbox.prodigi.com/v4.0", // stubbed: nothing leaves the process
       fetchImpl: this.vendor.fetchImpl,
     });
     for (const cls of ALL_CLASSES) this.samples.set(cls, { ms: [], trips: [], logLength: [] });
@@ -947,6 +952,8 @@ class LoadRun {
         const found = await this.ledger.findProposalForOp(opId);
         if (found) {
           this.contention.proposeRecoveredAfterThrow! += 1;
+          // PR #4 refuses to COMMIT a proposal that Witness B does not hold yet.
+          await this.ensureWitnessed(found);
           return found;
         }
         const kind = classifyLedgerError(err);

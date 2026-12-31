@@ -41,6 +41,7 @@ import {
   drillEvidence,
   unresolved,
 } from "../support/index.js";
+import { peekHeldLease } from "../support/stores.js";
 
 // ---------------------------------------------------------------------------------------------
 // Local helpers (not in the shared support layer)
@@ -94,7 +95,7 @@ function takeover(world: ChaosWorld, options: { token?: string; holderId?: strin
 
 /** Raw lease read that bypasses fault injection. */
 async function leaseOf(world: ChaosWorld): Promise<ExternalShellLease | null> {
-  const raw = await world.logA.peek(SHELL_LEASE_KEY);
+  const raw = await peekHeldLease(world.logA);
   return raw ? ExternalShellLeaseSchema.parse(JSON.parse(raw.body)) : null;
 }
 
@@ -603,17 +604,17 @@ export function defineDrill01(stores: StoreFactory): void {
       const world = newWorld();
       world.vercel.timeoutNext("promote", 1, false);
       await expect(publish(world)).rejects.toBeInstanceOf(InjectedFault);
-      const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+      const leaseBefore = (await peekHeldLease(world.logA))?.body;
 
       world.clock.advance(VERCEL_STALE_JOB_MS * 2);
       await expect(takeover(world)).rejects.toThrow(/3-min stale threshold/);
       await expect(takeover(world, { holderId: "holder-takeover-again" })).rejects.toBeInstanceOf(SettlementFreezeError);
-      expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+      expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
       expect(acceptedMutations(world.vercel)).toHaveLength(0);
       await expect(publish(world, { opId: "op-while-frozen" })).rejects.toBeInstanceOf(PreconditionFailedError);
 
       // Operator verifies the provider: production unmoved and no alias job newer than the baseline.
-      const stored = await world.logA.peek(SHELL_LEASE_KEY);
+      const stored = await peekHeldLease(world.logA);
       const { intent } = ExternalShellLeaseSchema.parse(JSON.parse(stored!.body));
       const info = await world.vercel.getSettlementInfo("prj_chaos_fixture", mintTakeoverToken(world));
       expect(info.productionDeploymentId).toBe(intent.prev_deployment_id);
@@ -976,7 +977,7 @@ export function defineDrill01(stores: StoreFactory): void {
       async (status) => {
         const world = newWorld();
         await strandAfterShellSettle(world);
-        const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+        const leaseBefore = (await peekHeldLease(world.logA))?.body;
         const acceptedBefore = acceptedMutations(world.vercel).length;
         world.vercel.revokeToken(TOKENS.takeover, status);
 
@@ -986,7 +987,7 @@ export function defineDrill01(stores: StoreFactory): void {
         expect((err as RevokedTokenError).statusCode).toBe(status);
         expect(acceptedMutations(world.vercel)).toHaveLength(acceptedBefore);
         expect(callsOf(world.vercel, "rollback")).toHaveLength(0);
-        expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+        expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
         expect((await audit(world)).entries).toBe(0);
         expect((await audit(world)).decisions).toBe(0);
         expect(world.vercel.productionDeploymentId).toBe("dpl-B");
@@ -1144,10 +1145,10 @@ export function defineDrill01(stores: StoreFactory): void {
       },
       observed: async () => {
         const world = await rollbackRejectedOnEveryAttempt();
-        const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+        const leaseBefore = (await peekHeldLease(world.logA))?.body;
         world.clock.advance(VERCEL_STALE_JOB_MS * 2);
         await expect(retry(world)).rejects.toThrow(/3-min stale threshold/);
-        expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+        expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
         expect(callsOf(world.vercel, "rollback")).toHaveLength(5);
         expect(world.vercel.productionDeploymentId).toBe("dpl-B");
       },
@@ -1158,12 +1159,12 @@ export function defineDrill01(stores: StoreFactory): void {
       await strandAfterShellSettle(world);
       world.vercel.timeoutNext("rollback", 1, false);
       await expect(takeover(world)).rejects.toBeInstanceOf(InjectedFault);
-      const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+      const leaseBefore = (await peekHeldLease(world.logA))?.body;
 
       world.clock.advance(VERCEL_STALE_JOB_MS * 2);
       await expect(retry(world)).rejects.toBeInstanceOf(SettlementFreezeError);
 
-      expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+      expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
       expect(callsOf(world.vercel, "rollback").map((c) => c.result)).toEqual(["timeout"]);
       evidence.settlement_freezes += 1;
       note(["timeout"]);
@@ -1306,7 +1307,7 @@ export function defineDrill01(stores: StoreFactory): void {
       const world = newWorld();
       await strandAfterShellSettle(world);
       const mutationsBefore = world.vercel.mutationCalls().length;
-      const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+      const leaseBefore = (await peekHeldLease(world.logA))?.body;
 
       const err = await publish(world, {
         opId: "op-second",
@@ -1318,7 +1319,7 @@ export function defineDrill01(stores: StoreFactory): void {
       expect((err as PreconditionFailedError).status).toBe(412);
       expect(world.vercel.mutationCalls()).toHaveLength(mutationsBefore);
       expect(world.vercel.productionDeploymentId).toBe("dpl-B");
-      expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+      expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
       expect((await audit(world)).entries).toBe(0);
       evidence.lease_rejections_412 += 1;
       note(["412"]);
@@ -1359,7 +1360,7 @@ export function defineDrill01(stores: StoreFactory): void {
     it("a takeover replaces the lease by If-Match: the displaced holder's stale release cannot delete it", async () => {
       const world = newWorld();
       await strandAfterShellSettle(world);
-      const staleEtag = (await world.logA.peek(SHELL_LEASE_KEY))?.etag ?? "";
+      const staleEtag = (await peekHeldLease(world.logA))?.etag ?? "";
       world.vercel.jobOutcome.rollback = "failed";
       await expect(takeover(world)).rejects.toBeInstanceOf(SettlementFreezeError);
 

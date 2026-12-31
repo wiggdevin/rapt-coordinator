@@ -3,7 +3,7 @@
  * reproduction and registered with unresolved(): the normal run asserts today's behaviour
  * precisely, the deployment gate (RAPT_LIVE_STAGING=1) asserts the required guarantee.
  *
- * The harness works around F1, F2 and F4 only in ways a production caller could; see README.md.
+ * The harness works around F2 and F4 only in ways a production caller could; see README.md.
  */
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
@@ -31,7 +31,7 @@ import {
 import { LoadConfig, runLoad } from "./harness.js";
 
 const fixtureCipher = () =>
-  new AesGcmPayloadCipher(createHash("sha256").update("rapt-load-findings-fixture").digest());
+  new AesGcmPayloadCipher(createHash("sha256").update("rapt-load-findings-fixture").digest(), "staging");
 
 /** Passes every call through, after giving the test a chance to hold it at a chosen point. */
 class PausingStore implements ConditionalObjectStore {
@@ -99,7 +99,7 @@ async function reconcileDuringCommit() {
   const gate = new Promise<void>((resolve) => (release = resolve));
   const committerStore = new PausingStore(store, async (op, key) => {
     if (op === "putIfAbsent" && key.startsWith("decisions/")) decisionWritten = true;
-    else if (decisionWritten && op === "list" && key === "log/seq-") {
+    else if (decisionWritten && op === "putIfAbsent" && key.startsWith("log/seq-")) {
       reached();
       await gate; // the committer is now between its mutex write and its Log A append
     }
@@ -221,60 +221,23 @@ const failingTakeoverDay: Partial<LoadConfig> = {
 };
 
 describe("findings from the load harness (src defects, minimal reproductions)", () => {
-  unresolved({
-    guarantee: "F1: concurrent duplicate proposeGrant for one op_id yields exactly one PROPOSE",
-    today: "F1: concurrent duplicate proposeGrant appends two PROPOSEs and bricks reconstruct()",
-    holds: async () => {
+  it("F1: concurrent duplicate proposeGrant for one op_id yields exactly one PROPOSE", async () => {
       const { ledger, audit } = await duplicatePropose();
       expect(audit.duplicateProposals).toEqual([]);
       await ledger.reconstruct();
-    },
-    observed: async () => {
-      const { ledger, calls, audit } = await duplicatePropose();
-      expect(calls.map((c) => c.status)).toEqual(["fulfilled", "fulfilled"]);
-      expect(audit.duplicateProposals).toEqual(["op-f1"]);
-      const rebuilt = ledger.reconstruct();
-      await expect(rebuilt).rejects.toThrow(RecoveryFailClosedError);
-      await expect(rebuilt).rejects.toThrow(/Duplicate PROPOSE for op_id op-f1/);
-    },
-  });
+    });
 
-  unresolved({
-    guarantee: "F2: a reconciler overlapping an in-flight commitGrant does not duplicate its COMMIT",
-    today: "F2: a reconciler overlapping commitGrant appends a second COMMIT and bricks reconstruct()",
-    holds: async () => {
+  it("F2: a reconciler overlapping an in-flight commitGrant does not duplicate its COMMIT", async () => {
       const { reconciler, audit } = await reconcileDuringCommit();
       expect(audit.duplicateCommits).toEqual([]);
       await reconciler.reconstruct();
-    },
-    observed: async () => {
-      const { reconciler, reconciled, audit } = await reconcileDuringCommit();
-      expect(reconciled.drivenCommits).toEqual(["op-f2"]);
-      expect(audit.duplicateCommits).toEqual(["op-f2"]);
-      const rebuilt = reconciler.reconstruct();
-      await expect(rebuilt).rejects.toThrow(RecoveryFailClosedError);
-      await expect(rebuilt).rejects.toThrow(/Duplicate sequenced decision for op_id op-f2/);
-    },
-  });
+    });
 
-  unresolved({
-    guarantee: "F3: proposeGrant can be retried after its Log A append failed (deterministic cipher)",
-    today: "F3: with a deterministic cipher every retry dies on the payload blob left behind",
-    holds: async () => {
+  it("F3: proposeGrant can be retried after its Log A append failed (deterministic cipher)", async () => {
       const { world, retry } = await failedFirstAppend(new PlaintextTestCipher());
       await retry();
       expect((await auditLedger(world.logA, await world.witness.peekHead())).proposals).toBe(1);
-    },
-    observed: async () => {
-      const { world, retry } = await failedFirstAppend(new PlaintextTestCipher());
-      for (let i = 0; i < 2; i++) {
-        const again = retry();
-        await expect(again).rejects.toThrow(PreconditionFailedError);
-        await expect(again).rejects.toThrow(/payloads\/op-f3-/);
-      }
-      expect(await world.ledger.findProposalForOp("op-f3")).toBeNull();
-    },
-  });
+    });
 
   it("F3 does not affect AES-GCM: the retry appends one PROPOSE and leaks one payload blob", async () => {
     const { world, retry } = await failedFirstAppend(fixtureCipher());

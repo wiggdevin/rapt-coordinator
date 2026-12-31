@@ -14,6 +14,7 @@
  *
  * Guarantees `src/` does not yet meet are registered with `unresolved(...)`.
  */
+import { ReconcileBusyError } from "../../../src/ledger/errors.js";
 import { describe, expect, it } from "vitest";
 import { ApprovalEnvelope, ExternalShellLeaseSchema } from "../../../src/contract/jan-v1-contract.js";
 import {
@@ -53,6 +54,7 @@ import {
   stateDigest,
   unresolved,
 } from "../support/index.js";
+import { peekHeldLease } from "../support/stores.js";
 
 export function defineDrill02(stores: StoreFactory): void {
   const EDITION = "edition-fixture-1";
@@ -132,7 +134,7 @@ export function defineDrill02(stores: StoreFactory): void {
   }
 
   async function readLease(world: ChaosWorld) {
-    const raw = (await world.logA.peek(SHELL_LEASE_KEY));
+    const raw = (await peekHeldLease(world.logA));
     return raw ? ExternalShellLeaseSchema.parse(JSON.parse(raw.body)) : null;
   }
 
@@ -268,14 +270,21 @@ export function defineDrill02(stores: StoreFactory): void {
    * COMMIT; otherwise recovery stops and reports `blockedUnwitnessed`. No operator action happens
    * in here.
    */
+  async function reconcileLockHeld(world: ChaosWorld): Promise<boolean> {
+    const lock = await world.logA.peek(RECONCILE_LOCK_KEY);
+    return lock !== null && JSON.parse(lock.body).state !== "released";
+  }
+
   async function recoverUntilResolved(
     world: ChaosWorld,
     label: string,
     opId = OP,
   ): Promise<{ statuses: string[]; wedged: Settled<unknown> | null; blockedUnwitnessed: boolean }> {
     const statuses: string[] = [];
-    for (let attempt = 0; attempt < 6 && (await world.logA.peek(SHELL_LEASE_KEY)); attempt++) {
+    for (let attempt = 0; attempt < 6 && (await peekHeldLease(world.logA)); attempt++) {
       const step = `${label} takeover #${attempt + 1}`;
+      // A reconciler that died holding its lock blocks only until the lock expires (PR #4).
+      if (await reconcileLockHeld(world)) world.clock.advance(300_001);
       const r = await settle(takeover(world));
       await assertShellAndLeaseInvariant(world, step, opId);
       if (!r.ok) return { statuses, wedged: r, blockedUnwitnessed: false };
@@ -390,38 +399,25 @@ export function defineDrill02(stores: StoreFactory): void {
       evidence.pre_propose_abort = { decision: decision.decision, ref: "ref_intent_id", takeover: result.status };
     });
 
-    it("a delayed PROPOSE that does land after a sealed pre-PROPOSE ABORT can never be committed", async () => {
+    it("a delayed PROPOSE after a sealed pre-PROPOSE ABORT is refused and nothing can be committed", async () => {
       const world = newWorld();
       await world.ledger.abortGrant({ epoch: 1, op_id: OP, ref_intent_id: INTENT });
 
-      // proposeGrant does not consult the decision mutex, so the late PROPOSE is sequenced ...
+      // The ledger refuses to sequence a PROPOSE for an operation that is already aborted.
       const late = world.newLedger();
-      const prop = await late.proposeGrant({
-        epoch: 1,
-        op_id: OP,
-        op_type: "EDITION_POINTER_SET",
-        payload: pointerPayload(EDITION),
-      });
-      expect(prop.entry.seq).toBe(2);
+      await expect(
+        late.proposeGrant({ epoch: 1, op_id: OP, op_type: "EDITION_POINTER_SET", payload: pointerPayload(EDITION) }),
+      ).rejects.toThrow("Operation already aborted");
+      await expect(late.commitGrant({ epoch: 1, op_id: OP, ref_seq: 2 })).rejects.toBeInstanceOf(PreconditionFailedError);
 
-      // ... but the mutex is already ABORT, so COMMIT is rejected with 412 and a second ABORT too.
-      const commitErr = await settle(late.commitGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq }));
-      expect(commitErr.ok).toBe(false);
-      expect((commitErr as { error: PreconditionFailedError }).error).toBeInstanceOf(PreconditionFailedError);
-      expect((commitErr as { error: PreconditionFailedError }).error.status).toBe(412);
-      await expect(late.abortGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq })).rejects.toBeInstanceOf(
-        PreconditionFailedError,
-      );
-
-      const reconciled = await late.reconcilePendingDecisions(1);
-      expect(reconciled).toEqual({ drivenCommits: [], drivenAborts: [] });
+      expect(await late.reconcilePendingDecisions(1)).toEqual({ drivenCommits: [], drivenAborts: [] });
       const state = await late.reconstruct();
       expect(state.editions.has(EDITION)).toBe(false);
       expect(state.pendingLogACommits.size).toBe(0);
       expect(resolvePlay(state, { editionId: EDITION })).toEqual({ allowed: false, reason: "unavailable" });
       const audit = (await auditLedger(world.logA, (await world.witness.peekHead())));
       expect(auditViolations(audit)).toEqual([]);
-      expect(audit).toMatchObject({ proposals: 1, commits: 0, aborts: 1, decisions: 1 });
+      expect(audit).toMatchObject({ proposals: 0, commits: 0, aborts: 1, decisions: 1 });
     });
 
     it("crash after the payload blob upload but before the PROPOSE entry: still a pre-PROPOSE ABORT", async () => {
@@ -534,9 +530,11 @@ export function defineDrill02(stores: StoreFactory): void {
       }
       expect((await auditLedger(world.logA, (await world.witness.peekHead()))).orphanedDecisions.sort()).toEqual(ops);
 
-      const results = await Promise.all(
-        [0, 1, 2, 3].map(() => world.newLedger().reconcilePendingDecisions(1)),
+      const settled = await Promise.all(
+        [0, 1, 2, 3].map(() => settle(world.newLedger().reconcilePendingDecisions(1))),
       );
+      for (const r of settled) if (!r.ok) expect((r as { error: unknown }).error).toBeInstanceOf(ReconcileBusyError);
+      const results = settled.flatMap((r) => (r.ok ? [r.value] : []));
       const driven = results.flatMap((r) => r.drivenCommits).sort();
       expect(driven).toEqual(ops);
       expect(results.flatMap((r) => r.drivenAborts)).toEqual([]);
@@ -544,7 +542,7 @@ export function defineDrill02(stores: StoreFactory): void {
       const audit = (await auditLedger(world.logA, (await world.witness.peekHead())));
       expect(auditViolations(audit)).toEqual([]);
       expect(audit).toMatchObject({ commits: 3, aborts: 0, unwitnessedDecisions: [] });
-      expect((await world.logA.peek(RECONCILE_LOCK_KEY))).toBeNull();
+      expect(await reconcileLockHeld(world)).toBe(false);
       const state = await world.newLedger().reconstruct();
       expect([...state.editions.keys()].sort()).toEqual(["edition-orphan-0", "edition-orphan-1", "edition-orphan-2"]);
       expect(state.pendingLogACommits.size).toBe(0);
@@ -563,29 +561,26 @@ export function defineDrill02(stores: StoreFactory): void {
       return world;
     }
 
-    it("recovery never activates it: blocked with the lease until an operator clears the dead lock", async () => {
+    it("recovery is blocked while the dead lock is live and completes without an operator once it expires", async () => {
       const world = await orphanBehindStaleLock();
       await assertShellAndLeaseInvariant(world, "post-crash");
       await expect(driveActivation(world)).rejects.toThrow("refusing to activate op-pub-1: 0 sequenced COMMIT entries");
 
-      const automatic = await recoverUntilResolved(world, "stale lock");
-      expect(automatic).toEqual({
-        statuses: ["blocked_pending_primary_activation"],
-        wedged: null,
-        blockedUnwitnessed: true,
-      });
+      await expect(takeover(world)).rejects.toBeInstanceOf(ReconcileBusyError);
       expect(world.primary.pointers.has(EDITION)).toBe(false);
       expect(await readLease(world)).not.toBeNull();
       expect(world.vercel.productionDeploymentId).toBe("dpl-B");
 
-      // Manual repair, reported apart from automated recovery.
-      expect(await world.logA.destroy(RECONCILE_LOCK_KEY)).toBe(true);
-      const repaired = await recoverUntilResolved(world, "after manual repair");
-      expect(repaired.statuses).toEqual(["blocked_pending_primary_activation", "rolled_back"]);
+      const recovered = await recoverUntilResolved(world, "after expiry");
+      expect(recovered).toEqual({
+        statuses: ["blocked_pending_primary_activation", "rolled_back"],
+        wedged: null,
+        blockedUnwitnessed: false,
+      });
       expect(await readLease(world)).toBeNull();
-      await expectDecisionHash(world, "after manual repair");
+      await expectDecisionHash(world, "after expiry");
       expect(auditViolations(await auditLedger(world.logA, await world.witness.peekHead()))).toEqual([]);
-      evidence.manual_repair = { automated_recovery: "blocked_with_lease", operator_action: "clear reconcile lock" };
+      evidence.dead_reconcile_lock = { while_live: "blocked_with_lease", after_expiry: "rolled_back" };
     });
 
     /** A primary that reports activation although Witness B never confirmed the COMMIT. */
@@ -596,31 +591,13 @@ export function defineDrill02(stores: StoreFactory): void {
       return world;
     }
 
-    unresolved({
-      guarantee:
-        "a takeover neither rolls back the shell nor releases the lease over a COMMIT that Witness B has not confirmed, even if the primary reports activation",
-      today: "the takeover trusts the primary alone, rolls back and releases the lease with the COMMIT still unsequenced",
-      holds: async () => {
+    it("a takeover neither rolls back the shell nor releases the lease over a COMMIT that Witness B has not confirmed, even if the primary reports activation", async () => {
         const world = await falselyActivated();
         await settle(takeover(world));
         expect(await readLease(world)).not.toBeNull();
         expect(world.vercel.productionDeploymentId).toBe("dpl-B");
         expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
-      },
-      observed: async () => {
-        const world = await falselyActivated();
-        expect(await takeover(world)).toEqual({
-          status: "rolled_back",
-          opId: OP,
-          newEpoch: 2,
-          productionDeploymentId: "dpl-A",
-        });
-        expect((await readLog(world.logA)).map((e) => e.kind)).toEqual(["PROPOSE", "RESTRICT"]);
-        expect((await auditLedger(world.logA, await world.witness.peekHead())).orphanedDecisions).toEqual([OP]);
-        expect(world.vercel.productionDeploymentId).toBe("dpl-A");
-        expect(await readLease(world)).toBeNull();
-      },
-    });
+      });
   });
 
   describe("Drill 2: crash after Log-A COMMIT before Witness B", () => {
@@ -667,9 +644,9 @@ export function defineDrill02(stores: StoreFactory): void {
       await expect(world.newLedger().reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
       const snapshot = [...(await world.logA.snapshot())];
       await expect(takeover(world)).rejects.toBeInstanceOf(InjectedFault);
-      expect([...(await world.logA.snapshot())]).toEqual(snapshot);
+      expect([...(await world.logA.snapshot())].filter(([key]) => key !== RECONCILE_LOCK_KEY)).toEqual(snapshot);
       expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
-      expect((await world.logA.peek(RECONCILE_LOCK_KEY))).toBeNull();
+      expect(await reconcileLockHeld(world)).toBe(false);
 
       world.witness.unavailable = false;
       expect((await world.newLedger().reconstruct()).editions.has(EDITION)).toBe(false);
@@ -782,7 +759,8 @@ export function defineDrill02(stores: StoreFactory): void {
       await expect412(late.commitGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq }));
       await expect412(late.commitGrant({ epoch: 9, op_id: OP, ref_seq: prop.entry.seq }));
       await expect412(late.writeAtomicDecision({ op_id: OP, decision: "COMMIT", ref_seq: prop.entry.seq }));
-      await expect412(late.abortGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq }));
+      // Repeating the winning ABORT is a no-op, not a second decision.
+      await late.abortGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq });
 
       expect(world.logA.preconditionFailures).toBe(failuresBefore + 4);
       expect([...(await world.logA.snapshot())]).toEqual(bucket);
@@ -812,7 +790,8 @@ export function defineDrill02(stores: StoreFactory): void {
       await expect412(late.abortGrant({ epoch: 1, op_id: OP, ref_intent_id: INTENT }));
       await expect412(late.abortGrant({ epoch: 1, op_id: OP, ref_seq: 99 }));
       await expect412(late.writeAtomicDecision({ op_id: OP, decision: "ABORT", ref_seq: prop.entry.seq }));
-      await expect412(late.commitGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq }));
+      // Repeating the winning COMMIT is a no-op, not a second decision.
+      expect((await late.commitGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq })).witnessed).toBe(true);
 
       expect([...(await world.logA.snapshot())]).toEqual(bucket);
       const state = await late.reconstruct();
@@ -933,8 +912,8 @@ export function defineDrill02(stores: StoreFactory): void {
         const result = await settle(takeover(world, { primaryDbRecovered: false }));
         expect(result.ok).toBe(false);
         const error = (result as { error: Error }).error;
-        expect(error).toBeInstanceOf(InjectedFault);
-        expect(error.message).toBe("primary DB down");
+        expect(error.name).toBe("PrimaryHookError");
+        expect(error.message).toBe("Failed to mark restriction pending");
         expect(await readLease(world)).toMatchObject({ lease_generation: 2, intent: { action: "ROLLBACK" } });
         expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
         expect(world.vercel.productionDeploymentId).toBe("dpl-B");
@@ -1113,7 +1092,7 @@ export function defineDrill02(stores: StoreFactory): void {
       decision,
       statuses: recovery.statuses,
       wedge,
-      staleReconcileLock: (await world.logA.peek(RECONCILE_LOCK_KEY)) !== null,
+      staleReconcileLock: await reconcileLockHeld(world),
       manualRepair: false,
     };
   }
@@ -1153,7 +1132,7 @@ export function defineDrill02(stores: StoreFactory): void {
       await assertShellAndLeaseInvariant(world, `${label} first activation`);
     }
 
-    const staleReconcileLock = (await world.logA.peek(RECONCILE_LOCK_KEY)) !== null;
+    const staleReconcileLock = await reconcileLockHeld(world);
     let recovery = await recoverUntilResolved(world, label);
     const manualRepair = recovery.blockedUnwitnessed;
     if (manualRepair) {
@@ -1262,7 +1241,8 @@ export function defineDrill02(stores: StoreFactory): void {
       expect(cases.some((c) => c.wedge === null && c.crashed)).toBe(true);
       // Manual repair is its own outcome, never counted as automated recovery.
       const manual = cases.filter((c) => c.manualRepair).map((c) => `${c.publication} k=${c.k} ${c.when}`);
-      expect(manual).toEqual(["crashed:orphaned_commit k=0 after", "crashed:orphaned_commit k=1 before", "crashed:orphaned_commit k=1 after"]);
+      // Dead reconcile locks expire, so no case needs an operator.
+      expect(manual).toEqual([]);
       evidence.recovery_sweep = {
         cases: cases.length,
         crashed: crashedCases.length,
@@ -1375,23 +1355,13 @@ export function defineDrill02(stores: StoreFactory): void {
       return world;
     }
 
-    unresolved({
-      guarantee: "a dead reconciler's lock is reclaimed by fenced expiry, and a busy lock is reported explicitly",
-      today: "the dead lock never expires and later reconciles silently do nothing",
-      holds: async () => {
+    it("a dead reconciler's lock is reclaimed by fenced expiry, and a busy lock is reported explicitly", async () => {
         const world = await deadReconciler();
         await world.newLedger().reconcilePendingDecisions(1);
         const audit = await auditLedger(world.logA, await world.witness.peekHead());
         expect(audit.orphanedDecisions).toEqual([]);
         expect(audit.commits).toBe(1);
-      },
-      observed: async () => {
-        const world = await deadReconciler();
-        expect(await world.newLedger().reconcilePendingDecisions(1)).toEqual({ drivenCommits: [], drivenAborts: [] });
-        expect((await auditLedger(world.logA, await world.witness.peekHead())).orphanedDecisions).toEqual([OP]);
-        expect(await world.logA.peek(RECONCILE_LOCK_KEY)).not.toBeNull();
-      },
-    });
+      });
 
     // D2-F3: the reconcile lock excludes other reconcilers only, not a slow committer. A reconciler
     // that runs between the decision mutex and the COMMIT append sequences the COMMIT first.
@@ -1416,25 +1386,14 @@ export function defineDrill02(stores: StoreFactory): void {
       return world;
     }
 
-    unresolved({
-      guarantee: "decision sequencing is idempotent across writers: one sequenced COMMIT per op",
-      today: "a delayed committer appends a second COMMIT and the ledger can no longer be reconstructed",
-      holds: async () => {
+    it("decision sequencing is idempotent across writers: one sequenced COMMIT per op", async () => {
         const world = await slowCommitterRacesReconciler();
         const audit = await auditLedger(world.logA, await world.witness.peekHead());
         expect(audit.duplicateCommits).toEqual([]);
         expect(audit.commits).toBe(1);
         const state = await world.newLedger().reconstruct();
         expect(state.editions.has(EDITION)).toBe(true);
-      },
-      observed: async () => {
-        const world = await slowCommitterRacesReconciler();
-        const audit = await auditLedger(world.logA, await world.witness.peekHead());
-        expect(audit.duplicateCommits).toEqual([OP]);
-        expect(audit.commits).toBe(2);
-        await expect(world.newLedger().reconstruct()).rejects.toThrow("Duplicate sequenced decision for op_id op-pub-1");
-      },
-    });
+      });
 
     // D2-F5: a delayed PROPOSE lands between the pre-PROPOSE ABORT mutex and its sequenced ABORT.
     // Replay failing closed on that chain is correct; the gap is that nothing stops it being written.
@@ -1462,23 +1421,10 @@ export function defineDrill02(stores: StoreFactory): void {
       return world;
     }
 
-    unresolved({
-      guarantee: "proposal and abort creation are fenced, so the ledger never holds a malformed PROPOSE/ABORT chain",
-      today: "the delayed PROPOSE is sequenced before the intent-referenced ABORT and replay fails closed",
-      holds: async () => {
+    it("proposal and abort creation are fenced, so the ledger never holds a malformed PROPOSE/ABORT chain", async () => {
         const world = await proposeInsideAbortWindow();
         const state = await world.newLedger().reconstruct();
         expect(state.editions.has(EDITION)).toBe(false);
-      },
-      observed: async () => {
-        const world = await proposeInsideAbortWindow();
-        expect((await readLog(world.logA)).map((e) => e.kind)).toEqual(["PROPOSE", "ABORT"]);
-        const state = await settle(world.newLedger().reconstruct());
-        expect(state.ok).toBe(false);
-        const error = (state as { error: Error }).error;
-        expect(error).toBeInstanceOf(RecoveryFailClosedError);
-        expect(error.message).toContain("ABORT op-pub-1 ref_seq mismatch");
-      },
-    });
+      });
   });
 }

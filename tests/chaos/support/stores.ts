@@ -1,3 +1,4 @@
+import { StorageUnavailableError } from "../../../src/ledger/errors.js";
 import { WitnessHead, WitnessHeadSchema } from "../../../src/contract/jan-v1-contract.js";
 import {
   ConditionalObjectStore,
@@ -15,10 +16,11 @@ export class SimulatedCrash extends Error {
 }
 
 /** Thrown by an injected fault to model a transient provider failure (timeout, 5xx). */
-export class InjectedFault extends Error {
+/** PR #4 adapters surface provider faults as StorageUnavailableError, so the fakes do too. */
+export class InjectedFault extends StorageUnavailableError {
+  override name = "InjectedFault";
   constructor(message = "injected provider fault") {
     super(message);
-    this.name = "InjectedFault";
   }
 }
 
@@ -381,3 +383,9 @@ export const inMemoryStores: StoreFactory = {
   witness: (options) => new ChaosWitnessStore(options),
   restore: (snapshot, options) => ChaosObjectStore.fromSnapshot(snapshot, options),
 };
+
+/** PR #4 releases a lease by overwriting it with a `state: "released"` marker, not by deleting it. */
+export async function peekHeldLease(store: Pick<DrillStore, "peek">) {
+  const raw = await store.peek("locks/shell-mutation.json");
+  return raw && JSON.parse(raw.body).state !== "released" ? raw : null;
+}

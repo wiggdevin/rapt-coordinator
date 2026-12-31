@@ -62,7 +62,8 @@ import {
 const DRILL = "drill-08-deletion-active-worker";
 const ORDER = "order-fixture-8";
 const EDITION = "edition-fixture-8";
-const PRODIGI_BASE = "https://prodigi.example.test/v4.0";
+// The adapter only accepts Prodigi's own base URLs; every request goes to the in-process stub.
+const PRODIGI_BASE = "https://api.sandbox.prodigi.com/v4.0";
 const GRANT_TTL_MS = 60_000;
 const ARTIFACTS_PER_JOB = 3;
 const MAX_TOKEN_LIFE_MS = 5 * 60_000;
@@ -79,6 +80,9 @@ const EXTERNAL_EVIDENCE = [
 
 let savedProdigiBaseUrl: string | undefined;
 beforeEach(() => {
+  delete process.env.PRINT_CALLBACK_TOKEN_SECRET;
+  delete process.env.PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS;
+  delete process.env.PRINT_CALLBACK_BASE_URL;
   savedProdigiBaseUrl = process.env.PRODIGI_BASE_URL;
   delete process.env.PRODIGI_BASE_URL;
 });
@@ -117,6 +121,7 @@ class FakeProdigiVendor {
   readonly requests: CapturedRequest[] = [];
   readonly orders = new Map<string, VendorOrder>();
   cancelOutcome = "Cancelled";
+  cancelAvailable = "Yes";
   private readonly faults: VendorFault[] = [];
   private counter = 0;
 
@@ -130,18 +135,39 @@ class FakeProdigiVendor {
     return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
   }
 
+  private view(o: VendorOrder) {
+    return {
+      id: o.id,
+      merchantReference: o.merchantReference,
+      status: { stage: o.stage },
+      created: "2027-01-12T10:00:00.000Z",
+      lastUpdated: "2027-01-12T10:00:00.000Z",
+      shipments:
+        o.stage === "Complete"
+          ? [{
+              status: "Shipped",
+              carrier: { name: "Synthetic Carrier" },
+              tracking: { number: "TRACK-FIXTURE-1", url: "https://tracking.example.test/TRACK-FIXTURE-1" },
+            }]
+          : [],
+    };
+  }
+
   private route(method: string, url: URL, headers: Headers, rawBody: string | null): Response {
     const path = url.pathname.replace(/^\/v4\.0/, "");
+    const missing = () => this.json(404, { outcome: "EntityNotFound" });
     if (method === "POST" && path === "/quotes") {
+      const money = (amount: string) => ({ amount, currency: "USD" });
       return this.json(200, {
-        quotes: [{ costSummary: { items: { amount: "3.00" }, shipping: { amount: "4.00" } } }],
+        outcome: "Created",
+        quotes: [{ shipmentMethod: "Standard", costSummary: { items: money("3.00"), shipping: money("4.00") } }],
       });
     }
     if (method === "POST" && path === "/orders") {
       const body = JSON.parse(rawBody ?? "{}") as { merchantReference?: string };
       const idem = headers.get("idempotency-key");
       const existing = [...this.orders.values()].find((o) => idem !== null && o.idempotencyKey === idem);
-      if (existing) return this.json(200, { outcome: "AlreadyExists", order: { id: existing.id } });
+      if (existing) return this.json(200, { outcome: "AlreadyExists", order: this.view(existing) });
       this.counter += 1;
       const order: VendorOrder = {
         id: `vendor-order-fixture-${this.counter}`,
@@ -150,24 +176,26 @@ class FakeProdigiVendor {
         idempotencyKey: idem,
       };
       this.orders.set(order.id, order);
-      return this.json(200, { outcome: "Created", order: { id: order.id } });
+      return this.json(200, { outcome: "Created", order: this.view(order) });
     }
     if (method === "GET" && path === "/orders") {
       const ref = url.searchParams.get("merchantReferences") ?? "";
       // Deliberately loose (prefix) matching, so the adapter's own exact match is exercised.
-      const orders = [...this.orders.values()]
-        .filter((o) => o.merchantReference.startsWith(ref))
-        .map((o) => ({ id: o.id, merchantReference: o.merchantReference, status: { stage: o.stage } }));
-      return this.json(200, { outcome: "Ok", orders });
+      const orders = [...this.orders.values()].filter((o) => o.merchantReference.startsWith(ref));
+      return this.json(200, { outcome: "Ok", orders: orders.map((o) => this.view(o)) });
     }
-    const cancel = /^\/orders\/([^/]+)\/actions\/cancel$/.exec(path);
-    if (method === "POST" && cancel) {
-      const order = this.orders.get(decodeURIComponent(cancel[1] ?? ""));
-      if (!order) return this.json(404, {});
+    const single = /^\/orders\/([^/]+)(\/actions(\/cancel)?)?$/.exec(path);
+    if (!single) return missing();
+    const order = this.orders.get(decodeURIComponent(single[1] ?? ""));
+    if (!order) return missing();
+    if (method === "POST" && single[3]) {
       if (this.cancelOutcome === "Cancelled") order.stage = "Cancelled";
       return this.json(200, { outcome: this.cancelOutcome });
     }
-    return this.json(404, {});
+    if (method === "GET" && single[2]) {
+      return this.json(200, { outcome: "Ok", cancel: { isAvailable: this.cancelAvailable } });
+    }
+    return this.json(200, { outcome: "Ok", order: this.view(order) });
   }
 
   readonly fetchImpl: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -203,6 +231,12 @@ function makeProdigi(options: { withDispatcher?: boolean; withWebhookSecret?: bo
     baseUrl: PRODIGI_BASE,
     fetchImpl: vendor.fetchImpl,
     webhookSecret: options.withWebhookSecret === false ? undefined : webhookSecret,
+    // The callback token binds (order reference, generation); the local store resolves both.
+    callbackBinding: async (ref: string) => {
+      const found = [...vendor.orders.values()].find((o) => o.merchantReference === ref);
+      return found ? { generation: 1, vendorOrderId: found.id } : null;
+    },
+    claimCallback: async () => true,
     deletionDispatcher:
       options.withDispatcher === false
         ? undefined
@@ -1228,20 +1262,21 @@ export function defineDrill08(stores: StoreFactory): void {
   });
 
   describe("Drill 8: Prodigi cancel and deletion never report success that did not happen", () => {
-    it("cancel is true only for a Cancelled outcome; NotCancellable and HTTP errors are false", async () => {
+    it("cancel is true only once the vendor shows the order Cancelled; anything else is false or an error", async () => {
       const { adapter, vendor } = makeProdigi();
       const order = await adapter.submit(makePrintJob({ client_order_id: ORDER }), `print-${ORDER}`);
+      const notConfirmed = { cancelled: false, reason: "Cancellation not confirmed" };
 
+      vendor.cancelAvailable = "No";
+      expect(await adapter.cancel(order.vendorOrderId)).toEqual(notConfirmed);
+      vendor.cancelAvailable = "Yes";
       vendor.cancelOutcome = "NotCancellable";
-      expect(await adapter.cancel(order.vendorOrderId)).toEqual({
-        cancelled: false,
-        reason: "Prodigi outcome: NotCancellable",
-      });
+      expect(await adapter.cancel(order.vendorOrderId)).toEqual(notConfirmed);
       for (const status of [429, 500, 503]) {
         vendor.failNext({ kind: "status", status });
-        expect(await adapter.cancel(order.vendorOrderId)).toEqual({ cancelled: false, reason: `HTTP ${status}` });
+        await expect(adapter.cancel(order.vendorOrderId)).rejects.toThrow(`Print provider HTTP ${status}`);
       }
-      expect((await adapter.cancel("vendor-order-fixture-missing")).cancelled).toBe(false);
+      await expect(adapter.cancel("vendor-order-fixture-missing")).rejects.toThrow("Print provider HTTP 404");
       expect(vendor.orders.get(order.vendorOrderId)?.stage).toBe("InProgress");
 
       vendor.cancelOutcome = "Cancelled";
@@ -1256,6 +1291,7 @@ export function defineDrill08(stores: StoreFactory): void {
         vendor: "prodigi",
         vendorOrderId: "vendor-order-fixture-1",
         status: "outstanding",
+        ticketId: "ticket-fixture-1",
         expectedCompletionDays: 30,
       });
       expect(tickets).toEqual(["vendor-order-fixture-1"]);
@@ -1263,7 +1299,7 @@ export function defineDrill08(stores: StoreFactory): void {
 
     it("requestDeletion throws when no dispatcher is configured or the dispatcher fails", async () => {
       const without = makeProdigi({ withDispatcher: false });
-      await expect(without.adapter.requestDeletion("vendor-order-fixture-1")).rejects.toThrow(/deletionDispatcher/);
+      await expect(without.adapter.requestDeletion("vendor-order-fixture-1")).rejects.toThrow("missing_dispatcher");
       expect(without.vendor.requests).toEqual([]);
 
       const failing = new ProdigiFulfillmentAdapter({
@@ -1415,11 +1451,11 @@ export function defineDrill08(stores: StoreFactory): void {
       const job = makePrintJob({ client_order_id: ORDER });
       for (const status of [429, 500, 502, 503]) {
         vendor.failNext({ kind: "status", status });
-        await expect(adapter.submit(job, "print-key")).rejects.toThrow(new RegExp(`submit failed \\(${status}\\)`));
+        await expect(adapter.submit(job, "print-key")).rejects.toThrow(`Print provider HTTP ${status}`);
         vendor.failNext({ kind: "status", status });
-        await expect(adapter.quote(job)).rejects.toThrow(new RegExp(`quote failed \\(${status}\\)`));
+        await expect(adapter.quote(job)).rejects.toThrow(`Print provider HTTP ${status}`);
         vendor.failNext({ kind: "status", status });
-        await expect(adapter.lookup(ORDER)).rejects.toThrow(new RegExp(`lookup failed \\(${status}\\)`));
+        await expect(adapter.lookup(ORDER)).rejects.toThrow(`Print provider HTTP ${status}`);
       }
       expect(vendor.orders.size).toBe(0);
     });
@@ -1427,9 +1463,7 @@ export function defineDrill08(stores: StoreFactory): void {
     it("a 200 response with no order.id is an error, not an accepted order", async () => {
       const { adapter, vendor } = makeProdigi();
       vendor.failNext({ kind: "missing_order_id" });
-      await expect(adapter.submit(makePrintJob({ client_order_id: ORDER }), "print-key")).rejects.toThrow(
-        /missing order\.id/,
-      );
+      await expect(adapter.submit(makePrintJob({ client_order_id: ORDER }), "print-key")).rejects.toThrow("uncertain_create");
     });
 
     it("lookup after an ambiguous submit finds the order by merchantReference, so no duplicate print", async () => {
@@ -1443,123 +1477,93 @@ export function defineDrill08(stores: StoreFactory): void {
       const found = await adapter.lookup(ORDER);
       expect(found).not.toBeNull();
       expect(found?.clientOrderId).toBe(ORDER);
-      expect(found?.status).toBe("in_production");
+      expect(found?.status).toBe("accepted");
       expect(vendor.orders.size).toBe(1);
       expect(vendor.requests.at(-1)?.query).toBe(`?merchantReferences=${encodeURIComponent(ORDER)}`);
 
-      // The vendor stub matches by prefix; the adapter must only accept the exact reference.
+      // The vendor stub matches by prefix; the adapter must never adopt another reference's order.
+      await expect(adapter.lookup("order-fixture")).rejects.toThrow("order_mismatch");
       await adapter.submit(makePrintJob({ client_order_id: `${ORDER}0` }), `print-${ORDER}0`);
-      expect((await adapter.lookup(ORDER))?.vendorOrderId).toBe(found?.vendorOrderId);
-      expect(await adapter.lookup("order-fixture")).toBeNull();
+      await expect(adapter.lookup(ORDER)).rejects.toThrow("order_mismatch");
     });
 
-    function webhookBody(overrides: Record<string, unknown> = {}): string {
-      return JSON.stringify({
-        id: "evt-fixture-1",
-        time: "2027-01-12T10:00:00.000Z",
-        data: {
-          order: {
-            id: "vendor-order-fixture-1",
-            merchantReference: ORDER,
-            status: { stage: "Complete" },
-            shipments: [
-              {
-                carrier: { name: "Synthetic Carrier" },
-                tracking: { number: "TRACK-FIXTURE-1", url: "https://tracking.example.test/TRACK-FIXTURE-1" },
-              },
-            ],
-          },
-        },
-        ...overrides,
-      });
+    const callbackToken = (secret: string, ref: string, generation = 1) =>
+      createHmac("sha256", secret).update(JSON.stringify(["prodigi", ref, generation])).digest("hex");
+
+    const webhookBody = (stage = "Complete", id = "vendor-order-fixture-1") =>
+      JSON.stringify({ data: { order: { id, merchantReference: ORDER, status: { stage } } } });
+
+    /** A submitted order that the vendor has since shipped. */
+    async function shippedOrder() {
+      const kit = makeProdigi();
+      await kit.adapter.submit(makePrintJob({ client_order_id: ORDER }), `print-${ORDER}`);
+      kit.vendor.orders.get("vendor-order-fixture-1")!.stage = "Complete";
+      return { ...kit, good: callbackToken(kit.webhookSecret, ORDER) };
     }
 
-    const sign = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("hex");
-
-    it("webhook verification accepts only the exact HMAC of the exact body", async () => {
-      const { adapter, webhookSecret } = makeProdigi();
-      const body = webhookBody();
-      const good = sign(webhookSecret, body);
-
-      const event = await adapter.verifyWebhook(body, good);
+    it("webhook verification needs the order's own token and takes the state from the vendor, not the body", async () => {
+      const { adapter, webhookSecret, good } = await shippedOrder();
+      const event = await adapter.verifyWebhook(webhookBody(), good);
       expect(PrintEventSchema.safeParse(event).success).toBe(true);
       expect(event).toMatchObject({
-        event_id: "evt-fixture-1",
         vendor: "prodigi",
         vendor_order_id: "vendor-order-fixture-1",
         client_order_id: ORDER,
         status: "shipped",
         tracking_number: "TRACK-FIXTURE-1",
       });
+      // A body that lies about the stage changes nothing.
+      expect((await adapter.verifyWebhook(webhookBody("Cancelled"), good)).status).toBe("shipped");
 
-      await expect(adapter.verifyWebhook(body, null)).rejects.toThrow(/Missing/);
-      await expect(adapter.verifyWebhook(body, "")).rejects.toThrow(/Missing/);
-      const flipped = (good[0] === "0" ? "1" : "0") + good.slice(1);
-      await expect(adapter.verifyWebhook(body, flipped)).rejects.toThrow(/Invalid/);
-      await expect(adapter.verifyWebhook(body, good.slice(0, -2))).rejects.toThrow(/Invalid/);
-      await expect(adapter.verifyWebhook(body, `${good}00`)).rejects.toThrow(/Invalid/);
-      await expect(adapter.verifyWebhook(body, good.toUpperCase())).rejects.toThrow(/Invalid/);
-      await expect(adapter.verifyWebhook(body, sign(randomBytes(32).toString("hex"), body))).rejects.toThrow(/Invalid/);
-      await expect(adapter.verifyWebhook(body, sha256Hex(body))).rejects.toThrow(/Invalid/);
-
-      // A valid signature does not transfer to a tampered body.
-      const tampered = webhookBody({ id: "evt-fixture-2" });
-      await expect(adapter.verifyWebhook(tampered, good)).rejects.toThrow(/Invalid/);
-      await expect(adapter.verifyWebhook(`${body} `, good)).rejects.toThrow(/Invalid/);
+      const bad = [
+        null,
+        "",
+        (good[0] === "0" ? "1" : "0") + good.slice(1),
+        good.slice(0, -2),
+        `${good}00`,
+        good.toUpperCase(),
+        callbackToken(randomBytes(32).toString("hex"), ORDER),
+        callbackToken(webhookSecret, `${ORDER}0`),
+        callbackToken(webhookSecret, ORDER, 2),
+        sha256Hex(webhookBody()),
+      ];
+      for (const token of bad) {
+        await expect(adapter.verifyWebhook(webhookBody(), token)).rejects.toThrow("invalid_callback");
+      }
+      await expect(adapter.verifyWebhook(webhookBody("Complete", "vendor-order-fixture-2"), good)).rejects.toThrow(
+        "invalid_callback",
+      );
 
       // With no secret configured, verification fails closed for everything.
       const noSecret = makeProdigi({ withWebhookSecret: false });
-      await expect(noSecret.adapter.verifyWebhook(body, good)).rejects.toThrow(/webhookSecret is required/);
+      await expect(noSecret.adapter.verifyWebhook(webhookBody(), good)).rejects.toThrow("configuration");
     });
 
     it("a replayed webhook yields the same event_id, so a consumer can dedupe", async () => {
-      const { adapter, webhookSecret } = makeProdigi();
-      const body = webhookBody();
-      const signature = sign(webhookSecret, body);
+      const { adapter, good } = await shippedOrder();
       const seen = new Set<string>();
       const applied: string[] = [];
       for (let delivery = 0; delivery < 3; delivery++) {
-        const event = await adapter.verifyWebhook(body, signature);
+        const event = await adapter.verifyWebhook(webhookBody(), good);
         if (seen.has(event.event_id)) continue;
         seen.add(event.event_id);
         applied.push(event.status);
       }
       expect(applied).toEqual(["shipped"]);
-      expect([...seen]).toEqual(["evt-fixture-1"]);
     });
 
-    // verifyWebhook falls back to `prodigi-<order id>-${Date.now()}` when the body has no id, so a
-    // redelivery of the same signed bytes gets a new event_id and a deduping consumer runs twice.
-    async function deliverTwiceWithoutId() {
-      const { adapter, webhookSecret } = makeProdigi();
-      const body = JSON.stringify({
-        time: "2027-01-12T10:00:00.000Z",
-        data: { order: { id: "vendor-order-fixture-1", merchantReference: ORDER, status: { stage: "Complete" } } },
-      });
-      const signature = sign(webhookSecret, body);
-      const times = [Date.parse("2027-01-12T10:00:00.000Z"), Date.parse("2027-01-12T10:05:00.000Z")] as const;
+    it("a replayed webhook without an id yields a stable event_id", async () => {
+      const { adapter, good } = await shippedOrder();
       vi.useFakeTimers();
       try {
-        vi.setSystemTime(times[0]);
-        const firstDelivery = await adapter.verifyWebhook(body, signature);
-        vi.setSystemTime(times[1]);
-        const redelivery = await adapter.verifyWebhook(body, signature);
-        return { ids: [firstDelivery.event_id, redelivery.event_id], times };
+        vi.setSystemTime(Date.parse("2027-01-12T10:00:00.000Z"));
+        const first = await adapter.verifyWebhook(webhookBody(), good);
+        vi.setSystemTime(Date.parse("2027-01-12T10:05:00.000Z"));
+        const redelivery = await adapter.verifyWebhook(webhookBody(), good);
+        expect(redelivery.event_id).toBe(first.event_id);
       } finally {
         vi.useRealTimers();
       }
-    }
-    unresolved({
-      guarantee: "a replayed webhook without an id yields a stable event_id",
-      today: "the fallback event_id contains the delivery time, so a replay gets a new id",
-      holds: async () => {
-        const { ids } = await deliverTwiceWithoutId();
-        expect(ids[1]).toBe(ids[0]);
-      },
-      observed: async () => {
-        const { ids, times } = await deliverTwiceWithoutId();
-        expect(ids).toEqual(times.map((t) => `prodigi-vendor-order-fixture-1-${t}`));
-      },
     });
   });
 }

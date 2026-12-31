@@ -629,9 +629,9 @@ export function defineDrill06(stores: StoreFactory): void {
       const wd = await withdrawEdition(w.ledger, "op-wd-x", X);
       expect(wd.witnessed).toBe(false);
       const c1 = await ckpt(w);
-      // The snapshot already carries the restriction, but only covers the witnessed prefix.
+      // The checkpoint writer has the tail witnessed first, so the snapshot covers the restriction.
       expect(c1.snapshot.withdrawnEditions).toEqual([X]);
-      expect(c1.snapshot.checkpoint_seq).toBe(wd.entry.seq - 1);
+      expect(c1.snapshot.checkpoint_seq).toBe(wd.entry.seq);
       await commit(w.ledger, "op-re-x", stale.entry.seq);
       await sweep(w, { blocked: [{ editionId: X }], playable: [{ editionId: Y }] });
     });
@@ -645,7 +645,7 @@ export function defineDrill06(stores: StoreFactory): void {
       const c = await commit(w.ledger, "op-re-x", stale.entry.seq);
       expect(c.witnessed).toBe(false);
       const c1 = await ckpt(w);
-      expect(c1.snapshot.checkpoint_seq).toBe(c.entry.seq - 1);
+      expect(c1.snapshot.checkpoint_seq).toBe(c.entry.seq);
       expect(c1.snapshot.withdrawnEditions).toEqual([X]);
       await sweep(w, { blocked: [{ editionId: X }], playable: [{ editionId: Y }] });
     });

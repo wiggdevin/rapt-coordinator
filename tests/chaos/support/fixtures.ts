@@ -63,7 +63,7 @@ export function makeWorld(
   const stores = options.stores ?? inMemoryStores;
   const logA = stores.logA(options.store);
   const witness = stores.witness(options.store);
-  const cipher = options.cipher ?? new AesGcmPayloadCipher(randomBytes(32));
+  const cipher = options.cipher ?? new AesGcmPayloadCipher(randomBytes(32), "staging");
   const primary = new FakePrimaryDb();
   const vercel = new ScriptedVercel().addToken(TOKENS.release, "release").addToken(TOKENS.takeover, "takeover");
   const newLedger = () =>
@@ -123,6 +123,9 @@ export function makeApproval(overrides: ApprovalOverrides = {}): ApprovalEnvelop
 }
 
 /** A structurally valid print job with a synthetic recipient (no real person or address). */
+// Synthetic artwork host for the adapter's allow-list (test process only; nothing is fetched).
+process.env.PRINT_ASSET_ALLOWED_HOSTS = "cdn.example.test/print";
+
 export function makePrintJob(overrides: Partial<PrintJob> = {}): PrintJob {
   const clientOrderId = overrides.client_order_id ?? "order-fixture-1";
   return {

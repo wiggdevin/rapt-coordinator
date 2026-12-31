@@ -361,8 +361,10 @@ export function defineDrill05(stores: StoreFactory): void {
         op_type: "EDITION_POINTER_SET",
         payload: pointerPayload("edition-echo", { approval_id: "appr-echo" }),
       });
-      w.witness.unavailable = true;
+      // PR #4 refuses a new COMMIT during an outage, so lose just this one witness write first.
+      w.witness.failNextCommits(1);
       const commit = await w.ledger.commitGrant({ epoch: 1, op_id: "op-pub-echo", ref_seq: prop.entry.seq });
+      w.witness.unavailable = true;
       const wd = await restrict(w.ledger, "op-wd-alpha-late", "WITHDRAW_EDITION", { edition_id: ED.alpha });
       expect(commit.witnessed).toBe(false);
       expect(wd.witnessed).toBe(false);
@@ -491,6 +493,8 @@ export function defineDrill05(stores: StoreFactory): void {
 
       // Each checkpoint carries values that exist nowhere in the log, so replay alone cannot
       // produce them: seeing one in a restored state proves that snapshot was hydrated.
+      // Taken before any marker checkpoint hydrates alpha away; the schema wants a whole record.
+      const template = (await L.reconstruct()).editions.get(ED.alpha)!;
       const marker = async (tag: string, coveredSeq: number): Promise<SerializedBaselineSnapshot> => {
         const cur = await L.reconstruct();
         const id = `edition-marker-${tag}`;
@@ -502,7 +506,7 @@ export function defineDrill05(stores: StoreFactory): void {
           withdrawnCopies: [],
           deletedOrders: [],
           consumedApprovals: [`appr-marker-${tag}`],
-          editions: [{ ...cur.editions.get(ED.alpha)!, edition_id: id, approval_id: `appr-marker-${tag}` }],
+          editions: [{ ...template, edition_id: id, approval_id: `appr-marker-${tag}` }],
           batches: [[`batch-marker-${tag}`, { batch_id: `batch-marker-${tag}` }]],
           credentialMappings: [[hash, { credential_hash: hash, edition_id: id }]],
         };
@@ -570,7 +574,9 @@ export function defineDrill05(stores: StoreFactory): void {
       const w = makeWorld({ stores });
       await buildDrillHistory(w.ledger, w.primary);
       w.primary.destroy();
-      const { blobKey } = await checkpointProposal(w.logA, "op-ckpt-1");
+      const { blobKey, seq } = await checkpointProposal(w.logA, "op-ckpt-1");
+      const ckpt = (await readLog(w.logA)).find((e) => e.seq === seq)!;
+      const context = { op_id: ckpt.op_id, op_type: ckpt.op_type!, epoch: ckpt.epoch };
 
       // Bit rot inside the checkpoint payload.
       const rotted = await freshHost(w);
@@ -584,8 +590,8 @@ export function defineDrill05(stores: StoreFactory): void {
 
       // Hostile rewrite that empties the withdrawn list.
       const emptied = await freshHost(w);
-      const snap = JSON.parse(w.cipher.decrypt(body)) as SerializedBaselineSnapshot;
-      await emptied.logA.tamper(blobKey, w.cipher.encrypt(JSON.stringify({ ...snap, withdrawnEditions: [], withdrawnCopies: [] })));
+      const snap = JSON.parse(w.cipher.decrypt(body, context)) as SerializedBaselineSnapshot;
+      await emptied.logA.tamper(blobKey, w.cipher.encrypt(JSON.stringify({ ...snap, withdrawnEditions: [], withdrawnCopies: [] }), context));
       expect(await expectNoState(emptied.ledger)).toBeInstanceOf(RecoveryFailClosedError);
 
       // Truncated blob and missing blob.
@@ -611,7 +617,7 @@ export function defineDrill05(stores: StoreFactory): void {
     /** A world whose payload key is the test's own "recovery kit". The key never leaves the test. */
     function encryptedWorld() {
       const recoveryKitKey = randomBytes(32);
-      const w = makeWorld({ stores, cipher: new AesGcmPayloadCipher(recoveryKitKey), withPrimaryHook: false });
+      const w = makeWorld({ stores, cipher: new AesGcmPayloadCipher(recoveryKitKey, "staging"), withPrimaryHook: false });
       return { ...w, recoveryKitKey };
     }
 
@@ -632,7 +638,7 @@ export function defineDrill05(stores: StoreFactory): void {
       }
 
       // The fresh host gets a NEW cipher instance built from the offline kit's key bytes.
-      const host = await freshHost(w, new AesGcmPayloadCipher(Buffer.from(w.recoveryKitKey)));
+      const host = await freshHost(w, new AesGcmPayloadCipher(Buffer.from(w.recoveryKitKey), "staging"));
       const restored = await host.ledger.reconstruct();
       expect(stateDigest(restored)).toBe(digestBefore);
       expectDrillPlayDecisions(restored);
@@ -652,7 +658,7 @@ export function defineDrill05(stores: StoreFactory): void {
       await buildDrillHistory(w.ledger, null);
 
       for (let attempt = 0; attempt < 3; attempt++) {
-        const host = await freshHost(w, new AesGcmPayloadCipher(randomBytes(32)));
+        const host = await freshHost(w, new AesGcmPayloadCipher(randomBytes(32), "staging"));
         await expectNoState(host.ledger);
         for (const editionId of [ED.alpha, ED.bravo, ED.delta]) {
           expect(await publicAnswer(host.ledger, { editionId })).toEqual({ allowed: false, reason: "unavailable" });
@@ -662,7 +668,7 @@ export function defineDrill05(stores: StoreFactory): void {
         expect(await readLog(host.logA)).toHaveLength((await readLog(w.logA)).length);
       }
       // A key of the wrong length is rejected before any I/O.
-      expect(() => new AesGcmPayloadCipher(randomBytes(16))).toThrow(/32-byte key/);
+      expect(() => new AesGcmPayloadCipher(randomBytes(16), "staging")).toThrow(/32-byte key/);
       count("wrong_key_attempts", 3);
     });
 
@@ -670,14 +676,16 @@ export function defineDrill05(stores: StoreFactory): void {
       const w = encryptedWorld();
       await publish(w.ledger, null, ED.alpha);
       await restrict(w.ledger, "op-wd-alpha", "WITHDRAW_EDITION", { edition_id: ED.alpha });
-      await expectNoState((await freshHost(w, new AesGcmPayloadCipher(randomBytes(32)))).ledger);
+      await expectNoState((await freshHost(w, new AesGcmPayloadCipher(randomBytes(32), "staging"))).ledger);
     });
 
     it("a flipped ciphertext byte under the RIGHT key fails closed (digest, then GCM tag)", async () => {
       const w = encryptedWorld();
       await buildDrillHistory(w.ledger, null);
-      const { blobKey } = await checkpointProposal(w.logA, "op-ckpt-1");
-      const cipher = () => new AesGcmPayloadCipher(Buffer.from(w.recoveryKitKey));
+      const { blobKey, seq } = await checkpointProposal(w.logA, "op-ckpt-1");
+      const ckpt = (await readLog(w.logA)).find((e) => e.seq === seq)!;
+      const context = { op_id: ckpt.op_id, op_type: ckpt.op_type!, epoch: ckpt.epoch };
+      const cipher = () => new AesGcmPayloadCipher(Buffer.from(w.recoveryKitKey), "staging");
 
       const host = await freshHost(w, cipher());
       const envelope = JSON.parse((await host.logA.peek(blobKey))!.body) as { alg: string; iv: string; tag: string; ct: string };
@@ -688,31 +696,18 @@ export function defineDrill05(stores: StoreFactory): void {
 
       // The GCM tag is a second, independent line of defence behind the Log A digest.
       const forgedBlob = JSON.stringify({ ...envelope, ct: ct.toString("base64") });
-      expect(() => cipher().decrypt(forgedBlob)).toThrow();
-      expect(() => cipher().decrypt(JSON.stringify({ alg: "none", ct: envelope.ct }))).toThrow(RecoveryFailClosedError);
+      // Control: the untouched blob decrypts with this context, so the two refusals are real.
+      expect(() => cipher().decrypt(JSON.stringify(envelope), context)).not.toThrow();
+      expect(() => cipher().decrypt(forgedBlob, context)).toThrow(RecoveryFailClosedError);
+      expect(() => cipher().decrypt(JSON.stringify({ alg: "none", ct: envelope.ct }), context)).toThrow(RecoveryFailClosedError);
     });
 
-    async function hostWithoutCipher(): Promise<TwoPhaseLedger> {
+    it("restoring an encrypted log with no key fails closed and returns no state", async () => {
       const w = encryptedWorld();
       await publish(w.ledger, null, ED.alpha);
-      await restrict(w.ledger, "op-wd-bravo", "WITHDRAW_EDITION", { edition_id: ED.bravo });
       const host = await freshHost(w);
       // Deliberately no cipher: a recovery host that was never given the kit.
-      return new TwoPhaseLedger(host.logA, host.witness, { now: w.clock.now });
-    }
-
-    unresolved({
-      guarantee: "restoring an encrypted log with no key fails closed and returns no state",
-      today: "it returns a partial state: the real edition and its consumed approval are gone",
-      holds: async () => {
-        await expectNoState(await hostWithoutCipher());
-      },
-      observed: async () => {
-        const state = await (await hostWithoutCipher()).reconstruct();
-        expect([...state.editions.keys()]).toEqual(["undefined"]);
-        expect(state.consumedApprovals.size).toBe(0);
-        expect([...state.withdrawnEditions]).toEqual([ED.bravo]);
-      },
+      expect(() => new TwoPhaseLedger(host.logA, host.witness, { now: w.clock.now } as never)).toThrow(/Payload cipher required/);
     });
   });
 

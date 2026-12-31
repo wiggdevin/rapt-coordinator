@@ -447,7 +447,7 @@ export function defineDrill10(stores: StoreFactory): void {
   async function buildHistory(options: { cipherKey?: Buffer } = {}): Promise<History> {
     const w = makeWorld({
       stores,
-      cipher: options.cipherKey ? new AesGcmPayloadCipher(options.cipherKey) : undefined,
+      cipher: options.cipherKey ? new AesGcmPayloadCipher(options.cipherKey, "staging") : undefined,
     });
     const ledger = w.ledger;
     const kidKeys: KidKeys = new Map([[KID, randomBytes(32)]]);
@@ -541,7 +541,7 @@ export function defineDrill10(stores: StoreFactory): void {
       const restoredLogA = stores.restore(await w.logA.snapshot());
       const restoredWitness = await w.witness.clone();
       await destroyOriginalPlane(w);
-      await expect(w.ledger.reconstruct()).rejects.toThrow(/Witness B unreachable/);
+      await expect(w.ledger.reconstruct()).rejects.toThrow(/Witness B (unavailable|unreachable)/);
 
       // A brand-new ledger: its own clock, no primary hook, only the replicas and the kit.
       const freshHost = host(h, restoredLogA, restoredWitness);
@@ -632,8 +632,8 @@ export function defineDrill10(stores: StoreFactory): void {
       const restoreWith = async (cipher: AesGcmPayloadCipher | PlaintextTestCipher) =>
         new TwoPhaseLedger(stores.restore(snapshot), await witness.clone(), { cipher }).reconstruct();
 
-      expect(resolveAll(await restoreWith(new AesGcmPayloadCipher(key)), h)).toEqual(expectedTruth(h));
-      await expect(restoreWith(new AesGcmPayloadCipher(randomBytes(32)))).rejects.toThrow(/authenticate/i);
+      expect(resolveAll(await restoreWith(new AesGcmPayloadCipher(key, "staging")), h)).toEqual(expectedTruth(h));
+      await expect(restoreWith(new AesGcmPayloadCipher(randomBytes(32), "staging"))).rejects.toThrow("Payload authentication failed");
       // A host with no key at all must not come back serving anything.
       const outcome = await restoreWith(new PlaintextTestCipher()).then(
         (state) => resolveAll(state, h),

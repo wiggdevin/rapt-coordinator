@@ -159,18 +159,19 @@ opt-in.
 
 Each has a reproduction in `findings.test.ts`.
 
-| Id | Defect | Harness workaround |
+| Id | State on main | Harness |
 |---|---|---|
-| F1 | Two concurrent `proposeGrant` calls for one op id both append a PROPOSE; `reconstruct()` then fails closed forever. | `singleFlightPropose` (default on): duplicate submissions share one propose, as a caller with an idempotency table would. The commit phase still races for real. |
-| F2 | A reconciler that overlaps an in-flight `commitGrant`/`abortGrant` appends a second COMMIT/ABORT; `reconstruct()` then fails closed forever. | `reconcileMode: "quiesced"` (default): the reconciler only runs while no commit or abort is in flight. `src` has no cross-process way to guarantee this. |
-| F3 | With a deterministic payload cipher (the default when none is configured), `proposeGrant` cannot be retried after its append failed. | The harness uses `AesGcmPayloadCipher`, the production cipher. `findings.test.ts` keeps the deterministic-cipher retry. |
-| F4 | A takeover that loses the Witness B write for its `EPOCH_INCREMENT` leaves a lease no later takeover can clear. | Takeovers run with witness faults suppressed and all ledger writers paused. `takeoverWitnessFaults: true` leaves faults on; `findings.test.ts` runs that workload. |
+| F1 | Fixed. Two concurrent `proposeGrant` calls for one op id no longer wedge `reconstruct()`. | Workaround removed: `singleFlightPropose` is off by default. |
+| F2 | The duplicate COMMIT/ABORT is fixed. A run with `reconcileMode: "concurrent"` still fails: callers exhaust their retry budget against the single reconcile lock (`ReconcileBusyError`, and the 5 minute lease expiring), and a few reconciles refuse with "Orphaned decision proposal mismatch". The last one looks like a read-order race in `readLedger` (log entries and witness are read before decisions), but that is not proven. | Workaround stays: `reconcileMode: "quiesced"`. |
+| F3 | Fixed. The ledger now requires an explicit payload cipher. | Nothing to work around. |
+| F4 | Open. A takeover that loses the Witness B write for its `EPOCH_INCREMENT` leaves a lease no later takeover can clear. | Workaround stays: takeovers run with witness faults suppressed and ledger writers paused. `takeoverWitnessFaults: true` leaves faults on; `findings.test.ts` runs that workload. |
 
 Not defects, but a caller has to know them:
 
 | Behaviour | What the harness does |
 |---|---|
 | `PreconditionFailedError` covers both retryable sequence contention and semantic conflicts, with no typed distinction. | The store wrappers record which call raised the 412, and `classifyLedgerError` uses that, not the message. Only append contention is retried blindly. |
+| `commitGrant` refuses a proposal that Witness B does not hold yet. | A proposal recovered after a failed `proposeGrant` is witnessed before it is committed. |
 | `proposeGrant` and `abortGrant` throw after their entry is durable if Witness B fails or is already ahead. | After any failure the caller looks for the proposal or the decision and continues from it. |
 | A failed `commitGrant` may have written the decision mutex. It cannot be retried. | The caller reads the mutex, waits for the sequenced entry, and runs the reconciler if it never appears. |
 | Witness B rejects a head lower than its own. Under concurrency that is routine. | Treated as "already covered". |
@@ -184,8 +185,7 @@ Not defects, but a caller has to know them:
   failures are not modelled. Listing is one round trip here whatever the bucket size.
 - One Node process, one event loop. "Concurrency" is interleaved async callers, not separate
   machines; there is no clock skew and no process death mid-operation (the chaos drills cover
-  crashes). The two gates that work around F1 and F2 are in-process and would not exist across
-  real workers.
+  crashes). The gate that works around F2 is in-process and would not exist across real workers.
 - Faults are injected on Witness B and the fake print vendor only. Log A faults belong to the
   chaos drills.
 - The print vendor and Vercel are fakes. Exactly-once print ordering is proved against a fake
@@ -197,6 +197,5 @@ Not defects, but a caller has to know them:
 
 Staging still has to prove: real p95 against R2/B2 at a 1,000-order day and at the 5x and 10x
 burst sizes, with multiple worker processes; reconciler and takeover behaviour with real
-workers running; print idempotency against the Prodigi sandbox; and that the fixes for F1 to
-F4 hold with these same invariants once the workarounds are switched off
-(`singleFlightPropose: false`, `reconcileMode: "concurrent"`).
+workers running; print idempotency against the Prodigi sandbox; and that the run holds these same invariants with the remaining workarounds
+switched off (`reconcileMode: "concurrent"`, `takeoverWitnessFaults: true`).

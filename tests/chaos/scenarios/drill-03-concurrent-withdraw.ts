@@ -52,6 +52,7 @@ import {
   stateDigest,
   unresolved,
 } from "../support/index.js";
+import { peekHeldLease } from "../support/stores.js";
 
 export function defineDrill03(stores: StoreFactory): void {
   const EDITION = "edition-fixture-1";
@@ -264,7 +265,7 @@ export function defineDrill03(stores: StoreFactory): void {
   }
 
   async function leaseOf(world: ChaosWorld) {
-    const raw = (await world.logA.peek(SHELL_LEASE_KEY));
+    const raw = (await peekHeldLease(world.logA));
     return raw ? ExternalShellLeaseSchema.parse(JSON.parse(raw.body)) : null;
   }
 
@@ -340,7 +341,7 @@ export function defineDrill03(stores: StoreFactory): void {
   /** If the publisher left its lease behind, run takeovers until it is released. */
   async function resolveLease(world: ChaosWorld, label: string): Promise<string[]> {
     const statuses: string[] = [];
-    for (let attempt = 0; attempt < 6 && (await world.logA.peek(SHELL_LEASE_KEY)); attempt++) {
+    for (let attempt = 0; attempt < 6 && (await peekHeldLease(world.logA)); attempt++) {
       const r = await takeover(world);
       statuses[statuses.length] = r.status;
       expect(await playable(world), `${label}: never playable during takeover`).toBe(false);
@@ -516,9 +517,9 @@ export function defineDrill03(stores: StoreFactory): void {
           if (key.startsWith("log/seq-") && isKind(body, "PROPOSE")) await fire();
         };
       },
-      // The withdrawal moves Witness B past the PROPOSE, so the publisher's own witness call is a
-      // sequence regression (412). It stops with the lease held; a takeover seals the ABORT.
-      expected: { error: "PreconditionFailedError", log: ["PROPOSE", "RESTRICT"], shell: "dpl-B", leaseHeld: true, decision: "none", activated: false },
+      // The withdrawal's witness call covers the PROPOSE too, so the publisher carries on, sees
+      // the withdrawal and aborts.
+      expected: { ...REJECTED_BEFORE_PROPOSE, log: ["PROPOSE", "RESTRICT", "ABORT"] },
     },
     {
       name: "07 PROPOSED and witnessed",
@@ -554,8 +555,8 @@ export function defineDrill03(stores: StoreFactory): void {
           if (key.startsWith("log/seq-") && isKind(body, "COMMIT")) await fire();
         };
       },
-      // Same regression as state 06, on the COMMIT: the publisher freezes with the lease.
-      expected: { error: "SettlementFreezeError", log: ["PROPOSE", "COMMIT", "RESTRICT"], shell: "dpl-B", leaseHeld: true, decision: "COMMIT", activated: false },
+      // The withdrawal's witness call covers the COMMIT too: it is as irrevocable as state 11.
+      expected: REJECTED_AFTER_COMMIT,
     },
     {
       name: "11 COMMIT witnessed, final ledger check not yet run",
@@ -617,7 +618,7 @@ export function defineDrill03(stores: StoreFactory): void {
   }
 
   /** States whose publication ends with a COMMIT decision the publisher never activates. */
-  const COMMITTED_UNACTIVATED = STATES.filter((state) => /^(08|09|11) /.test(state.name));
+  const COMMITTED_UNACTIVATED = STATES.filter((state) => /^(08|09|10|11) /.test(state.name));
 
   describe("Drill 3: concurrent WithdrawEdition at every publication state", () => {
     it.each(STATES.filter((state) => !COMMITTED_UNACTIVATED.includes(state)))("$name", async (state) => {
@@ -657,10 +658,7 @@ export function defineDrill03(stores: StoreFactory): void {
     });
 
     for (const state of COMMITTED_UNACTIVATED) {
-      unresolved({
-        guarantee: `state ${state.name}: playback stays denied AND the lease is retained while the committed activation is outstanding`,
-        today: `state ${state.name}: the publisher releases the lease with the approval unconsumed and the pointer not activated`,
-        holds: async () => {
+      it(`state ${state.name}: playback stays denied AND the lease is retained while the committed activation is outstanding`, async () => {
           const { rig, approval, pub, fired } = await runState(state);
           const { world } = rig;
           expect(fired).toBe(1);
@@ -679,51 +677,19 @@ export function defineDrill03(stores: StoreFactory): void {
           expect(world.primary.consumedApprovals.has(approval.approval_id)).toBe(true);
           await assertWithdrawalWins(world, pub, state.name);
           await assertRetryRefused(world);
-        },
-        observed: async () => {
-          const { rig, approval, pub, fired } = await runState(state);
-          const { world } = rig;
-          expect(fired).toBe(1);
-          expect(errorName(pub)).toBe(state.expected.error);
-          expect((pub as { error: Error }).error.message).toContain("withdrawn concurrently during COMMIT");
-          expect((await readLog(world.logA)).map((e) => e.kind)).toEqual(state.expected.log);
-          expect((await witnessedCommit(world)).reason).toBe("witnessed");
-          expect(world.primary.pointers.has(EDITION)).toBe(false);
-          expect(world.primary.consumedApprovals.has(approval.approval_id)).toBe(false);
-          expect(await leaseOf(world)).toBeNull();
-          expect(world.vercel.productionDeploymentId).toBe("dpl-B");
-          expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
-          await expect(takeover(world)).rejects.toThrow("No active external shell lease found to recover");
-          await assertWithdrawalWins(world, pub, state.name);
-          await assertRetryRefused(world);
-        },
-      });
+        });
     }
 
-    it("states 06 and 10: the frozen publisher is resolved by takeover without ever exposing the edition", async () => {
-      const proposeRun = await runState(STATES[5]!);
-      expect(await takeover(proposeRun.rig.world)).toMatchObject({ status: "rolled_back", newEpoch: 2 });
-      expect((await readDecisions(proposeRun.rig.world.logA)).get(OP)!.record).toMatchObject({ decision: "ABORT", ref_seq: 1 });
-      expect(proposeRun.rig.world.vercel.productionDeploymentId).toBe("dpl-A");
-      expect(await playable(proposeRun.rig.world)).toBe(false);
-
-      const commitRun = await runState(STATES[9]!);
-      const { world } = commitRun.rig;
-      // The COMMIT is irrevocable; the takeover must not abort it, and waits for the primary.
-      expect(await takeover(world)).toEqual({ status: "blocked_pending_primary_activation", opId: OP, drivenCommits: [] });
-      expect(await playable(world)).toBe(false);
-      expect(await activationOutstanding(world)).toBe(true);
-      await assertLeaseRetainedWhileOutstanding(world, "state 10 blocked takeover");
-      await driveActivation(world);
-      expect(await playable(world)).toBe(false);
-      expect(await takeover(world)).toMatchObject({ status: "rolled_back", newEpoch: 2 });
+    it("state 06: the publisher aborts and releases by itself, without ever exposing the edition", async () => {
+      const { rig } = await runState(STATES[5]!);
+      const { world } = rig;
+      expect(await leaseOf(world)).toBeNull();
+      expect((await readDecisions(world.logA)).get(OP)!.record).toMatchObject({ decision: "ABORT", ref_seq: 1 });
       expect(world.vercel.productionDeploymentId).toBe("dpl-A");
+      expect(await playable(world)).toBe(false);
       const audit = (await auditLedger(world.logA, (await world.witness.peekHead())));
-      expect(audit).toMatchObject({ commits: 1, aborts: 0 });
+      expect(audit).toMatchObject({ commits: 0, aborts: 1 });
       expect(auditViolations(audit)).toEqual([]);
-      const state = await world.newLedger().reconstruct();
-      expect(resolvePlay(state, { editionId: EDITION })).toEqual({ allowed: false, reason: "withdrawn_edition" });
-      expect(world.primary.withdrawnEditions.has(EDITION)).toBe(true);
     });
 
     it("records the state matrix", async () => {
@@ -912,16 +878,18 @@ export function defineDrill03(stores: StoreFactory): void {
 
         const log = (await readLog(world.logA));
         const restrictions = log.filter((e) => e.kind === "RESTRICT");
-        expect(restrictions, label).toHaveLength(N);
-        expect(restrictions.map((e) => e.seq), label).toEqual(Array.from({ length: N }, (_, i) => i + 3));
+        // One op_id is one restriction however many callers send it.
+        const expected = sameOpId ? 1 : N;
+        expect(restrictions, label).toHaveLength(expected);
+        expect(restrictions.map((e) => e.seq), label).toEqual(Array.from({ length: expected }, (_, i) => i + 3));
         const audit = (await auditLedger(world.logA, (await world.witness.peekHead())));
         expect(auditViolations(audit), label).toEqual([]);
         // Whatever order the witness commits raced in, the head ends on the last entry and never regressed.
         expect((await world.witness.peekHead())?.seq, label).toBe(log.length);
         const seqs = world.witness.history.map((h) => h.seq);
         expect([...seqs].sort((a, b) => a - b), label).toEqual(seqs);
-        const witnessed = results.filter((r) => r.ok && r.value.witnessed).length;
-        expect(witnessed + world.witness.regressionsRejected, label).toBe(N);
+        // Every caller is told its restriction is witnessed, including the overtaken ones.
+        expect(results.filter((r) => r.ok && r.value.witnessed), label).toHaveLength(N);
 
         const state = await world.newLedger().reconstruct();
         expect(resolvePlay(state, { editionId: EDITION }), label).toEqual({ allowed: false, reason: "withdrawn_edition" });
