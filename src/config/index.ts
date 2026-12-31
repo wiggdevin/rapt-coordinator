@@ -17,7 +17,10 @@ export type StorageEnvironment = Partial<Record<RequiredVariable | "RAPT_STORE_P
 
 function checkpointKeys(env: StorageEnvironment): CheckpointKeys | undefined {
   const { WAL_CHECKPOINT_LEDGER_ID: ledgerId, WAL_CHECKPOINT_PUBLIC_KEY_PEM: pub, WAL_CHECKPOINT_PRIVATE_KEY_PEM: priv } = env;
-  if (ledgerId === undefined && pub === undefined && priv === undefined) return;
+  if (ledgerId === undefined && pub === undefined && priv === undefined && env.RAPT_ENVIRONMENT === "local") return;
+  if (!ledgerId?.trim() && !pub?.trim()) {
+    throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_LEDGER_ID and WAL_CHECKPOINT_PUBLIC_KEY_PEM");
+  }
   if (!ledgerId?.trim()) throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_LEDGER_ID");
   if (!pub?.trim()) throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_PUBLIC_KEY_PEM");
   let publicKey;
@@ -63,12 +66,12 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
   }
   for (const name of requiredStorageVariables) required(name);
   const environment = required("RAPT_ENVIRONMENT");
-  if (environment !== "staging" && environment !== "production") throw new RecoveryFailClosedError("Invalid RAPT_ENVIRONMENT");
+  if (environment !== "local" && environment !== "staging" && environment !== "production") throw new RecoveryFailClosedError("Invalid RAPT_ENVIRONMENT");
   for (const name of ["R2_BUCKET_WAL", "WITNESS_B_BUCKET"] as const) {
     const parts = required(name).toLowerCase().split(/[._-]/);
-    const mixed = environment === "staging"
-      ? /prod|prd|live/.exec(parts.join("."))?.[0]
-      : parts.includes("staging") && "staging";
+    const mixed = (environment !== "production" && /prod|prd|live/.exec(parts.join("."))?.[0]) ||
+      (environment !== "staging" && parts.includes("staging") && "staging") ||
+      (environment !== "local" && parts.includes("local") && "local");
     if (!parts.includes(environment) || mixed) {
       throw new RecoveryFailClosedError(`Environment mismatch for ${name}${mixed ? " contains " + mixed : ""}`);
     }

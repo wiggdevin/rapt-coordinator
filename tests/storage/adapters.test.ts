@@ -124,3 +124,20 @@ describe("R2", () => {
     expect(fake.requests.filter((r) => r.method === "GET")).toHaveLength(4);
   });
 });
+
+it.each(["staging", "production"])("requires signed %s recovery and reports only setting names", environment => {
+  const env = { ...testEnv(), RAPT_ENVIRONMENT: environment, R2_BUCKET_WAL: "log-" + environment,
+    WITNESS_B_BUCKET: "history-" + environment, WAL_CHECKPOINT_LEDGER_ID: undefined, WAL_CHECKPOINT_PUBLIC_KEY_PEM: undefined };
+  expect(() => createStoresFromEnv(env)).toThrow(/^Missing WAL_CHECKPOINT_LEDGER_ID and WAL_CHECKPOINT_PUBLIC_KEY_PEM$/);
+  expect(() => readStorageConfig({ ...env, WAL_CHECKPOINT_LEDGER_ID: "fixture" }))
+    .toThrow(/^Missing WAL_CHECKPOINT_PUBLIC_KEY_PEM$/);
+});
+
+it("permits unsigned recovery only for an explicitly local namespace", () => {
+  const env = { ...testEnv(), RAPT_ENVIRONMENT: "local", R2_BUCKET_WAL: "log-local", WITNESS_B_BUCKET: "history-local",
+    WAL_CHECKPOINT_LEDGER_ID: undefined, WAL_CHECKPOINT_PUBLIC_KEY_PEM: undefined };
+  expect(createStoresFromEnv(env).checkpoints).toBeUndefined();
+  expect(() => readStorageConfig({ ...env, R2_BUCKET_WAL: "log-local-staging" })).toThrow(/mismatch/);
+  expect(() => readStorageConfig({ ...env, WITNESS_B_BUCKET: "history-production-local" })).toThrow(/mismatch/);
+  expect(() => readStorageConfig({ ...env, WAL_CHECKPOINT_LEDGER_ID: "partial" })).toThrow(/PUBLIC_KEY_PEM/);
+});

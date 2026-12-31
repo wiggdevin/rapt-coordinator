@@ -1,6 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createStoresFromEnv, type StorageEnvironment } from "../../src/config/index.js";
 import { sha256Hex } from "../../src/ledger/wal.js";
+
+const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }).toString();
 
 export function testEnv() {
   return {
@@ -8,6 +10,7 @@ export function testEnv() {
     WITNESS_B_ENDPOINT: "https://witness.invalid", WITNESS_B_REGION: "test",
     R2_ACCESS_KEY_ID: "fixture", R2_SECRET_ACCESS_KEY: "fixture",
     WITNESS_B_ACCESS_KEY_ID: "fixture", WITNESS_B_SECRET_ACCESS_KEY: "fixture",
+    WAL_CHECKPOINT_LEDGER_ID: "test", WAL_CHECKPOINT_PUBLIC_KEY_PEM: publicKey,
     WAL_AES_GCM_KEY_HEX: randomBytes(32).toString("hex"),
   } satisfies StorageEnvironment;
 }
