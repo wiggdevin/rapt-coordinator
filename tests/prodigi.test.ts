@@ -407,6 +407,14 @@ describe("Prodigi REST v4", () => {
     }
   });
 
+  it("rejects zero-width recipient text before trimming or omitting fields", async () => {
+    const { adapter, fetchImpl } = setup();
+    for (const patch of [{ name: "\u200b" }, { line1: "fi\u200cxture" }, { line2: "\u200d" },
+      { city: "fi\u2060xture" }, { email: "\ufeff" }, { phone: "\u200b" }])
+      await expect(adapter.quote({ ...job, recipient: { ...job.recipient, ...patch } })).rejects.toThrow("validation");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("validates ISO assignments, ZIP and control characters before trimming and omits blank email", async () => {
     const { adapter, fetchImpl } = setup();
     for (const patch of [{ postal_code: "ABC" }, { postal_code: "9021" }, { country_code: "UK" }, { country_code: "SU" },
@@ -579,9 +587,12 @@ describe("Prodigi REST v4", () => {
     expect(recipient.address.postalOrZipCode).toBe("ABC");
   });
 
-  it("rounds fractional Retry-After up and uses the default on negatives", async () => {
+  it("rounds fractional Retry-After up, caps large delays and defaults invalid values", async () => {
     const { adapter, fetchImpl } = setup();
-    for (const [value, retryAfterMs] of [["1.5", 2000], ["-1", undefined], ["Wed, 01 Jan 2020 00:00:00 GMT", 0]] as const) {
+    for (const [value, retryAfterMs] of [
+      ["1.2", 2000], ["1.5", 2000], ["-1", undefined], ["-0.5", undefined], ["1.5.2", undefined],
+      ["invalid", undefined], ["Wed, 01 Jan 2020 00:00:00 GMT", 0], ["9".repeat(400), 3600000],
+    ] as const) {
       fetchImpl.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": value } }));
       await expect(adapter.lookup("fixture")).rejects.toMatchObject({ status: 429, retryAfterMs });
     }

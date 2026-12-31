@@ -15,7 +15,7 @@ const states = new Set(("AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA M
 
 export function normalize(job: PrintJob) {
   const r = job.recipient;
-  if (Object.values(r).some(value => value && /[\p{Cc}\p{Bidi_Control}]/u.test(value)))
+  if (Object.values(r).some(value => value && /[\p{Cc}\p{Cf}]/u.test(value)))
     throw new PrintFailure("validation");
   const rawCountry = r.country_code.trim();
   if (!/^[A-Za-z]{2}$/.test(rawCountry)) throw new PrintFailure("validation");

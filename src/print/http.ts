@@ -32,9 +32,13 @@ export function failure(error: unknown, retryCount: number) {
 function retryDelay(value: string | null) {
   if (!value) return undefined;
   const input = value.trim();
-  if (input.startsWith("-")) return undefined;
-  const delay = /^\d+(?:\.\d+)?$/.test(input) ? Math.ceil(Number(input)) * 1000 : Date.parse(input) - Date.now();
-  return Number.isNaN(delay) ? undefined : Math.min(3600000, Math.max(0, delay));
+  if (/^\d+(?:\.\d+)?$/.test(input)) return Math.min(3600000, Math.ceil(Number(input)) * 1000);
+  // Date.parse alone accepts arbitrary numbers and dotted strings as local dates.
+  if (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(input))
+    return undefined;
+  const date = new Date(input);
+  if (date.toUTCString().slice(4) !== input.slice(4)) return undefined;
+  return Math.min(3600000, Math.max(0, date.getTime() - Date.now()));
 }
 
 export interface Transport {

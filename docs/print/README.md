@@ -138,8 +138,9 @@ The worker heartbeats every 15 seconds. The 30-second heartbeat timeout
 and job expiry are evaluated on supervisor passes.
 
 A 429 defers the recipient and other queued work for the same vendor for
-Retry-After (default 60 seconds, capped at one hour). It consumes no retry
-budget. A create with an unreadable success body retries as `uncertain_create`.
+Retry-After, capped at one hour. Fractional seconds round up and past
+HTTP dates give zero delay. Negative, missing or malformed values use 60
+seconds. A 429 consumes no retry budget. A create with an unreadable success body retries as `uncertain_create`.
 Both paths look up prior acceptance before another POST with the same key.
 Timeouts, network failures, 409 InProgress and 5xx back off with jitter from
 two seconds up to one hour. Twenty retries give a minimum nominal
