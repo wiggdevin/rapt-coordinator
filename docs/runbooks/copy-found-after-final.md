@@ -26,7 +26,7 @@ The Lead's rule for this case:
 **Today no protected operation does all of this**
 ([superseding the receipt](#superseding-the-receipt)). Checked on 2026-12-31
 against `rapt-private` `main` `0355e40`, PR 9 `b829cdf` (deletion fence), PR 4
-`e4ea318` (database rules), PR 5 `3eccc4e` (mailer) and PR 14 `ba1466b`
+`e4ea318` (database rules), PR 5 `3eccc4e` (mailer) and PR 14 `613b816`
 (corrected receipt email). **On this page every PR number is a `rapt-private`
 pull request.** None of the four had merged when checked. PR 4 and PR 9 are
 being changed to meet this rule, so what this page says about them is how they
@@ -150,8 +150,12 @@ the owner decides.
 - Today `main` has no corrected receipt. Do not send one another way.
 - PR 14 adds a corrected receipt (confirm after merge). It is off. Turning
   `allowCorrectedReceipts` on is the owner's decision. Nothing sends it today.
-- With PR 14, every revision sent after a `FINAL` must carry `revision` and
-  `correctsRevision`. Check both before anything is sent.
+- With PR 14, every revision sent after a `FINAL` must carry `revision`,
+  `correctsRevision` and `correctionOpenedAt`, which is when the superseding
+  `PROVISIONAL` revision was recorded. Take them from the revision history,
+  never from the latest record alone. If the history is unclear, send nothing
+  and escalate. A corrected `FINAL` must be verified and finalized no earlier
+  than `correctionOpenedAt`.
 - The customer may already have been erased, so there may be no address
   (confirm after merge: PR 4).
 
@@ -167,7 +171,8 @@ the owner decides.
 - Counting a confirmation given before the copy was found, or marking a line
   `confirmed` or `not_applicable` without new proof.
 - Copying the found media anywhere.
-- Sending a revision that follows a `FINAL` one without `correctsRevision`.
+- Sending a revision that follows a `FINAL` one without `correctsRevision` and
+  `correctionOpenedAt`.
 - Writing to the customer without the owner's decision.
 
 ## Confirm recovery
