@@ -126,8 +126,9 @@ the requirement on that operation. All of these come before the call:
   first. For an absent decision on a `PROMOTE`, seal and verify the `ABORT`. A
   successful `ROLLBACK` recovered to the same target needs no new `ABORT` or
   epoch increment.
-- The ledger epoch is not above `intent.expected_epoch`. If it is, see
-  `Stale epoch` under [afterwards](#afterwards).
+- If the ledger epoch is above `intent.expected_epoch`, stop unless the
+  [compatibility retry](#compatibility-retry) below applies. For a publication
+  that failed with `Stale epoch`, see [afterwards](#afterwards).
 - The target passed [choose the target](#choose-the-target).
 - You know whether the primary database is up.
 
@@ -150,12 +151,23 @@ as a check of the whole ledger. A signed ledger still needs a full `audit()`.
 | --- | --- |
 | `status: "rolled_back"` | Done. [Confirm](#confirm-recovery). |
 | `status: "blocked_pending_primary_activation"` | A `COMMIT` exists and the primary has not confirmed it. Nothing was rolled back. The lease now carries the new holder and token. [Complete the COMMIT](stuck-shell-lease.md#a-commit-the-primary-has-not-activated). Then choose the target again from a new edition set. A rollback after that is a separate authorized run. |
-| `IncompatibleShellError` | The shell did not change and the lease is still held, so nothing can be published. Use a newer target with valid signed authorization, or obtain one. If none fits, keep frozen and escalate. A rollback never includes a withdrawal. |
+| `IncompatibleShellError` | The shell is unchanged and the lease is still held. The epoch may have risen and the holder may have changed. Read both again. Choose a newer compatible target with valid signed authorization and repeat all takeover checks. If the epoch is higher, follow [compatibility retry](#compatibility-retry). If no target fits, keep frozen and escalate. Never withdraw an edition to roll back. |
 | `did not settle` or `stale threshold` **before** the rollback was sent | The old request has not settled. That does not prove it was never sent. Keep the lease and escalate: [stuck shell lease](stuck-shell-lease.md). |
 | `COMMIT not confirmed for this pointer. Lease retained.` | The run stopped before any rollback. The `COMMIT`'s witness, approval or pointer could not be confirmed. Do not put it down to a withdrawal. If `pendingLogACommits` holds the `op_id`, Witness B must be restored and the `COMMIT` witnessed before another run. Otherwise it is an evidence failure: freeze and escalate. |
 | Another error, and `readLease()` shows the same `intent_id` as before the call | This run sent no rollback. Find the cause before another run. For `Stale epoch`, see [afterwards](#afterwards). |
 | Any error once `readLease()` shows the new `ROLLBACK` intent, for example `EPOCH_INCREMENT to N was NOT confirmed by Witness B ...`, repeated 409, `Vercel ROLLBACK rejected (status)`, or a settlement, network, token, storage, hook or pointer-revert error | **Do not run again on the error.** It does not say whether Vercel got the request. Read the lease again and query settlement for a [matching](stuck-shell-lease.md#what-a-protected-inspection-must-show) `rollback` to your target. The last request may still be the old `promote`. Succeeded, and production on the target: only the [release](stuck-shell-lease.md#manual-release-last-resort) is left. `failed` or `skipped`, and production unchanged: a new run is allowed. Pending, absent or disagreeing: keep the lease and escalate for human verification. |
 | `Vercel rollback did not succeed (outcome=failed ...)` or `skipped` | Vercel ran it and it failed. Confirm that production is unchanged and fix the cause before another run. |
+
+#### Compatibility retry
+
+A takeover can refuse a target with `IncompatibleShellError` after Witness B
+confirms the new epoch. Only for this refusal may a new takeover proceed above
+`intent.expected_epoch`. Verify that the higher epoch is the one witnessed
+for that takeover, the lease still holds the original intent with no dispatch
+journal, and the run stopped before reverting pointers or sending a rollback.
+Confirm production is unchanged. If any of this is uncertain, keep frozen and
+escalate. Repeat all [takeover checks](#lease-held-the-takeover) for the current
+holder and a newer compatible target with valid signed authorization.
 
 ### No lease held
 
@@ -179,9 +191,12 @@ console, CLI or API.
 - A takeover raises the ledger epoch. Issue new approvals. **Never publish with
   an older one.**
 - **If a publication fails with `Stale epoch`,** check which deployment is live
-  and do not run the takeover on its lease. Also do not run it when the ledger
-  epoch is above `intent.expected_epoch`. Keep production and publishing frozen
-  and escalate.
+  and do not run the takeover on its lease. Keep production and publishing
+  frozen and escalate.
+- If the ledger epoch is above `intent.expected_epoch`, keep frozen and
+  escalate unless the prior takeover qualifies for a
+  [compatibility retry](#compatibility-retry). This exception never applies
+  to a publication that failed with `Stale epoch`.
 - After a rollback, Vercel stops assigning production domains automatically until
   a deployment is promoted. The next publication promotes one.
 - If the takeover ran with the primary down, keep publishing and pointers

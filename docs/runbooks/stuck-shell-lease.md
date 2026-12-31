@@ -190,8 +190,9 @@ intent) stay held until the last step.
 
 Before reinstating a withdrawn edition, confirm that no shell lease is held
 and that the live shell meets or exceeds the edition's minimum shell version.
-After the rollback epoch is witnessed, check all active editions' minimum
-versions again before reverting pointers or changing the shell.
+In the same rollback call, the coordinator checks all active editions' minimum
+versions again after the epoch is witnessed and before it reverts pointers or
+changes the shell.
 
 A later publication needs a **new** `opId` and `intentId`. Never reuse an
 aborted `opId`.
