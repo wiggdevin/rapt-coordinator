@@ -1,0 +1,63 @@
+/** Only reads leave the process, and only reads are offered to a command. */
+import { createServer, type Server } from "node:http";
+import { describe, expect, it } from "vitest";
+import { guardTransport, readOnlyObjects, readOnlyWitness } from "../../src/cli/readonly.js";
+import { InMemoryObjectStore, sha256Hex } from "../../src/ledger/wal.js";
+import { InMemoryWitnessStore } from "../../src/ledger/witness.js";
+
+const listen = (server: Server) =>
+  new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => {
+    resolve((server.address() as { port: number }).port);
+  }));
+const stop = (server: Server) => new Promise<void>((resolve) => server.close(() => resolve()));
+
+describe("the transport", () => {
+  it("lets only GET through and counts the rest", async () => {
+    const sent: string[] = [];
+    const guard = guardTransport({ fetch: async (request) => (sent.push(request.method), new Response()) });
+    for (const method of ["GET", "PUT", "DELETE", "POST", "HEAD"]) {
+      await guard.runtime.fetch!(new Request("https://example.invalid/x", { method })).catch(() => {});
+    }
+    expect(sent).toEqual(["GET"]);
+    expect(guard.refused()).toBe(4);
+  });
+
+  it("serves a local store over plain HTTP and follows no redirect there", async () => {
+    let followed = 0;
+    const elsewhere = createServer((_request, response) => (followed++, response.end("{}")));
+    const other = await listen(elsewhere);
+    const server = createServer((_request, response) => {
+      response.writeHead(302, { location: `http://127.0.0.1:${other}/elsewhere` });
+      response.end();
+    });
+    const port = await listen(server);
+    try {
+      const guard = guardTransport({}, true);
+      await expect(guard.runtime.fetch!(new Request(`https://127.0.0.1:${port}/bucket/key`))).rejects.toThrow();
+      expect(followed).toBe(0);
+    } finally {
+      await stop(server);
+      await stop(elsewhere);
+    }
+  });
+});
+
+describe("the views a command gets", () => {
+  it("offer only the reads, and count every write even when the refusal is caught", async () => {
+    let attempts = 0;
+    const objects = readOnlyObjects(new InMemoryObjectStore(), () => attempts++);
+    const witness = readOnlyWitness(new InMemoryWitnessStore(), () => attempts++);
+    expect(Object.keys(objects).sort()).toEqual(["deleteIfMatch", "get", "list", "putIfAbsent", "putIfMatch"]);
+    expect(Object.keys(witness).sort()).toEqual(["commitBatch", "commitHead", "getHead", "getHistory"]);
+    const head = { seq: 1, epoch: 1, head_hash: sha256Hex("head"), updated_at: new Date(0).toISOString() };
+    for (const write of [
+      () => objects.putIfAbsent("k", "v"), () => objects.putIfMatch("k", "v", "e"),
+      () => objects.deleteIfMatch("k", "e"), () => witness.commitHead(head), () => witness.commitBatch!([head], []),
+    ]) {
+      await expect(write()).rejects.toThrow("read-only");
+    }
+    expect(attempts).toBe(5);
+    expect(await objects.list("")).toEqual([]);
+    expect(await witness.getHead()).toBeNull();
+  });
+});

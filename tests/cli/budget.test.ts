@@ -1,0 +1,197 @@
+/** What one run may read, when it is cut off, and that nothing is still going once it has been closed. */
+import { setTimeout as delay } from "node:timers/promises";
+import { describe, expect, it } from "vitest";
+import { budgeted, LIMITS, type Limits } from "../../src/cli/budget.js";
+import type { StorageRuntime } from "../../src/storage/index.js";
+
+type Fetch = NonNullable<StorageRuntime["fetch"]>;
+
+const ask = (query = "") => new Request(`https://example.invalid/bucket/key${query}`);
+const REACHED = "Read budget reached";
+
+function budget(fetch: Fetch, limits: Partial<Limits> = {}, runtime: StorageRuntime = {}, grace?: number) {
+  return budgeted({ ...runtime, fetch }, { ...LIMITS, ...limits }, grace);
+}
+
+/** A body that is never finished. `cancelled` counts the cancellations that have ended. */
+function hanging(cancelTakes = 0) {
+  const seen = { cancelled: 0 };
+  const response = () => new Response(new ReadableStream({
+    async cancel() {
+      await delay(cancelTakes);
+      seen.cancelled++;
+    },
+  }));
+  return { seen, response };
+}
+
+/** A request that stays open until it is cut off, and then takes a while to settle. */
+function slowToStop(takes: number) {
+  const seen = { asked: 0, settled: 0 };
+  const fetch: Fetch = (request) => new Promise((_resolve, reject) => {
+    seen.asked++;
+    request.signal.addEventListener("abort", () => setTimeout(() => {
+      seen.settled++;
+      reject(request.signal.reason);
+    }, takes));
+  });
+  return { seen, fetch };
+}
+
+describe("the limits", () => {
+  it("stops at the request limit and sends nothing more", async () => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, new Response("{}")), { requests: 2 });
+    for (let i = 0; i < 2; i++) await (await reads.runtime.fetch(ask())).text();
+    expect(reads.spent()).toBeNull();
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    expect(sent).toBe(2);
+    expect(reads.spent()).toBe("requests");
+    await reads.close();
+  });
+
+  it.each(["?list-type=2", "?versions="])("counts a listing page: %s", async (query) => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, new Response("{}")), { pages: 1 });
+    await (await reads.runtime.fetch(ask(query))).text();
+    await (await reads.runtime.fetch(ask())).text();
+    await expect(reads.runtime.fetch(ask(query))).rejects.toThrow(REACHED);
+    expect(sent).toBe(2);
+    expect(reads.spent()).toBe("pages");
+    await reads.close();
+  });
+
+  it("counts response bytes across requests", async () => {
+    const reads = budget(async () => new Response("12345678"), { bytes: 12 });
+    expect(await (await reads.runtime.fetch(ask())).text()).toBe("12345678");
+    await expect((await reads.runtime.fetch(ask())).text()).rejects.toThrow(REACHED);
+    expect(reads.spent()).toBe("bytes");
+    expect(await reads.close()).toBe(true);
+  });
+
+  it("keeps a request in flight until its body has been read", async () => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, new Response("{}")), { concurrent: 2 });
+    const first = await reads.runtime.fetch(ask());
+    await reads.runtime.fetch(ask());
+    const third = reads.runtime.fetch(ask());
+    await delay(20);
+    expect(sent).toBe(2);
+    await first.text();
+    await third;
+    expect(sent).toBe(3);
+    await reads.close();
+  });
+
+  it("refuses a request that is waiting for a place when the run is closed", async () => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, new Response("{}")), { concurrent: 1 });
+    await reads.runtime.fetch(ask());
+    const second = expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    await reads.close();
+    await second;
+    expect(sent).toBe(1);
+  });
+});
+
+describe("the deadline", () => {
+  it("cuts off a request that never settles", async () => {
+    const reads = budget(() => new Promise(() => {}), { milliseconds: 30 }, {}, 30);
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    expect(reads.spent()).toBe("time");
+    expect(await reads.close()).toBe(false);
+  });
+
+  it("cuts off a body that never ends", async () => {
+    const { seen, response } = hanging();
+    const reads = budget(async () => response(), { milliseconds: 30 });
+    await expect((await reads.runtime.fetch(ask())).text()).rejects.toThrow();
+    expect(await reads.close()).toBe(true);
+    expect(seen.cancelled).toBe(1);
+  });
+
+  it("drops the body of an answer that arrives past it", async () => {
+    let time = 0;
+    const { seen, response } = hanging(20);
+    const reads = budget(async () => {
+      time = 10_000;
+      return response();
+    }, { milliseconds: 5_000 }, { now: () => new Date(time) });
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    await reads.close();
+    expect(seen.cancelled).toBe(1);
+  });
+
+  it("is noticed after the last request", async () => {
+    let time = 0;
+    const reads = budget(async () => new Response("{}"), { milliseconds: 5_000 }, { now: () => new Date(time) });
+    await (await reads.runtime.fetch(ask())).text();
+    expect(reads.spent()).toBeNull();
+    time = 5_001;
+    expect(reads.spent()).toBe("time");
+    await reads.close();
+  });
+
+  it("counts a wait, and refuses one that would end past it", async () => {
+    const waits: number[] = [];
+    const reads = budget(async () => new Response("{}"), { milliseconds: 5_000 }, {
+      now: () => new Date(0), sleep: async (ms) => void waits.push(ms),
+    });
+    await reads.sleep(10);
+    await reads.runtime.sleep(20);
+    await expect(reads.sleep(5_001)).rejects.toThrow(REACHED);
+    expect(waits).toEqual([10, 20]);
+    expect(reads.spent()).toBe("time");
+    await reads.close();
+  });
+});
+
+describe("closing", () => {
+  it("returns only when every request it cut off has settled", async () => {
+    const { seen, fetch } = slowToStop(30);
+    const reads = budget(fetch);
+    const both = Promise.allSettled([reads.runtime.fetch(ask()), reads.runtime.fetch(ask())]);
+    await delay(10);
+    expect(seen).toEqual({ asked: 2, settled: 0 });
+    expect(await reads.close()).toBe(true);
+    expect(seen.settled).toBe(2);
+    expect((await both).map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+  });
+
+  it("returns only when every body it dropped is cancelled", async () => {
+    const { seen, response } = hanging(30);
+    const reads = budget(async () => response());
+    await reads.runtime.fetch(ask());
+    await reads.runtime.fetch(ask());
+    expect(await reads.close()).toBe(true);
+    expect(seen.cancelled).toBe(2);
+  });
+
+  it("also cancels an answer that a fetch gives after it was cut off", async () => {
+    const { seen, response } = hanging(10);
+    const reads = budget(() => new Promise((resolve) => setTimeout(() => resolve(response()), 30)));
+    const dropped = expect(reads.runtime.fetch(ask())).rejects.toThrow();
+    await delay(5);
+    expect(await reads.close()).toBe(true);
+    expect(seen.cancelled).toBe(1);
+    await dropped;
+  });
+
+  it("says when something did not end in time", async () => {
+    const { response } = hanging(10_000);
+    const reads = budget(async () => response(), {}, {}, 30);
+    await reads.runtime.fetch(ask());
+    expect(await reads.close()).toBe(false);
+  });
+
+  it("ends a wait and lets nothing more be sent", async () => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, new Response("{}")));
+    const waited = expect(reads.sleep(60_000)).rejects.toThrow(REACHED);
+    await reads.close();
+    await waited;
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    expect(sent).toBe(0);
+  });
+});
