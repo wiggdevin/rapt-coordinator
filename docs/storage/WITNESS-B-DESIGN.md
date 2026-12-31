@@ -8,7 +8,7 @@ Both conditional PUT forms on B2 returned 501 without writing anything. Plain PU
 
 ## Ordering and retries
 
-- R2 path-style SigV4 requests use region `auto`. A decision is an immutable conditional create at `decisions/<op_id>.json`. Retries must match the decision and proposal or intent reference. A pending COMMIT also requires the same epoch. A valid pending ABORT resumes at its signed epoch. An opposite decision or conflicting reference fails with 412. An intent-based ABORT remains authoritative if a delayed proposal lands before the ABORT entry. A sequenced ABORT prevents later proposals. COMMIT requires a fresh inventory starting at or before the referenced PROPOSE, matching operation ID and witnessed entry hash. A new decision cannot use a stale epoch. Repair checks every referenced PROPOSE before appending any orphan and rechecks the raw mutex digest before sequencing it.
+- R2 path-style SigV4 requests use region `auto`. A decision is an immutable conditional create at `decisions/<op_id>.json`. Retries must match the decision and proposal or intent reference. A pending COMMIT also requires the same epoch. A valid pending ABORT resumes at its signed epoch. Within an epoch, reconciliation orders decisions by ascending proposal sequence, followed by intent-only decisions in operation ID order using plain string comparison. An opposite decision or conflicting reference fails with 412. An intent-based ABORT remains authoritative if a delayed proposal lands before the ABORT entry. A sequenced ABORT prevents later proposals. COMMIT requires a fresh inventory starting at or before the referenced PROPOSE, matching operation ID and witnessed entry hash. A new decision cannot use a stale epoch. Repair checks every referenced PROPOSE before appending any orphan and rechecks the raw mutex digest before sequencing it.
 - The conditional create at sequence N serializes independent writers. Before each attempt read B then A, verify the witness against the hash chain and look for the same operation and phase. Reuse an identical prior entry. After losing the create, repeat the check against the refreshed prefix before trying N+1. Concurrent randomized proposals may leave unreferenced encrypted blobs. They cannot both occupy sequences.
 - Each conditional PUT carries a fresh write ID in metadata. Retry an initial ConditionalRequestConflict once with the same ID and condition. A transport failure or unusable response ETag triggers a read-back even if the retry is rejected. Accept only the same ID and bytes with a strong ETag. Absence does not resolve an uncertain write. Retry the logical operation with its original identity. Lease writes also have a nonce in the body. A losing create with another writer's receipt is a conflict. An ambiguous release followed by a higher generation held or already released by another writer returns `{ status: "superseded", generation }`. A definitive stale condition still throws.
 - A shell lease is acquired with conditional creation or by replacing a released marker with the exact previous ETag and a higher generation. Reads hide markers. Release writes a fresh `released` marker with If-Match, including the generation and nonce. Stale holders cannot release a later incarnation. Shell takeover still requires the coordinator's settlement rules.
@@ -66,12 +66,12 @@ The fake S3 budget test uses 1,000-key pages at 2,500, 10,000 and 50,000 records
 
 | Fake S3 requests | 2,500 | 10,000 | 50,000 | Expected |
 | --- | ---: | ---: | ---: | ---: |
-| Warm or resumed proposal plus commit | 28 | 28 | 28 | 28 |
+| Warm or resumed proposal plus commit | 29 | 29 | 29 | 29 |
 | Idle reconciliation before checkpoint | 10 | 10 | 10 | 10 |
 | Cold recovery after one withdrawal | 19 | 19 | 21 | 18 + S |
 | Idle reconciliation after checkpoint | 13 | 13 | 15 | 12 + S |
-| Recovered instance proposes, reconstructs and commits | 42 | 42 | 44 | 41 + S |
-| New instance proposes | 42 | 42 | 44 | 41 + S |
+| Recovered instance proposes, reconstructs and commits | 43 | 43 | 45 | 42 + S |
+| New instance proposes | 43 | 43 | 45 | 42 + S |
 | Another instance reconstructs | 35 | 35 | 37 | 34 + S |
 | Commit after reconstruction | 16 | 16 | 16 | 16 |
 | Three takeover lookups | 10 | 10 | 10 | 10 |
@@ -80,7 +80,7 @@ The fake S3 budget test uses 1,000-key pages at 2,500, 10,000 and 50,000 records
 | Withdrawal during a paused audit | 9 | 9 | 9 | 9 |
 | Warm withdrawal during a B outage | 6 | 6 | 6 | 6 |
 
-Two extra segments account for the extra cold reads at 50,000. A cold recovery, warm `reconstruct()` or `reconcilePendingDecisions()` using a checkpoint downloads all its encrypted segments. With UUID identifiers and four withdrawals per intent ABORT, that is about 3.2 MB at 10,000 entries and 105 MB at 320,000. With only distinct `WITHDRAW_COPY` entries, 10,000 entries take 3.5 MB. Cost also depends on the suffix, pending markers, open proposals and pagination. Large snapshots require memory proportional to decoded state.
+A new proposal checks its decision name with one GET because an intent-only ABORT can precede every Log A entry for the operation. Two extra segments account for the extra cold reads at 50,000. A cold recovery, warm `reconstruct()` or `reconcilePendingDecisions()` using a checkpoint downloads all its encrypted segments. With UUID identifiers and four withdrawals per intent ABORT, that is about 3.2 MB at 10,000 entries and 105 MB at 320,000. With only distinct `WITHDRAW_COPY` entries, 10,000 entries take 3.5 MB. Cost also depends on the suffix, pending markers, open proposals and pagination. Large snapshots require memory proportional to decoded state.
 
 ### Repeated operations
 

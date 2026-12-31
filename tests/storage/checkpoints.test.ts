@@ -61,7 +61,7 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   await ledger.proposeGrant({ ...grant, payload: { copy_id: "1" } });
   await ledger.commitGrant({ op_id: "allow", epoch: 1, ref_seq: n + 1 });
   const warm = fake.requests.length;
-  expect(warm).toBe(28);
+  expect(warm).toBe(29);
   fake.requests.length = 0;
   await ledger.reconcilePendingDecisions(1);
   const beforeCheckpoint = fake.requests.length;
@@ -87,7 +87,7 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   await cold.proposeGrant({ ...grant, op_id: "after" });
   await cold.commitGrant({ op_id: "after", epoch: 1, ref_seq: n + 6 });
   const resumed = fake.requests.length;
-  expect(resumed).toBe(28);
+  expect(resumed).toBe(29);
   const measure = async (work: () => Promise<unknown>) => {
     fake.requests.length = 0;
     await work();
@@ -137,7 +137,7 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   const counts = { same, propose, recover, commit, lookup, abort, first, during, offline };
   console.info({ n, segments, warm, beforeCheckpoint, recovery, idle, resumed, ...counts });
   expect(counts).toEqual({
-    same: 41 + segments, propose: 41 + segments, recover: 34 + segments,
+    same: 42 + segments, propose: 42 + segments, recover: 34 + segments,
     commit: 16, lookup: 10, abort: 16, first: 49 + segments, during: 9, offline: 6,
   });
 }, 360000);
@@ -310,7 +310,7 @@ it("advances the warm overlap after signed recovery without losing operation ide
     const op_id = "grant-" + i;
     const { entry } = await warm.proposeGrant({ ...grant, op_id });
     await warm.commitGrant({ op_id, epoch: 1, ref_seq: entry.seq });
-    expect(fake.requests.length).toBe(28);
+    expect(fake.requests.length).toBe(29);
   }
   expect((await warm.proposeGrant({ ...grant, op_id: "grant-0" })).entry.seq).toBe(4);
   expect(await warm.reconstruct()).toEqual(await warm.audit());

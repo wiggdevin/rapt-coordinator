@@ -303,8 +303,8 @@ it.each(["superseded", "occupied_without_valid_proof"])("reports %s on an intent
   const { writer, fake } = await fixture(true);
   const intent = { op_id: "late", epoch: 1, ref_intent_id: "intent" };
   await writer.writeAtomicDecision({ ...intent, decision: "ABORT" });
+  await writer.proposeGrant({ ...grant, op_id: intent.op_id });
   await writer.recordRestriction(bump);
-  await writer.proposeGrant({ ...grant, epoch: 2, op_id: intent.op_id });
   if (reason !== "superseded") fake.r2.get(decisionKey(intent.op_id))!.body = "{}";
   expect(await writer.tryAbortGrant(intent)).toEqual({ sealed: false, reason, epoch: 2 });
 });
@@ -347,4 +347,45 @@ it.each(["sequenced mismatch", "newer proposal", "unwitnessed proposal"])("getDe
   events.length = 0;
   expect(await open().ledger.getDecisionOutcome(ref.op_id)).toEqual({ status: "invalid" });
   expect(events.filter(e => e.kind === "decision-proof")).toHaveLength(1);
+});
+
+it.each([1, 2])("refuses PROPOSE at epoch %i after an overtaken intent-only ABORT", async epoch => {
+  const { writer, open, fake, events } = await fixture(true);
+  const op_id = "overtaken";
+  await writer.writeAtomicDecision({ op_id, ref_intent_id: "intent", decision: "ABORT", epoch: 1 });
+  await writer.recordRestriction(bump);
+  for (const ledger of [writer, open(true).ledger]) {
+    events.length = fake.requests.length = 0;
+    await expect(ledger.proposeGrant({ ...grant, op_id, epoch })).rejects.toBeInstanceOf(SupersededByEpochError);
+    expect(events.filter(e => e.kind === "decision-proof")).toHaveLength(1);
+    expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
+  }
+});
+
+it("accepts an ordinary new operation after an epoch change with one decision read", async () => {
+  const { writer, fake } = await fixture(true);
+  await writer.recordRestriction(bump);
+  fake.requests.length = 0;
+  const { entry } = await writer.proposeGrant({ ...grant, epoch: 2, op_id: "fresh" });
+  expect(entry).toMatchObject({ kind: "PROPOSE", epoch: 2, op_id: "fresh" });
+  expect(fake.requests.filter(r => r.key === decisionKey("fresh"))).toHaveLength(1);
+});
+
+it("reconciles the same epoch by proposal sequence then operation ID in either listing order", async () => {
+  for (const reverse of [false, true]) {
+    const { writer, ref, open } = await fixture(false);
+    const { entry } = await writer.proposeGrant({ ...grant, op_id: "A" });
+    await writer.writeAtomicDecision({ ...ref, decision: "ABORT" });
+    await writer.writeAtomicDecision({ epoch: 1, decision: "ABORT", op_id: "A", ref_seq: entry.seq });
+    for (const op_id of ["a", "Z"]) {
+      await writer.writeAtomicDecision({ op_id, decision: "ABORT", epoch: 1, ref_intent_id: "i" });
+    }
+    const { ledger, logA } = open();
+    const list = logA.listObjects.bind(logA);
+    vi.spyOn(logA, "listObjects").mockImplementation(async (prefix, after) => {
+      const items = await list(prefix, after);
+      return reverse && prefix === "decisions/" ? items.reverse() : items;
+    });
+    expect((await ledger.reconcilePendingDecisions(1)).drivenAborts).toEqual([ref.op_id, "A", "Z", "a"]);
+  }
 });

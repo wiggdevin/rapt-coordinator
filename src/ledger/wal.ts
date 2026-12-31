@@ -754,7 +754,9 @@ export class TwoPhaseLedger {
     const initial = await this.withReports(async () => {
       const prefix = await this.preflight(params.op_id);
       const previous = [...(prefix.related ?? []), ...prefix.entries].find(e => e.kind === "PROPOSE" && e.op_id === params.op_id);
-      if (previous && previous.epoch < (prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0)) {
+      // An intent-only ABORT can occupy the decision name without a Log A entry.
+      const current = prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0;
+      if ((previous?.epoch ?? 0) < current) {
         const outcome = await this.getDecisionOutcome(params.op_id);
         if (outcome.status === "superseded") throw new SupersededByEpochError(outcome.epoch);
       }
@@ -916,7 +918,9 @@ export class TwoPhaseLedger {
       // through conditional appends without rediscovering a failed locator.
       let fullPrefix: Prefix | undefined = this.checkpoints && !initial.boundary ? initial : undefined;
       const ordered = [...initial.state.orphanedDecisions.values()].sort((a, b) =>
-        initial.decisionMap.get(a.op_id)!.epoch - initial.decisionMap.get(b.op_id)!.epoch);
+        initial.decisionMap.get(a.op_id)!.epoch - initial.decisionMap.get(b.op_id)!.epoch ||
+        (a.ref_seq ?? Infinity) - (b.ref_seq ?? Infinity) ||
+        (a.op_id < b.op_id ? -1 : a.op_id > b.op_id ? 1 : 0));
       for (const dec of ordered) {
         lock.check();
         const stored = await this.getDecision(dec.op_id);
