@@ -122,10 +122,11 @@ the requirement on that operation. All of these come before the call:
   If delivery cannot be established, keep the lease and escalate.
 - For a `COMMIT`,
   [complete it](stuck-shell-lease.md#a-commit-the-primary-has-not-activated)
-  first. With decision status `absent`
-  ([inspection](stuck-shell-lease.md#what-a-protected-inspection-must-show)),
-  seal the `ABORT` with `abortGrant` and read it back, sequenced and witnessed.
-  On `invalid` or `superseded`, keep the lease and escalate.
+  first. For an absent decision on a `PROMOTE`, seal and verify the `ABORT`. A
+  successful `ROLLBACK` recovered to the same target needs no new `ABORT` or
+  epoch increment. See
+  [inspection](stuck-shell-lease.md#what-a-protected-inspection-must-show). On
+  `invalid` or `superseded`, keep the lease and escalate.
 - The ledger epoch is not above `intent.expected_epoch`. If it is, see
   `Stale epoch` under [afterwards](#afterwards).
 - The target passed [choose the target](#choose-the-target).
