@@ -7,6 +7,8 @@ import { edgeStore, requests } from "./stores.js";
 
 type Row = { credential_hash: string; edition_id: string; bundle_sha256: string; withdrawn: boolean };
 
+export class EdgeCleanupFailure extends Error {}
+
 export async function verifyEdge(ledger: { epoch: number; seq: number }, rows: Row[]) {
   const base = new URL(process.env.EDGE_PUBLIC_BASE_URL!);
   assert(base.protocol === "https:" && !base.username && !base.password && !/[?#]/.test(base.href));
@@ -73,8 +75,11 @@ export async function verifyEdge(ledger: { epoch: number; seq: number }, rows: R
       }
       assert.equal(hash.digest("hex"), card.bundle_sha256);
     }
-    return { restored_restrictions_enforced: true, allowed_scan_resolves: true };
-  } finally {
-    await edge.clear();
+  } catch (cause) {
+    try { await edge.clear(); }
+    catch { throw new EdgeCleanupFailure("edge cleanup failed", { cause }); }
+    throw cause;
   }
+  await edge.clear();
+  return { restored_restrictions_enforced: true, allowed_scan_resolves: true };
 }
