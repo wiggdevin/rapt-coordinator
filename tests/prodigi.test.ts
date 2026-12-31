@@ -69,6 +69,27 @@ describe("Prodigi REST v4", () => {
     await expect(adapter.submit({ ...job, fulfillment_mode: "direct_gift_mail" }, key)).rejects.toThrow(/validation/);
   });
 
+  it("rejects invalid identifiers before requests, callback binding or claims", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(), callbackBinding = vi.fn(), claimCallback = vi.fn();
+    const adapter = new ProdigiFulfillmentAdapter({ apiKey: randomUUID(), webhookSecret: randomUUID(),
+      callbackBinding, claimCallback, fetchImpl });
+    for (const id of ["", "a/b", "a\\b", "a b", "a?b", "a#b", "a%2Fb", "a&b", "a\n", "a\0b", "x".repeat(121)]) {
+      await expect(adapter.submit({ ...job, client_order_id: id }, randomUUID(), ctx)).rejects.toThrow("validation");
+      await expect(adapter.submit(job, id, ctx)).rejects.toThrow("validation");
+      await expect(adapter.lookup(id)).rejects.toThrow("validation");
+      await expect(adapter.lookupByVendorId(id, job.client_order_id)).rejects.toThrow("validation");
+      await expect(adapter.lookupByVendorId(order.id, id)).rejects.toThrow("validation");
+      await expect(adapter.cancel(id)).rejects.toThrow("validation");
+      for (const patch of [{ id }, { merchantReference: id }]) {
+        const raw = JSON.stringify({ data: { order: { ...order, ...patch } } });
+        await expect(adapter.verifyWebhook(raw, "0".repeat(64))).rejects.toThrow("invalid_callback");
+      }
+    }
+    expect(callbackBinding).not.toHaveBeenCalled();
+    expect(claimCallback).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("looks up by either identifier, maps missing orders and rejects swapped references", async () => {
     const { adapter, fetchImpl } = setup();
     fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", orders: [order] }))
@@ -257,7 +278,9 @@ describe("Prodigi REST v4", () => {
     const event = await adapter.verifyWebhook(body, token);
     expect(event.shipments?.map(s => s.trackingUrl)).toEqual([undefined, undefined, "https://example.invalid/"]);
     expect(event.tracking_number).toBe("0");
+    expect(claimCallback).toHaveBeenCalledExactlyOnceWith(order.id);
     await expect(adapter.verifyWebhook(body, token)).rejects.toThrow(/callback_throttled/);
+    expect(claimCallback).toHaveBeenCalledTimes(2);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect((await adapter.lookupByVendorId(order.id, job.client_order_id))?.shipments).toEqual(event.shipments);
   });
@@ -596,8 +619,9 @@ describe("Prodigi REST v4", () => {
       expect((await adapter.submit(job, randomUUID(), ctx)).attention).toBeUndefined();
     }
     fetchImpl.mockResolvedValueOnce(json({ outcome: "ok", orders: [] }));
-    expect(await adapter.lookup("a&b")).toBeNull();
-    expect(fetchImpl.mock.lastCall?.[0]).toMatch(/merchantReferences=a%26b$/);
+    const ref = "A_1-" + "a".repeat(116);
+    expect(await adapter.lookup(ref)).toBeNull();
+    expect(new URL(String(fetchImpl.mock.lastCall?.[0])).search).toBe("?merchantReferences=" + ref);
     for (const patch of [{ orders: [order], hasMore: true }, { orders: [order, order] }]) {
       fetchImpl.mockResolvedValueOnce(json({ outcome: "ok", ...patch }));
       await expect(adapter.lookup(job.client_order_id)).rejects.toThrow("order_mismatch");

@@ -294,7 +294,7 @@ The HMAC binds vendor, client reference and generation. Resolve
 or null. Before submission, make the generation available with
 `vendorOrderId: null` so a valid early callback can authenticate and retry.
 Return null for unknown references, which always fail as `invalid_callback`.
-Reject mismatches before any vendor read. Inject
+Reject binding mismatches before any vendor read. Inject
 `claimCallback(id)` using the database gate above (one read per order
 per 30 seconds across replicas). Missing bindings or gates fail closed.
 Return a retryable response for `callback_pending` (binding not saved yet)
