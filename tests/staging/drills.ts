@@ -121,6 +121,7 @@ async function truncate() {
   assert(await cold.logA.get("audit/fence.json"));
   await assert.rejects(open(truncated).ledger.proposeGrant(grant), AuditFencedError);
   assert.deepEqual(await cold.logA.list("log/seq-"), []);
+  assert.deepEqual(await cold.logA.list("payloads/"), []);
   assert.equal(await cold.logA.get(decisionKey(grant.op_id)), null);
   return { witness_ahead: true, recovery_blocked: true, grant_blocked: true };
 }

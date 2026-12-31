@@ -23,6 +23,7 @@ const env = process.env;
 
 export function guard() {
   requireStaging(env, env.RAPT_LIVE_STAGING === "1" ? "" : "disabled");
+  assert(env.RUNNER_TEMP?.trim() && env.GITHUB_OUTPUT?.trim());
   assert.equal(env.SUITE, "all");
   assert.equal(env.GITHUB_REF, "refs/heads/main");
   assert.match(env.GITHUB_SHA!, /^[0-9a-f]{40}$/);

@@ -166,6 +166,7 @@ it("refuses proof when cleanup cannot remove versions", async () => {
   expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
 }, 30_000);
 it.each([
+  { RUNNER_TEMP: "" }, { GITHUB_OUTPUT: " " },
   { WITNESS_B_BUCKET: "" }, { SUITE: "chaos" },
   { VERCEL_PROJECT_ID: "prj_other" }, { VERCEL_TEAM_ID: "" },
   { RAPT_ENVIRONMENT: "production" }, { RAPT_STORE_PREFIX: "drills/123-1/" },

@@ -1,6 +1,7 @@
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, guard, removed, requests, started } from "./stores.js";
 import { drills, writer } from "./drills.js";
@@ -8,6 +9,7 @@ import { drills, writer } from "./drills.js";
 const env = process.env;
 const adapters = { logA: "r2", witnessB: "b2", vercel: "vercel" };
 async function run() {
+  const manifest = JSON.parse(readFileSync("docs/ops/provider-manifest.json", "utf8"));
   const dir = join(env.RUNNER_TEMP!, "provider-proofs");
   mkdirSync(dir);
   const proofs = [];
@@ -18,10 +20,12 @@ async function run() {
       const checks = await execute();
       const counts = Object.entries(requests).map(([key, value]) =>
         [key, value - before[key as keyof typeof requests]] as const).filter(([, count]) => count > 0);
+      const attempts = Object.fromEntries(counts);
+      for (const provider of manifest[drill].providers) assert(attempts[provider]! > 0);
       proofs.push({
         drill, run_id: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, commit_sha: env.GITHUB_SHA,
         adapters: Object.fromEntries(counts.map(([key]) => [key, adapters[key as keyof typeof adapters]])),
-        requests: Object.fromEntries(counts),
+        requests: attempts,
         checks, started_at, ended_at: new Date().toISOString(),
       });
     }
