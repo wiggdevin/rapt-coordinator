@@ -56,12 +56,13 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   await ledger.proposeGrant({ ...grant, payload: { copy_id: "1" } });
   await ledger.commitGrant({ op_id: "allow", epoch: 1, ref_seq: n + 1 });
   const warm = fake.requests.length;
-  expect(warm).toBeLessThanOrEqual(32);
+  expect(warm).toBe(28);
   fake.requests.length = 0;
   await ledger.reconcilePendingDecisions(1);
   const beforeCheckpoint = fake.requests.length;
-  expect(beforeCheckpoint).toBeLessThanOrEqual(20);
+  expect(beforeCheckpoint).toBe(10);
   await ledger.writeBaselineCheckpoint(1, "baseline");
+  const segments = ((await ledger.getProposalPayload("baseline"))!.chunks as string[]).length;
   await ledger.recordRestriction(restrict);
   fake.requests.length = 0;
   const cold = open({ ...checkpoints, privateKey: undefined }).ledger;
@@ -71,17 +72,17 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   expect(state.withdrawnCopies.size).toBe(n * 4 / 5);
   expect(state.withdrawnCopies.has("1")).toBe(false);
   expect(state.withdrawnCopies.has("c")).toBe(true);
-  expect(recovery).toBeLessThanOrEqual(24);
+  expect(recovery).toBe(18 + segments);
   expect(fake.requests.some(r => r.key === "run/" + entryKey(1))).toBe(false);
   fake.requests.length = 0;
   await cold.reconcilePendingDecisions(1);
   const idle = fake.requests.length;
-  expect(idle).toBeLessThanOrEqual(20);
+  expect(idle).toBe(12 + segments);
   fake.requests.length = 0;
   await cold.proposeGrant({ ...grant, op_id: "after" });
   await cold.commitGrant({ op_id: "after", epoch: 1, ref_seq: n + 6 });
   const resumed = fake.requests.length;
-  expect(resumed).toBeLessThanOrEqual(32);
+  expect(resumed).toBe(28);
   const measure = async (work: () => Promise<unknown>) => {
     fake.requests.length = 0;
     await work();
@@ -129,11 +130,11 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   fake.unavailable = true;
   const offline = await measure(() => concurrent.ledger.recordRestriction({ ...restrict, op_id: "offline" }));
   const counts = { same, propose, recover, commit, lookup, abort, first, during, offline };
-  console.info({ n, warm, beforeCheckpoint, recovery, idle, resumed, ...counts });
-  const limits = { same: 56, propose: 48, recover: 40, commit: 20, lookup: 16, abort: 20, first: 56, during: 12, offline: 8 };
-  for (const name of Object.keys(limits) as (keyof typeof limits)[]) {
-    expect.soft(counts[name], name).toBeLessThanOrEqual(limits[name]);
-  }
+  console.info({ n, segments, warm, beforeCheckpoint, recovery, idle, resumed, ...counts });
+  expect(counts).toEqual({
+    same: 42 + segments, propose: 41 + segments, recover: 34 + segments,
+    commit: 17, lookup: 13, abort: 17, first: 50 + segments, during: 9, offline: 6,
+  });
 }, 360000);
 
 it("preserves open proposals, withdrawal precedence and historical retries across a checkpoint", async () => {
@@ -302,7 +303,7 @@ it("advances the warm overlap after signed recovery without losing operation ide
     const op_id = "grant-" + i;
     const { entry } = await warm.proposeGrant({ ...grant, op_id });
     await warm.commitGrant({ op_id, epoch: 1, ref_seq: entry.seq });
-    expect(fake.requests.length).toBeLessThanOrEqual(32);
+    expect(fake.requests.length).toBe(28);
   }
   expect((await warm.proposeGrant({ ...grant, op_id: "grant-0" })).entry.seq).toBe(4);
   expect(await warm.reconstruct()).toEqual(await warm.audit());
@@ -438,9 +439,10 @@ it("bounds cold recovery with five abandoned checkpoint proposals", async () => 
   expect((await ledger.audit()).logASeq).toBe(6);
   await ledger.writeBaselineCheckpoint(1, "base");
   expect((await ledger.audit()).logASeq).toBe(13);
+  const segments = ((await ledger.getProposalPayload("base"))!.chunks as string[]).length;
   fake.requests.length = 0;
   expect((await open().ledger.reconstruct()).withdrawnCopies.has("c")).toBe(true);
-  expect(fake.requests.length).toBeLessThanOrEqual(24);
+  expect(fake.requests.length).toBe(19 + segments); // This fixture uses two-key pages.
 });
 
 it("excludes an inclusive version marker and its continuations", async () => {
@@ -946,4 +948,28 @@ it("refuses grants locally on a wrong payload key without fencing a sibling", as
   const { entry } = await sibling.proposeGrant(grant);
   expect((await sibling.commitGrant({ epoch: 1, op_id: grant.op_id, ref_seq: entry.seq })).witnessed).toBe(true);
   expect(fake.r2.has("run/audit/fence.json")).toBe(false);
+});
+
+it.each([31, 32, 64, 65])("checks the signed segment count and warning at %i", async count => {
+  const { logA, cipher, payload, proposal, resign, checkpoints, fake } = await signedFixture();
+  const events: CacheEvent[] = [];
+  const cp = new Checkpoints(logA, cipher, checkpoints,
+    (sequence, size) => events.push({ kind: "checkpoint-segments", sequence, size }));
+  // Repartition a small valid image to exercise the limits without allocating 128 MiB.
+  const context = (i: number) => ({ op_id: "base", epoch: 1, op_type: "CHECKPOINT_SEGMENT_" + i });
+  const original = fake.r2.get("run/checkpoint-segments/" + payload.chunks[0])!;
+  const bytes = Buffer.from(JSON.parse(cipher.decrypt(original.body, context(0))), "base64");
+  const chunks = Array.from({ length: count }, (_, i) => {
+    const part = bytes.subarray(Math.floor(i * bytes.length / count), Math.floor((i + 1) * bytes.length / count));
+    const body = cipher.encrypt(JSON.stringify(part.toString("base64")), context(i));
+    const hash = sha256Hex(body);
+    fake.r2.set("run/checkpoint-segments/" + hash, { body, etag: '"part"' });
+    return hash;
+  });
+  fake.requests.length = 0;
+  const loaded = cp.load(resign({ chunks }), proposal, 1);
+  if (count > 64) await expect(loaded).rejects.toThrow(/64 supported segments/);
+  else expect((await loaded).snapshot.checkpoint_seq).toBe(1);
+  expect(fake.requests).toHaveLength(count > 64 ? 0 : count);
+  expect(events).toEqual(count < 32 ? [] : [{ kind: "checkpoint-segments", sequence: 1, size: count }]);
 });

@@ -109,10 +109,16 @@ export function capture(snapshot: SerializedBaselineSnapshot, entries: LogAEntry
 
 export class Checkpoints {
   readonly #keys: CheckpointKeys;
-  constructor(private readonly log: ConditionalObjectStore, private readonly cipher: PayloadCipher, keys: CheckpointKeys) {
+  constructor(private readonly log: ConditionalObjectStore, private readonly cipher: PayloadCipher, keys: CheckpointKeys,
+    private readonly warnSegments?: (sequence: number, count: number) => void) {
     if (!keys.ledgerId.trim() || keys.publicKey.type !== "public" || keys.publicKey.asymmetricKeyType !== "ed25519" ||
         (keys.privateKey && (keys.privateKey.type !== "private" || keys.privateKey.asymmetricKeyType !== "ed25519"))) invalid();
     this.#keys = { ...keys };
+  }
+
+  private checkSegments(sequence: number, count: number) {
+    if (count >= 32) this.warnSegments?.(sequence, count);
+    if (count > 64) throw new RecoveryFailClosedError("Checkpoint exceeds 64 supported segments");
   }
 
   // Register before the irrevocable mutex. A crash between these writes
@@ -155,6 +161,7 @@ export class Checkpoints {
     const chunks: string[] = [];
     // Two base64 encodings (binary slice, then AES envelope) still fit below 4 MiB.
     const size = 2 * 1024 * 1024;
+    this.checkSegments(snapshot.checkpoint_seq, Math.ceil(data.length / size));
     for (let i = 0; i < data.length; i += size) {
       const body = this.cipher.encrypt(JSON.stringify(data.subarray(i, i + size).toString("base64")), chunkContext(op_id, epoch, chunks.length));
       if (Buffer.byteLength(body) > 4 * 1024 * 1024) invalid();
@@ -181,6 +188,7 @@ export class Checkpoints {
     if (fields.ledgerId !== this.#keys.ledgerId || op_id !== proposal.op_id || epoch !== proposal.epoch ||
         checkpoint_seq >= proposal.seq || checkpoint_seq > witnessedSeq ||
         !verify(null, Buffer.from(canonicalJson(fields)), this.#keys.publicKey, Buffer.from(signature, "base64"))) invalid();
+    this.checkSegments(checkpoint_seq, chunks.length);
     const parts = await mapReads(chunks, async (hash, index) => {
       const obj = await this.log.get(chunkKey(hash));
       if (!obj || Buffer.byteLength(obj.body) > 4 * 1024 * 1024 || sha256Hex(obj.body) !== hash) invalid();

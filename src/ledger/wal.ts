@@ -225,7 +225,7 @@ export class TwoPhaseLedger {
       this.checkpoints = new Checkpoints(logA, {
         encrypt: (value, context) => options.cipher.encrypt(value, context),
         decrypt: (value, context) => this.decryptVerified(value, context),
-      }, options.checkpoints);
+      }, options.checkpoints, (sequence, size) => this.reader.cache.report({ kind: "checkpoint-segments", sequence, size }));
     }
     this.reader = new LogReader(logA, witnessB, options.onCacheEvent, !!this.checkpoints);
   }
