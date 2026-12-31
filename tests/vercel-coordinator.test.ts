@@ -581,7 +581,7 @@ function publication() {
     rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
     activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
   });
-  return { fake, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+  return { fake, ledger, logA, provider, coord, primary, forward, recover, consumed: () => consumed };
 }
 
 it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
@@ -874,4 +874,112 @@ it("skips a late ABORT between the mutex and sequence reads", async () => {
   const repeated = vi.spyOn(ledger, "abortGrant");
   expect((await recover()).status).toBe("rolled_back");
   expect(repeated).not.toHaveBeenCalled();
+});
+
+describe("standalone emergency rollback", () => {
+  function emergency() {
+    const f = publication();
+    const verify = vi.fn(async () => true);
+    const now = new Date();
+    const open = () => new SerializedShellCoordinator("fixture", f.provider, f.logA, f.ledger, () => now, {
+      verifyEmergencyAuthorization: verify,
+    });
+    const params = {
+      holderId: "operator", tokenId: "operator-id", token: "tok-new", primary: f.primary,
+      rollbackTargetDeploymentId: "dpl-C", rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: true,
+      activeEditionMinShellVersions: [] as string[], pollIntervalMs: 0, retryBackoffMs: 0,
+      authorization: {
+        project_id: "fixture", source_deployment_id: "dpl-A", target_deployment_id: "dpl-C",
+        target_shell_version: "1.0.0", expected_epoch: 0, primary_available: true,
+        lease_generation: 1, nonce: "once", signature: "fixture-only",
+        expires_at: new Date(now.getTime() + 60_000).toISOString(),
+      },
+    };
+    return { ...f, params, verify, open, now, run: () => open().standaloneEmergencyRollback(params) };
+  }
+
+  it("consumes one signed generation and orders witnessed epoch, pointers and shell", async () => {
+    const f = emergency();
+    await expect(f.recover()).rejects.toThrow(/No active/);
+    const pointers = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback").mockImplementation(async epoch => {
+      const state = await f.ledger.reconstruct();
+      expect(state.epoch).toBe(epoch);
+      expect(state.witnessedSeq).toBe(state.logASeq);
+      expect(f.provider.rollbackCalls).toEqual([]);
+      const stored = (await f.logA.get(SHELL_LEASE_KEY))!.body;
+      expect(stored).not.toContain(f.params.authorization.signature);
+      expect(stored).not.toContain(f.params.token);
+    });
+    const results = await Promise.allSettled([f.run(), f.run()]);
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(pointers).toHaveBeenCalledWith(1);
+    expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+    expect(await f.coord.readLease()).toBeNull();
+    f.provider.productionDeploymentId = "dpl-A";
+    await expect(f.run()).rejects.toBeInstanceOf(PublicationRejectedError);
+  });
+
+  it.each(["denied", "unsigned", "project", "source", "target", "version", "expired", "epoch",
+    "incompatible", "pending", "primary", "generation"])("rejects %s before acquisition", async reason => {
+    const f = emergency();
+    const auth = f.params.authorization;
+    if (reason === "denied") f.verify.mockResolvedValue(false);
+    if (reason === "unsigned") auth.signature = "";
+    if (reason === "project") auth.project_id = "other";
+    if (reason === "source") auth.source_deployment_id = "other";
+    if (reason === "target") auth.target_deployment_id = "other";
+    if (reason === "version") auth.target_shell_version = "2.0.0";
+    if (reason === "expired") auth.expires_at = f.now.toISOString();
+    if (reason === "epoch") auth.expected_epoch = 5;
+    if (reason === "incompatible") f.params.activeEditionMinShellVersions = ["1.1.0"];
+    if (reason === "pending") f.provider.lastAliasRequest!.jobStatus = "pending";
+    if (reason === "primary") f.params.primaryDbRecovered = false;
+    if (reason === "generation") auth.lease_generation++;
+    await expect(f.run()).rejects.toThrow();
+    expect(await f.logA.get(SHELL_LEASE_KEY)).toBeNull();
+    expect(f.provider.rollbackCalls).toEqual([]);
+    expect((await f.ledger.reconstruct()).epoch).toBe(0);
+  });
+
+  it("requires an installed verifier and an adapter when the primary is up", async () => {
+    const f = emergency();
+    await expect(f.coord.standaloneEmergencyRollback(f.params)).rejects.toBeInstanceOf(PublicationRejectedError);
+    await expect(f.open().standaloneEmergencyRollback({ ...f.params, primary: undefined }))
+      .rejects.toBeInstanceOf(PublicationRejectedError);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it.each(["compatibility", "unconfirmed", "offline"])("checks the ledger for %s after publication", async reason => {
+    const f = emergency();
+    await f.forward(reason === "compatibility" ? "1.2.0" : "1.0.0");
+    Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: 1 });
+    if (reason === "unconfirmed") f.primary.isPointerActivatedAndApprovalConsumed = async () => false;
+    if (reason === "offline") f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
+    await expect(f.run()).rejects.toBeInstanceOf(reason === "compatibility" ? IncompatibleShellError : SettlementFreezeError);
+    expect(await f.coord.readLease()).toBeNull();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+
+  it.each(["baseline", "expiry"])("retains the lease on %s change after pointer reversion", async reason => {
+    const f = emergency();
+    f.primary.revertEditionPointersBeforeShellRollback = async () => {
+      if (reason === "baseline") f.provider.productionDeploymentId = "other";
+      else f.now.setTime(Date.parse(f.params.authorization.expires_at));
+    };
+    await expect(f.run()).rejects.toBeInstanceOf(reason === "baseline" ? SettlementFreezeError : PublicationRejectedError);
+    expect(await f.coord.readLease()).not.toBeNull();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+
+  it("keeps the lease and makes no POST if the epoch lacks a witness", async () => {
+    const f = emergency();
+    f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
+    const record = f.ledger.recordRestriction.bind(f.ledger);
+    vi.spyOn(f.ledger, "recordRestriction").mockImplementationOnce(async req => ({
+      ...await record(req), witnessed: false as const,
+    }));
+    await expect(f.run()).rejects.toThrow(/NOT confirmed/);
+    expect(await f.coord.readLease()).not.toBeNull();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
 });

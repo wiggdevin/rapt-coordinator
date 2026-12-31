@@ -1,3 +1,4 @@
+import { EmergencyRollbackAuthorizationSchema, type EmergencyRollbackAuthorization } from "./emergency.js";
 import {
   ApprovalEnvelope,
   ApprovalEnvelopeSchema,
@@ -8,7 +9,7 @@ import {
   VercelAliasRequestSchema,
 } from "../contract/jan-v1-contract.js";
 import { writeLease, releaseLease, releasedGeneration } from "../ledger/lease.js";
-import { ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
+import { canonicalJson, sha256Hex, ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
 
 export const SHELL_LEASE_KEY = "locks/shell-mutation.json";
 export const VERCEL_STALE_JOB_MS = 3 * 60 * 1000;
@@ -202,6 +203,24 @@ export interface PrimaryPublicationAdapter {
   revertEditionPointersBeforeShellRollback(newEpoch: number): Promise<void>;
 }
 
+type Recovery = {
+  newHolderId: string;
+  newTokenId: string;
+  newToken: string;
+  rollbackTargetDeploymentId: string;
+  rollbackTargetShellVersion: string;
+  primaryDbRecovered: boolean;
+  primaryPointerActivatedAndApprovalConsumed?: boolean;
+  primary?: PrimaryPublicationAdapter;
+  activeEditionMinShellVersions: string[];
+  pollIntervalMs?: number;
+  retryBackoffMs?: number;
+};
+
+interface CoordinatorOptions {
+  verifyEmergencyAuthorization?: (authorization: Readonly<EmergencyRollbackAuthorization>) => Promise<boolean>;
+}
+
 /**
  * Serialized Vercel Shell Promotion & Emergency Takeover Coordinator (Target Architecture v2.7).
  */
@@ -212,6 +231,7 @@ export class SerializedShellCoordinator {
     private readonly leaseStore: ConditionalObjectStore,
     private readonly ledger: TwoPhaseLedger,
     private readonly now: () => Date = () => new Date(),
+    private readonly options: CoordinatorOptions = {},
   ) {}
 
   async acquireLease(params: {
@@ -306,11 +326,13 @@ export class SerializedShellCoordinator {
     targetDeploymentId: string;
     token: string;
     maxRetries?: number;
+    checkAuthorization?: () => Promise<void>;
     retryBackoffMs?: number;
   }): Promise<void> {
     const maxRetries = params.maxRetries ?? 5;
     const retryBackoffMs = params.retryBackoffMs ?? 250;
     for (let i = 0; i < maxRetries; i++) {
+      await params.checkAuthorization?.();
       const res =
         params.action === "PROMOTE"
           ? await this.vercel.promote(this.projectId, params.targetDeploymentId, params.token)
@@ -537,19 +559,7 @@ export class SerializedShellCoordinator {
   /**
    * Global §2.2 + §2.4 Takeover & Primary-DB-Down Emergency Rollback Gate.
    */
-  async recoverOrEmergencyRollback(params: {
-    newHolderId: string;
-    newTokenId: string;
-    newToken: string;
-    rollbackTargetDeploymentId: string;
-    rollbackTargetShellVersion: string;
-    primaryDbRecovered: boolean;
-    primaryPointerActivatedAndApprovalConsumed?: boolean;
-    primary?: PrimaryPublicationAdapter;
-    activeEditionMinShellVersions: string[];
-    pollIntervalMs?: number;
-    retryBackoffMs?: number;
-  }): Promise<
+  async recoverOrEmergencyRollback(params: Recovery): Promise<
     | { status: "blocked_pending_primary_activation"; opId: string; drivenCommits: string[] }
     | { status: "rolled_back"; opId: string; newEpoch: number; productionDeploymentId: string }
   > {
@@ -667,9 +677,19 @@ export class SerializedShellCoordinator {
     };
     const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, etag);
 
+    return this.finishRollback(params, nextLease, updatedStored.etag, intent.op_id,
+      `epoch-inc-${newEpoch}-${intent.intent_id}`);
+  }
+
+  private async finishRollback(
+    params: Recovery, nextLease: ExternalShellLease, etag: string, opId: string, epochOpId: string,
+    checkAuthorization?: () => Promise<void>,
+  ) {
+    const rollbackIntent = nextLease.intent;
+    const newEpoch = rollbackIntent.expected_epoch;
     const epochRes = await this.ledger.recordRestriction({
       epoch: newEpoch,
-      op_id: `epoch-inc-${newEpoch}-${intent.intent_id}`,
+      op_id: epochOpId,
       op_type: "EPOCH_INCREMENT",
       payload: { new_epoch: newEpoch, reason: "emergency_rollback" },
     });
@@ -686,6 +706,7 @@ export class SerializedShellCoordinator {
 
     // Step 8: Execute Vercel Instant Rollback (POST /v1) with 409 backoff + positive settlement check
     await this.executeProviderMutationWith409Backoff({
+      checkAuthorization,
       action: "ROLLBACK",
       targetDeploymentId: params.rollbackTargetDeploymentId,
       token: params.newToken,
@@ -703,12 +724,86 @@ export class SerializedShellCoordinator {
     }
 
     // Step 9: Release external lease ONLY after proven positive settlement on target deployment
-    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, nextLease.lease_generation, updatedStored.etag);
+    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, nextLease.lease_generation, etag);
     return {
-      status: "rolled_back",
-      opId: intent.op_id,
+      status: "rolled_back" as const,
+      opId,
       newEpoch,
       productionDeploymentId: settled.productionDeploymentId,
     };
+  }
+
+  /** Separate from takeover. A signed authorization consumes exactly one lease generation. */
+  async standaloneEmergencyRollback(params: Omit<Recovery, "newHolderId" | "newTokenId" | "newToken"> & {
+    authorization: EmergencyRollbackAuthorization;
+    holderId: string;
+    tokenId: string;
+    token: string;
+  }) {
+    params = { ...params, activeEditionMinShellVersions: [...params.activeEditionMinShellVersions] };
+    const parsed = EmergencyRollbackAuthorizationSchema.safeParse(params.authorization);
+    if (!parsed.success) throw new PublicationRejectedError("Invalid emergency authorization");
+    const auth = Object.freeze(parsed.data);
+    const prior = await this.leaseStore.get(SHELL_LEASE_KEY);
+    const generation = prior ? releasedGeneration(prior.body) : 0;
+    if (generation === null) throw new PreconditionFailedError("Shell lease held");
+    if (auth.primary_available !== params.primaryDbRecovered || (params.primaryDbRecovered && !params.primary) ||
+        auth.project_id !== this.projectId || auth.lease_generation !== generation + 1 ||
+        auth.target_deployment_id !== params.rollbackTargetDeploymentId ||
+        auth.target_shell_version !== params.rollbackTargetShellVersion || !validShellVersion(auth.target_shell_version) ||
+        Date.parse(auth.expires_at) <= this.now().getTime() ||
+        (await this.options.verifyEmergencyAuthorization?.(auth)) !== true) {
+      throw new PublicationRejectedError("Missing, expired or mismatched emergency authorization");
+    }
+    const info = await this.vercel.getSettlementInfo(this.projectId, params.token);
+    const state = await this.ledger.reconstruct();
+    if (state.epoch !== auth.expected_epoch || state.logASeq !== state.witnessedSeq ||
+        state.orphanedDecisions.size || state.pendingLogACommits.size ||
+        info.productionDeploymentId !== auth.source_deployment_id ||
+        (info.lastAliasRequest && !["succeeded", "failed", "skipped"].includes(info.lastAliasRequest.jobStatus ?? ""))) {
+      throw new SettlementFreezeError("Emergency baseline is not confirmed");
+    }
+    for (const minimum of [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)]) {
+      if (compareSemver(auth.target_shell_version, minimum) < 0) {
+        throw new IncompatibleShellError(`Emergency rollback requires at least ${minimum}`);
+      }
+    }
+    for (const approval of state.consumedApprovals) {
+      if (!params.primaryDbRecovered || !await params.primary?.isPointerActivatedAndApprovalConsumed(approval)) {
+        throw new SettlementFreezeError("Primary activation unconfirmed");
+      }
+    }
+    const hash = sha256Hex(canonicalJson(auth));
+    const op = `emergency-${hash}`;
+    const acquired = this.now();
+    const lease = ExternalShellLeaseSchema.parse({
+      holder_id: params.holderId, token_id: params.tokenId === params.token ? "unlabelled" : params.tokenId,
+      lease_generation: auth.lease_generation, acquired_at: acquired.toISOString(),
+      expires_at: new Date(acquired.getTime() + 300_000).toISOString(),
+      intent: {
+        intent_id: op, op_id: op, action: "ROLLBACK", publication_rev: 0, expected_epoch: state.epoch + 1,
+        target_deployment_id: auth.target_deployment_id, prev_deployment_id: auth.source_deployment_id,
+        prev_last_alias_request: info.lastAliasRequest, started_at: acquired.toISOString(),
+      },
+    });
+    const checkAuthorization = async () => {
+      const current = await this.vercel.getSettlementInfo(this.projectId, params.token);
+      if (current.productionDeploymentId !== auth.source_deployment_id ||
+          canonicalJson(current.lastAliasRequest) !== canonicalJson(lease.intent.prev_last_alias_request)) {
+        throw new SettlementFreezeError("Emergency baseline changed");
+      }
+      if (Date.parse(auth.expires_at) <= this.now().getTime()) {
+        throw new PublicationRejectedError("Emergency authorization expired");
+      }
+    };
+    if (Date.parse(auth.expires_at) <= acquired.getTime()) {
+      throw new PublicationRejectedError("Emergency authorization expired");
+    }
+    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, lease, prior?.etag);
+    await checkAuthorization();
+    return this.finishRollback({
+      ...params, newHolderId: params.holderId, newTokenId: params.tokenId, newToken: params.token,
+      rollbackTargetDeploymentId: auth.target_deployment_id,
+    }, lease, stored.etag, op, `epoch-inc-${op}`, checkAuthorization);
   }
 }
