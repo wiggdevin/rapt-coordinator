@@ -1,6 +1,12 @@
 export class RecoveryFailClosedError extends Error {
   override name = "RecoveryFailClosedError";
 }
+/** Positive evidence of invalid durable records, distinct from a failed observation. */
+export class LedgerIntegrityError extends RecoveryFailClosedError {}
+export class WitnessRegressionError extends LedgerIntegrityError {}
+export class WitnessForkError extends LedgerIntegrityError {}
+export class WitnessReadError extends RecoveryFailClosedError {}
+
 export class StorageUnavailableError extends RecoveryFailClosedError {
   override name = "StorageUnavailableError";
   constructor(message?: string, readonly retryAfterMs = 0) { super(message); }
@@ -28,4 +34,17 @@ export function checkSize(body: string) {
 
 export class StorageAuthError extends RecoveryFailClosedError {
   override name = "StorageAuthError";
+}
+
+export class ConditionalRequestConflictError extends RecoveryFailClosedError {
+  override name = "ConditionalRequestConflictError";
+  readonly status = 409;
+  readonly retryable = true;
+}
+
+export class StorageResponseError extends RecoveryFailClosedError {
+  override name = "StorageResponseError";
+}
+export class UnsupportedConditionalError extends RecoveryFailClosedError {
+  override name = "UnsupportedConditionalError";
 }
