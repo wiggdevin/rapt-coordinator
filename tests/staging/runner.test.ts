@@ -193,7 +193,10 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
     shell.delay = 11;
     shell.staleReads = 2;
   }
-  if (initial === "b") shell.target = shell.served = "b";
+  if (initial === "b") {
+    shell.target = shell.served = "b";
+    shell.refusal = 401;
+  }
   const { stdout, stderr } = await run();
   expect(stderr).toBe("");
   const { requests, removed } = JSON.parse(stdout);
@@ -330,9 +333,11 @@ it.each(["AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKE
   verifyCleanup();
 }, 30_000);
 
-it.each(["GET", "POST"])("rejects an unrelated 403 for %s", async method => {
+it.each([[403, "GET"], [403, "POST"], [401, "POST"]] as const)("rejects an unrelated %i for %s", async (status, method) => {
+  shell.refusal = status;
   shell.missingInvalidToken = method;
-  await expect(run()).rejects.toMatchObject({ code: 1 });
+  await expect(run()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("drill-01-vercel-settlement") });
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
   expect(shell.refused).toContain(method);
   expect(shell.served).toBe("a");
   verifyCleanup();
