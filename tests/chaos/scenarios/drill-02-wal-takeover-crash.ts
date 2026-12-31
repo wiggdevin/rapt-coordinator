@@ -1026,7 +1026,7 @@ export function defineDrill02(stores: StoreFactory): void {
       let polls = 0;
       world.vercel.onPoll = () => {
         polls += 1;
-        if (polls === 2) world.vercel.revokeToken(TOKENS.takeover, 403);
+        if (polls === 4) world.vercel.revokeToken(TOKENS.takeover, 403);
       };
       await expect(takeover(world)).rejects.toBeInstanceOf(RevokedTokenError);
       world.vercel.onPoll = null;

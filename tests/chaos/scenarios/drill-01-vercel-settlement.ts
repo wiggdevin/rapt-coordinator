@@ -249,7 +249,7 @@ export function defineDrill01(stores: StoreFactory): void {
       await expect(done).resolves.toMatchObject({ status: forward ? "LIVE_VERIFIED" : "rolled_back" });
       expect(seen).toEqual(forward
         ? ["read@0", "promote@0", "promote@1000", "promote@2000", "read@2000", "read@2250", "read@2500"]
-        : ["read@0", "read@0", "rollback@0", "rollback@1000", "read@1000", "read@1250"]);
+        : ["read@0", "read@0", "read@0", "read@0", "rollback@0", "read@1000", "rollback@1000", "read@1000", "read@1250"]);
     });
     it("promotes on the fifth attempt after four conflicts", async () => {
       const w = world({ promoteStatuses: [409, 409, 409, 409, 202] });
@@ -452,7 +452,7 @@ export function defineDrill01(stores: StoreFactory): void {
     });
     it.each(codes)("denied rollback POST (%i) retains the epoch and takeover lease", async status => {
       const w = await stranded();
-      revokeAfter(w, 2, TOKENS.takeover, status);
+      revokeAfter(w, 4, TOKENS.takeover, status);
       await denied(takeover(w), status);
       expect(results(w, "rollback")).toEqual([`denied-${status}`]);
       expect(accepted(w).map(c => c.method)).toEqual(["promote"]);
