@@ -280,8 +280,8 @@ export class SerializedShellCoordinator {
     pollIntervalMs?: number;
   }): Promise<SettlementResult> {
     // The production pointer may lead the public alias by about three seconds.
-    const maxPolls = params.maxPolls ?? 21;
-    const pollIntervalMs = params.pollIntervalMs ?? 250;
+    const maxPolls = params.maxPolls ?? 60;
+    const pollIntervalMs = params.pollIntervalMs ?? 500;
     const expectedType = params.intent.action === "PROMOTE" ? "promote" : "rollback";
     const prevReqAt = params.intent.prev_last_alias_request?.requestedAt ?? 0;
     const startedMs = Date.parse(params.intent.started_at);
@@ -740,6 +740,10 @@ export class SerializedShellCoordinator {
 
     // Step 7: Rollback order = pointers first (when primary is up), then shell!
     if (params.primaryDbRecovered && params.primary) {
+      // This narrows the race. Ownership can still change between this read and the primary write.
+      if ((await this.readLease())?.etag !== updatedStored.etag) {
+        throw new SettlementFreezeError("Lease changed before pointer reversion");
+      }
       await params.primary.revertEditionPointersBeforeShellRollback(newEpoch);
     }
 

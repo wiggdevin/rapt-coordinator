@@ -157,9 +157,11 @@ describe("Vercel alias settlement", () => {
       : { code: "unprocessable_entity" };
     const fetch = vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(Response.json({ error }, { status }))
-      .mockResolvedValueOnce(Response.json({ error: { code: "conflict", message: "alias busy" } }, { status }));
+      .mockResolvedValueOnce(Response.json({ error: { code: "conflict", message: "alias busy" } }, { status }))
+      .mockResolvedValueOnce(Response.json({ error: { ...error, code: "other" } }, { status }));
     try {
       expect(await api[action]("fixture", "target", "fixture")).toEqual({ status, alreadyCurrent: true });
+      expect(await api[action]("fixture", "target", "fixture")).toEqual({ status });
       expect(await api[action]("fixture", "target", "fixture")).toEqual({ status });
     } finally {
       fetch.mockRestore();
@@ -172,7 +174,7 @@ describe("Vercel alias settlement", () => {
       const send = provider.promote.bind(provider);
       const propose = vi.spyOn(ledger, "proposeGrant");
       const promote = vi.spyOn(provider, "promote").mockImplementation(async (...args) => {
-        // The first answer was lost. The repeat sees the new target immediately.
+        // Apply the promotion once, then return the duplicate response to the coordinator.
         expect(await send(...args)).toEqual({ status: 201 });
         const reply = await send(...args);
         expect(reply).toEqual({ status: 409, alreadyCurrent: true });
@@ -237,6 +239,54 @@ describe("Vercel alias settlement", () => {
     provider.rollback409Count = 2;
     await expect(recover()).resolves.toMatchObject({ status: "rolled_back" });
     expect(provider.rollbackCalls).toHaveLength(3);
+  });
+
+  it.each(["PROMOTE", "ROLLBACK"] as const)("does not skip a required POST after a failed %s", async action => {
+    const { provider, coord } = await heldMutation(action);
+    provider.lastAliasRequest!.jobStatus = "failed";
+    provider.productionDeploymentId = "dpl-A";
+    provider.rollbackOutcome = "failed";
+    const target = action === "PROMOTE" ? "dpl-C" : "dpl-A";
+    await expect(coord.recoverOrEmergencyRollback({
+      newHolderId: "operator", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: target,
+      rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: false, activeEditionMinShellVersions: [],
+      pollIntervalMs: 0, retryBackoffMs: 0,
+    })).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(provider.rollbackCalls).toEqual([target]);
+    expect((await coord.readLease())?.lease.intent.action).toBe("ROLLBACK");
+  });
+
+  it("rejects a successful second confirmation even with the previous deployment live", async () => {
+    const { provider, coord, primary, recover } = await heldMutation("PROMOTE");
+    provider.lastAliasRequest!.jobStatus = "failed";
+    provider.productionDeploymentId = "dpl-A";
+    primary.revertEditionPointersBeforeShellRollback = async () => {
+      vi.spyOn(coord, "waitForPositiveSettlement").mockResolvedValueOnce({
+        settled: true, outcome: "succeeded", productionDeploymentId: "dpl-A",
+      });
+    };
+    await expect(recover(primary)).rejects.toThrow(/no longer confirmed/);
+    expect(await coord.readLease()).not.toBeNull();
+    expect(provider.rollbackCalls).toEqual([]);
+  });
+
+  it.each(["failed", "succeeded"] as const)("stops a stale holder before pointer reversion after %s", async outcome => {
+    const { provider, recover, logA, primary } = await heldMutation("PROMOTE");
+    provider.lastAliasRequest!.jobStatus = outcome;
+    if (outcome === "failed") provider.productionDeploymentId = "dpl-A";
+    const revert = vi.spyOn(primary, "revertEditionPointersBeforeShellRollback");
+    const write = logA.putIfMatch.bind(logA);
+    let writes = 0;
+    logA.putIfMatch = async (key, body, etag) => {
+      const stored = await write(key, body, etag);
+      if (key === SHELL_LEASE_KEY && ++writes === 2) {
+        await write(key, JSON.stringify({ ...JSON.parse(body), holder_id: "successor" }), stored.etag);
+      }
+      return stored;
+    };
+    await expect(recover(primary)).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(revert).not.toHaveBeenCalled();
+    expect(provider.rollbackCalls).toEqual([]);
   });
 
   it("retains the original lease if a failed promotion changes during pointer recovery", async () => {
@@ -735,7 +785,7 @@ function publication() {
     rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
     activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
   });
-  return { fake, witnessB, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+  return { fake, logA, witnessB, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
 }
 
 it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
