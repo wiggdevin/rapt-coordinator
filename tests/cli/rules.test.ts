@@ -8,7 +8,7 @@ import { readTarget } from "../../src/cli/settings.js";
 import { SHAPES } from "../../src/cli/shapes.js";
 import { entryKey } from "../../src/ledger/protocol.js";
 import {
-  decisionKey, sha256Hex, type ConditionalObjectStore, type WitnessStore,
+  decisionKey, sha256Hex, StorageUnavailableError, TwoPhaseLedger, type ConditionalObjectStore, type WitnessStore,
 } from "../../src/ledger/wal.js";
 import { runtime } from "../storage/fakes.js";
 import {
@@ -79,6 +79,65 @@ describe("a COMMIT seen once stays in the verdict", () => {
       expect(report.summary.join("\n")).toMatch(/COMMIT (is recorded|may be waiting)/);
       if (held) expect(report.data.original_operation).toMatchObject({ commit_recorded: true });
     });
+});
+
+/** The witness takes no write while publish-2's COMMIT is appended, so it is in the log and not witnessed. */
+async function unwitnessedCommit(w: World) {
+  const { logA, witnessB, cipher } = w.open();
+  const refuse = async () => {
+    throw new StorageUnavailableError("Witness B unreachable");
+  };
+  const silent: WitnessStore = {
+    getHead: () => witnessB.getHead(), getHistory: () => witnessB.getHistory(), commitHead: refuse, commitBatch: refuse,
+  };
+  const writer = new TwoPhaseLedger(logA, silent, { cipher, now: runtime.now });
+  await writer.commitGrant({ epoch: 1, op_id: "publish-2", ref_seq: 4 }).catch(() => {});
+  expect(w.fake.r2.has(entryKey(5))).toBe(true);
+}
+
+describe("a COMMIT read while a decision waits for its entry", () => {
+  /** An orphaned ABORT of another operation makes the walk list the log a second time. */
+  async function waiting() {
+    const w = await proposed();
+    await w.ledger.writeAtomicDecision({ op_id: "other", decision: "ABORT", ref_intent_id: "intent-1" });
+    return w;
+  }
+
+  it.each([["no lease", null], ["a takeover of that operation", takeover("rb-op-publish-2")]])(
+    "stays in the verdict when it is gone at the next look, with %s", async (_name, held) => {
+      const w = await waiting();
+      if (held) w.set(SHELL, held);
+      let waits = 0;
+      const sleep = async () => {
+        if (++waits === 1) await unwitnessedCommit(w);
+        if (waits !== 2) return;
+        w.fake.r2.delete(entryKey(5));
+        w.fake.r2.delete(decisionKey("publish-2"));
+      };
+      const report = await w.run("freeze explain", {}, { sleep });
+      expect(waits).toBeGreaterThan(1);
+      expect(codes(report)).toContain("log_entry_changed");
+      expect(report.data.verdict).toBe("ledger_fail_closed");
+      expect(report.data.next).toBeUndefined();
+      expect(report.summary.join("\n")).toMatch(/COMMIT (is recorded|may be waiting)/);
+    });
+
+  it.each(["first", "second"])("is still warned of when the %s listing of the log then fails", async (which) => {
+    const w = await proposed();
+    await commitMutex(w);
+    let listings = 0;
+    const logA = hooked(w, {
+      list: (prefix, keys) => {
+        if (prefix === "log/seq-" && ++listings === (which === "first" ? 1 : 2)) {
+          throw new StorageUnavailableError("S3 unavailable");
+        }
+        return keys;
+      },
+    });
+    const report = await w.run("freeze explain", {}, { logA });
+    expect(report.data.verdict).toBe("check_failed");
+    expect(report.summary.join("\n")).toContain("A COMMIT may be waiting");
+  });
 });
 
 describe("replay and freeze explain agree", () => {
@@ -534,7 +593,8 @@ describe("smaller rules", () => {
     let reads = 0;
     const logA = hooked(w, {
       get: (key) => {
-        if (key === RECONCILE && ++reads === 2) w.set(RECONCILE, JSON.stringify({ state: "released", generation: 4, nonce: "n" }));
+        if (key !== RECONCILE || ++reads !== 2) return;
+        w.set(RECONCILE, JSON.stringify({ state: "released", generation: 4, nonce: "n" }));
       },
     });
     const report = await w.run("freeze explain", {}, { logA });
@@ -569,6 +629,38 @@ describe("smaller rules", () => {
     const report = await w.run("ledger pending");
     expect(codes(report)).toContain("decision_invalid");
     expect(report.data.orphaned_decisions).toBeNull();
+  });
+
+  it("does not count a bundle as consistent when its proposal failed a check", async () => {
+    const w = await healthy();
+    await w.ledger.writeBaselineCheckpoint(1, "baseline-1");
+    const { witnessB } = w.open();
+    const other: WitnessStore = {
+      getHead: () => witnessB.getHead(),
+      commitHead: (head) => witnessB.commitHead(head),
+      getHistory: async () => (await witnessB.getHistory())
+        .map((head) => (head.seq === 4 ? { ...head, head_hash: sha256Hex("other") } : head)),
+    };
+    const report = await w.run("ledger checkpoint", {}, { witnessB: other });
+    expect(codes(report)).toContain("witness_mismatch");
+    expect(report.data).toMatchObject({ latest_baseline: null, baselines: null, bundles: { inconsistent: null } });
+  });
+
+  it("finds an entry 1 that is not text without walking the ledger", async () => {
+    const w = await healthy();
+    const { logA } = w.open();
+    const store: ConditionalObjectStore = {
+      get: async (key) => {
+        const stored = await logA.get(key);
+        return key === entryKey(1) && stored ? { ...stored, body: null as never } : stored;
+      },
+      list: (prefix) => logA.list(prefix),
+      putIfAbsent: (key, body) => logA.putIfAbsent(key, body),
+      putIfMatch: (key, body, etag) => logA.putIfMatch(key, body, etag),
+      deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
+    };
+    const report = await w.run("lease show", {}, { logA: store });
+    expect(report.findings.rows).toEqual([{ code: "log_invalid_entry", seq: 1 }]);
   });
 
   it("counts only marker objects", async () => {

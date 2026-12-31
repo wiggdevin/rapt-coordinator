@@ -44,8 +44,6 @@ export type Facts = Map<string, { code: string; seq?: number }>;
 
 export interface Seen {
   facts?: Facts;
-  /** Operations a COMMIT was seen for, as a decision object or a log entry. */
-  commits?: Set<string>;
 }
 
 export function witnessFacts(witness: WitnessHead[] | null, facts: Facts = new Map()) {
@@ -73,8 +71,8 @@ export function reportLost(before: Facts = new Map(), after: Facts = new Map(), 
  * everything replaces the first, except that a read that failed, damage that was
  * seen and anything seen then and gone now still stand: only work in progress can
  * go away. One that did not read everything cannot take back what the first one
- * found, and the lists of the first are then out of date. A COMMIT that either
- * look saw is kept. If the records still move, the result is not to be relied on.
+ * found, and the lists of the first are then out of date. If the records still
+ * move, the result is not to be relied on.
  */
 export async function steady<T extends { changed: boolean } & Seen>(
   stores: LedgerStores, out: Collector, check: (attempt: Collector) => Promise<T>,
@@ -92,7 +90,6 @@ export async function steady<T extends { changed: boolean } & Seen>(
     } catch (error) {
       record(second, error);
     }
-    const commits = new Set([...result.commits ?? [], ...again?.commits ?? []]);
     if (again && !second.unknowns.length) {
       if (again.changed) second.unknown("changed_during_check");
       const lost = reportLost(result.facts, again.facts, second);
@@ -102,11 +99,11 @@ export async function steady<T extends { changed: boolean } & Seen>(
       }
       kept = second;
       // With something gone, no list of the second look is the whole story.
-      return { ...again, commits, ...(lost && { complete: false, unwitnessedKnown: false }) };
+      return { ...again, ...(lost && { complete: false, unwitnessedKnown: false }) };
     }
     second.unknown("changed_during_check");
     first.add(second);
-    return { ...result, commits, complete: false, unwitnessedKnown: false };
+    return { ...result, complete: false, unwitnessedKnown: false };
   } finally {
     // Also when the check stops early: what it found stands.
     out.merge(kept);
@@ -145,6 +142,7 @@ export interface Walk {
   /** The highest sequence number that is believed, and so printed. */
   ceiling: number;
   facts: Facts;
+  /** Operations a COMMIT was read for, as a decision object or a log entry, by any look that shared the set. */
   commits: Set<string>;
   /** Whether the witness holds this sequence. Null when that could not be read. */
   witnessed(seq: number): boolean | null;
@@ -257,15 +255,19 @@ export async function readDecision(reads: Reads, opId: string) {
   return { found: true as const, decision: decision?.record.op_id === opId ? decision : undefined };
 }
 
-async function readDecisions(reads: Reads, logA: ConditionalObjectStore, out: Collector) {
+async function readDecisions(
+  reads: Reads, logA: ConditionalObjectStore, out: Collector, saw: (decision: Decision) => void,
+) {
   const decisions = new Map<string, Decision>();
   let invalid = 0;
   await mapReads(await logA.list("decisions/"), async (key) => {
     const stored = await reads.get(key);
     if (stored === undefined) return;
     const decision = stored ? parseDecision(stored) : undefined;
-    if (decision && decisionKey(decision.record.op_id) === key) decisions.set(decision.record.op_id, decision);
-    else invalid++;
+    if (decision && decisionKey(decision.record.op_id) === key) {
+      decisions.set(decision.record.op_id, decision);
+      saw(decision);
+    } else invalid++;
   });
   if (invalid) out.finding("decision_invalid", undefined, invalid);
   return { decisions, invalid };
@@ -286,15 +288,21 @@ function hasPayload(entry: LogAEntry) {
   return Boolean(entry.payload_blob_key?.startsWith("payloads/") && entry.payload_sha256 && entry.op_type);
 }
 
-export async function walkLedger(stores: LedgerStores, out: Collector, range: Range = {}): Promise<Walk> {
+/** `commits` gets each operation a COMMIT is read for, at once, so that a walk that fails keeps them. */
+export async function walkLedger(
+  stores: LedgerStores, out: Collector, range: Range = {}, commits = new Set<string>(),
+): Promise<Walk> {
   const { logA, witnessB, sleep } = stores;
   const full = range.from === undefined && range.to === undefined;
   const reads = new Reads(logA, out);
+  const sawEntry = ({ kind, op_id }: LogAEntry) => void (kind === "COMMIT" && commits.add(op_id));
+  const sawDecision = ({ record: { decision, op_id } }: Decision) =>
+    void (decision === "COMMIT" && commits.add(op_id));
   // Order matters. The witness first: Log A only moves forward, so a witness
   // longer than the listing is a real loss. Then decisions, then the log, so a
   // decision seen here was written before the log was listed.
   const witness = await readWitness(witnessB, out);
-  const { decisions, invalid } = full ? await readDecisions(reads, logA, out)
+  const { decisions, invalid } = full ? await readDecisions(reads, logA, out, sawDecision)
     : { decisions: new Map<string, Decision>(), invalid: 0 };
   const { sequences, stray, length, ceiling } = await listLog(logA, witness?.length ?? 0);
   if (stray) out.finding("log_stray_object", undefined, stray);
@@ -314,7 +322,9 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
     const stored = await mapReads(wanted, (seq) => reads.get(entryKey(seq), seq));
     wanted.forEach((seq, i) => {
       const entry = judgeRead(stored[i], seq, out);
-      if (entry) entries.set(seq, entry);
+      if (!entry) return;
+      entries.set(seq, entry);
+      sawEntry(entry);
     });
   };
   // Entry 1 is read for every range: it shows that this is a ledger's own beginning.
@@ -371,7 +381,10 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
   await mapReads(missing, async (id) => {
     const found = await readDecision(reads, id);
     if (!found) unread.add(id);
-    else if (found.found && found.decision) decisions.set(id, found.decision);
+    else if (found.found && found.decision) {
+      decisions.set(id, found.decision);
+      sawDecision(found.decision);
+    }
   });
 
   for (const entry of checked) {
@@ -400,6 +413,8 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
   // Every listed entry was usable and none is missing from the end.
   const intact = entries.size === length && !(witness && witness.length > length);
   const orphans: Decision[] = [];
+  /** Entries that arrived while a decision waited for its own. Seen like any other. */
+  const arrived: LogAEntry[] = [];
   if (full) {
     const proposed = new Set<string>();
     const decided = new Set<string>();
@@ -428,7 +443,10 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
       if (lost || again.length > length) changed = true;
       for (const seq of again.sequences.filter((s) => s > length)) {
         const entry = await readEntry(reads, seq, out);
-        if (entry && isDecision(entry)) candidates = candidates.filter((c) => c.record.op_id !== entry.op_id);
+        if (!entry) continue;
+        arrived.push(entry);
+        sawEntry(entry);
+        if (isDecision(entry)) candidates = candidates.filter((c) => c.record.op_id !== entry.op_id);
       }
       end = Math.max(length, again.length);
     }
@@ -471,15 +489,12 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
   else if (invalid) out.unchecked.add("orphaned decisions and open proposals, with a decision object unusable");
 
   const facts = witnessFacts(later ?? null, witnessFacts(witness));
-  const commits = new Set<string>();
-  for (const { seq, entry_hash, kind, op_id } of entries.values()) {
+  for (const { seq, entry_hash } of [...entries.values(), ...arrived]) {
     facts.set(JSON.stringify(["entry", seq, entry_hash]), { code: "log_entry_changed", seq });
-    if (kind === "COMMIT") commits.add(op_id);
   }
-  for (const { record: { op_id, decision, ref_seq }, hash } of decisions.values()) {
+  for (const { record: { op_id, ref_seq }, hash } of decisions.values()) {
     facts.set(JSON.stringify(["decision", op_id, hash]),
       { code: "decision_changed", ...(ref_seq !== undefined && ref_seq <= ceiling && { seq: ref_seq }) });
-    if (decision === "COMMIT") commits.add(op_id);
   }
 
   const complete = !reads.missed && !invalid && !lost && (!full || intact);

@@ -13,7 +13,10 @@ import { isDecision, NOT_DAMAGE, notReplayed, readDecision, steady, walkLedger, 
 export async function leaseShow(ctx: Context, _options: Options, out: Collector) {
   const locks = await readLocks(ctx.logA, out);
   // A wrong bucket or prefix would read as "no lease".
-  if ((await new Reads(ctx.logA, out).get(entryKey(1), 1)) === null) out.unknown("no_ledger");
+  const first = await new Reads(ctx.logA, out).get(entryKey(1), 1);
+  if (first === null) out.unknown("no_ledger");
+  // Something is there that is not text: no entry can be read from it.
+  else if (first?.body === null) out.finding("log_invalid_entry", 1);
   reportLocks(locks, ctx.now(), out);
   out.unchecked.add("the ledger (use ledger verify)");
   out.unchecked.add("whether the holder process is alive, and whether its token is revoked");
@@ -114,7 +117,9 @@ export function lineage(opId: string): { ids: string[]; broken: "empty" | "long"
 }
 
 /** What one operation's records say about its decision. Nothing is set aside because of its time. */
-async function decisionGate(ctx: Context, out: Collector, walk: Walk | undefined, opId: string) {
+async function decisionGate(
+  ctx: Context, out: Collector, walk: Walk | undefined, commits: ReadonlySet<string>, opId: string,
+) {
   // Read again after the walk: a decision can be sealed while it runs.
   const fresh = await readDecision(new Reads(ctx.logA, out), opId);
   const own = [...(walk?.entries.values() ?? [])].filter((entry) => entry.op_id === opId)
@@ -127,7 +132,7 @@ async function decisionGate(ctx: Context, out: Collector, walk: Walk | undefined
     object?.record.decision, walked?.record.decision, ...sequenced.map((entry) => entry.kind as DecisionValue),
   ].filter((value): value is DecisionValue => value !== undefined);
   /** A COMMIT that any look of the walk saw, whatever is there now. */
-  const seen = walk?.commits.has(opId) === true;
+  const seen = commits.has(opId);
   return {
     proposal_seq: own.find((entry) => entry.kind === "PROPOSE")?.seq ?? null,
     decision: (commit ?? sequenced[0])?.kind ?? null,
@@ -186,8 +191,10 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
   const before = await readLocks(ctx.logA, out);
   let walk: Walk | undefined;
   let replayed: Replayed | null = null;
+  /** Every COMMIT any look reads, also a look that does not finish. */
+  const commits = new Set<string>();
   try {
-    walk = await steady(ctx, out, (attempt) => walkLedger(ctx, attempt));
+    walk = await steady(ctx, out, (attempt) => walkLedger(ctx, attempt, {}, commits));
     if (options.replay) replayed = await replay(ctx, out, walk);
   } catch (error) {
     record(out, error);
@@ -204,7 +211,7 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
   // The operation the lease names and, for a takeover, each one it may have taken over.
   const line = shell.state === "held" ? lineage(shell.lease.intent.op_id) : null;
   const gates: Gate[] = [];
-  for (const id of line?.ids ?? []) gates.push(await decisionGate(ctx, out, walk, id));
+  for (const id of line?.ids ?? []) gates.push(await decisionGate(ctx, out, walk, commits, id));
   reportLocks({ shell, reconcile }, ctx.now(), out);
 
   return function conclude() {
@@ -223,7 +230,7 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
     // its way. It is reconciled before anything is rolled back.
     const settled = new Set([...walk?.entries.values() ?? []]
       .filter(({ kind, seq }) => kind === "COMMIT" && walk!.witnessed(seq) === true).map(({ op_id }) => op_id));
-    const waiting = Math.max([...walk?.commits ?? []].filter((id) => !settled.has(id)).length, replayed?.pending ?? 0);
+    const waiting = Math.max([...commits].filter((id) => !settled.has(id)).length, replayed?.pending ?? 0);
     const epoch = walk?.complete
       ? [...walk.entries.values()].reduce((max, entry) => Math.max(max, entry.epoch), 0) : null;
 

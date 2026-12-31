@@ -346,7 +346,7 @@ export async function checkpoint(ctx: Context, _options: Options, out: Collector
         inconsistent++;
         out.finding("checkpoint_bundle_mismatch", seq);
         // With its proposal unread, or a comparison of it failed, it was not shown to fit.
-      } else if (!proposal || disputed.has(seq)) uncompared++;
+      } else if (!proposal || disputed.has(seq) || disputed.has(proposal.seq)) uncompared++;
     } else uncompared++;
   }
   if (invalid) out.finding("checkpoint_bundle_invalid", undefined, invalid);
