@@ -230,14 +230,14 @@ describe("generation-fenced print worker", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it("rejects Cardly test orders unless explicitly testing and flags held timings", async () => {
+  it("flags unexpected Cardly test orders and preserves held timings", async () => {
     for (const testMode of [true, false]) {
       const { fallback, fetchImpl } = setup(testMode);
       fetchImpl.mockResolvedValueOnce(json({ state: { status: "OK" }, testMode: true,
         data: { order: { id: "sample", status: "paid", items: [{ timings: { held: "fixture" } }] } } }));
       const placed = fallback.submit(gift, printKey(task));
       if (testMode) await expect.soft(placed).resolves.toMatchObject({ attention: "on_hold" });
-      else await expect(placed).rejects.toThrow("configuration");
+      else await expect(placed).resolves.toMatchObject({ vendorOrderId: "sample", attention: "vendor_issues" });
     }
   });
 
@@ -250,9 +250,28 @@ describe("generation-fenced print worker", () => {
     await expect(run()).rejects.toMatchObject({ deadline: saved.acceptedAt.getTime() + 21 * 86400000 });
     fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }));
     await expect(run()).rejects.toMatchObject({ deadline: saved.acceptedAt.getTime() + 21 * 86400000 });
+    const ambiguous = () => fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response("<html>", { status: 404 }));
+    ambiguous();
+    await expect(run()).rejects.toMatchObject({ deadline: saved.acceptedAt.getTime() + 21 * 86400000 });
     saved.acceptedAt = new Date(Date.now() - 22 * 86400000);
+    ambiguous();
+    await expect(run()).rejects.toThrow("reconcile_horizon_exceeded");
     await expect(run()).rejects.toThrow("reconcile_horizon_exceeded");
     expect(store.recordCancellation).not.toHaveBeenCalled();
+  });
+
+  it("refuses expired artwork before reserving a request", async () => {
+    const { store, router, queue } = setup();
+    store.loadForSubmission = async () => ({ job, artworkExpiresAt: new Date(0) });
+    const beforeRequest = vi.fn();
+    vi.stubEnv("PRINT_ASSET_ALLOWED_HOSTS", "example.invalid/print/");
+    try {
+      await expect(printHandler(router, store, queue)(task, printKey(task), new AbortController().signal,
+        { replay: false, beforeRequest })).rejects.toThrow("artwork_expiring");
+      expect(beforeRequest).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it("checks 24 hours of artwork access again after the rate wait", async () => {
@@ -322,7 +341,74 @@ describe("generation-fenced print worker", () => {
     await expect(run("print.cancel")).rejects.toMatchObject({ status: 404 });
   });
 
-  it.each(["unknown detail", "temporary issue", "null reference", "HTML 404"])("persists and alerts once for %s polls then recovers", async scenario => {
+  it("records a refused cancellation for a shipped order still reported in progress", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    const cancel = { ...task, type: "print.cancel" as const };
+    await store.recordOrder(task, { ...order, status: "shipped" });
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }))
+      .mockResolvedValueOnce(json({ outcome: "Ok", order: { id: order.vendorOrderId,
+        merchantReference: order.clientOrderId, status: { stage: "InProgress" } } }));
+    await printHandler(router, store, queue)(cancel, printKey(cancel), new AbortController().signal,
+      { replay: false, beforeRequest: vi.fn() });
+    expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: false, reason: "Cancellation not confirmed" });
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "GET"]);
+  });
+
+  it("preserves on_hold and propagates a 403 on submit redrive", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    await store.recordOrder(task, { ...order, attention: "on_hold" });
+    fetchImpl.mockResolvedValueOnce(json({}, 403));
+    const signal = new AbortController().signal;
+    await expect(printHandler(router, store, queue)(task, printKey(task), signal,
+      { replay: true, redriven: true, beforeRequest: vi.fn() })).rejects.toMatchObject({ status: 403 });
+    expect((await store.order(task, signal))?.order.attention).toBe("on_hold");
+  });
+
+  it("alerts once across alternating vendor issues and unreadable polls", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    const poll = { ...task, type: "print.reconcile" as const };
+    const reportWarning = vi.fn(), signal = new AbortController().signal;
+    await store.recordOrder(task, order);
+    const run = printHandler(router, store, queue);
+    for (const status of [400, 403, 404, 200]) {
+      fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", order: { id: order.vendorOrderId,
+        merchantReference: order.clientOrderId, status: { stage: "InProgress" }, issues: [{ errorCode: "ItemUnavailable" }] } }))
+        .mockResolvedValueOnce(new Response("<html>", { status }));
+      for (let i = 0; i < 2; i++)
+        expect(await run(poll, printKey(poll), signal, { replay: false, beforeRequest: vi.fn(), reportWarning })).toBeInstanceOf(Date);
+      expect((await store.order(task, signal))?.order.attention).toBe("vendor_issues");
+    }
+    expect(reportWarning).toHaveBeenCalledOnce();
+  });
+
+  it("retains the hold and schedules a poll on a still-invisible submit redrive", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    await store.recordOrder(task, { ...order, attention: "on_hold" });
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "EntityNotFound" }, 404));
+    await expect(printHandler(router, store, queue)(task, printKey(task), new AbortController().signal,
+      { replay: true, redriven: true, beforeRequest: vi.fn() })).rejects.toThrow("vendor_attention");
+    expect((await queue.stats()).pending).toBe(1);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET"]);
+  });
+
+  it("reports NotDownloaded only once across repeated polls", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    const poll = { ...task, type: "print.reconcile" as const };
+    const reportWarning = vi.fn();
+    await store.recordOrder(task, order);
+    fetchImpl.mockImplementation(async () => json({ outcome: "Ok", order: {
+      id: order.vendorOrderId, merchantReference: order.clientOrderId, status: { stage: "InProgress" },
+      issues: [{ errorCode: "order.items.assets.NotDownloaded" }],
+    } }));
+    for (let i = 0; i < 2; i++) {
+      const next = await printHandler(router, store, queue)(poll, printKey(poll), new AbortController().signal,
+        { replay: false, beforeRequest: vi.fn(), reportWarning });
+      expect(next).toBeInstanceOf(Date);
+    }
+    expect(reportWarning).toHaveBeenCalledOnce();
+  });
+
+  it.each(["unknown detail", "temporary issue", "null reference", "HTTP 404", "HTTP 400", "HTTP 403", "oversized"])("persists and alerts once for %s polls then recovers", async scenario => {
     const { store, router, queue, fetchImpl } = setup();
     const current = { ...task, type: "print.reconcile" as const };
     const reportWarning = vi.fn();
@@ -333,7 +419,8 @@ describe("generation-fenced print worker", () => {
     const patch = scenario === "temporary issue" ? { issues: [{ errorCode: "ItemUnavailable" }] }
       : scenario === "null reference" ? { merchantReference: null } : { status: { ...wire.status, details: { shipping: "New" } } };
     for (let i = 0; i < 2; i++) {
-      fetchImpl.mockResolvedValueOnce(scenario === "HTML 404" ? new Response("<html>", { status: 404 })
+      fetchImpl.mockResolvedValueOnce(scenario.startsWith("HTTP ") ? new Response("<html>", { status: Number(scenario.slice(5)) })
+        : scenario === "oversized" ? new Response("x".repeat(1048577))
         : json({ outcome: "Ok", order: { ...wire, ...patch } }));
       expect(await run()).toBeInstanceOf(Date);
       expect((await store.order(task, new AbortController().signal))?.order.attention)
@@ -359,11 +446,29 @@ describe("generation-fenced print worker", () => {
     }
   });
 
-  it("rejects live Cardly replies in testing and disallows testing in production", async () => {
+  it("retries uncertain Cardly placements without an id", async () => {
     const { fallback, fetchImpl } = setup(true);
+    for (const reply of [null, [], "unexpected", { testMode: false, data: { order: {} } }, { testMode: true, data: { order: {} } }]) {
+      fetchImpl.mockResolvedValueOnce(json(reply));
+      await expect(fallback.submit(gift, "fixture")).rejects.toThrow("uncertain_create");
+    }
+  });
+
+  it("journals a live Cardly id before alerting in test mode and forbids testing in production", async () => {
     for (const testMode of [false, undefined]) {
-      fetchImpl.mockResolvedValueOnce(json({ testMode, state: { status: "OK" }, data: { order: { id: "sample", status: "paid" } } }));
-      await expect(fallback.submit(gift, "fixture")).rejects.toThrow("configuration");
+      const { store, queue, router, fetchImpl, fallback } = setup(true);
+      const current = { ...task, vendor: "cardly" as const };
+      store.loadForSubmission = async () => submission(gift);
+      const reply = { testMode, state: { status: "OK" }, data: { order: { id: "sample", status: "paid" } } };
+      fetchImpl.mockResolvedValueOnce(json(reply)).mockResolvedValueOnce(json(reply));
+      const run = () => printHandler(router, store, queue)(current, printKey(current), new AbortController().signal,
+        { replay: false, beforeRequest: vi.fn() });
+      await expect(run()).rejects.toThrow("vendor_attention");
+      expect((await store.order(current, new AbortController().signal))?.order)
+        .toMatchObject({ vendorOrderId: "sample", attention: "vendor_issues" });
+      await expect(run()).rejects.toThrow("vendor_attention");
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      await expect(fallback.lookup("fixture")).rejects.toThrow("configuration");
     }
     vi.stubEnv("NODE_ENV", "production");
     try { expect(() => setup(true)).toThrow("configuration"); } finally { vi.unstubAllEnvs(); }
