@@ -1,7 +1,7 @@
 import type { LogAEntry, WitnessHead } from "../contract/jan-v1-contract.js";
 import type { ConditionalObjectStore, StoredObject, WitnessStore } from "./wal.js";
 import type { PayloadCipher } from "./cipher.js";
-import { MAX_OBJECT_BYTES, RecoveryFailClosedError } from "./errors.js";
+import { MAX_OBJECT_BYTES, LedgerIntegrityError } from "./errors.js";
 import { mapReads } from "./parallel.js";
 
 import { z } from "zod";
@@ -13,7 +13,7 @@ const bundleSchema = z.object({
   versions: z.array(z.tuple([z.string(), z.string()])),
 }).strict();
 
-export type CacheEvent = { kind: "read" | "write" | "oversize"; sequence: number; size: number };
+export type CacheEvent = { kind: "read" | "write" | "oversize" | "payload-key" | "checkpoint-segments"; sequence: number; size: number };
 
 /** Reuse bytes only after a fresh inventory confirms the exact immutable identity. */
 export class LedgerCache {
@@ -33,7 +33,7 @@ export class LedgerCache {
   constructor(private readonly store: ConditionalObjectStore, private readonly witness: WitnessStore,
     private readonly onEvent?: (event: CacheEvent) => void) {}
 
-  private report(event: CacheEvent) {
+  report(event: CacheEvent) {
     // A failed alert must not affect durability or recovery.
     try { void Promise.resolve(this.onEvent?.(event)).catch(() => {}); } catch {}
   }
@@ -66,7 +66,7 @@ export class LedgerCache {
     const cached = this.#objects.get(key);
     if (etag && cached?.etag === etag) return cached;
     const object = await this.store.get(key);
-    if (!object || (etag && object.etag !== etag)) throw new RecoveryFailClosedError("Listed object missing or changed");
+    if (!object || (etag && object.etag !== etag)) throw new LedgerIntegrityError("Listed object missing or changed");
     this.remember(key, object);
     return object;
   }
