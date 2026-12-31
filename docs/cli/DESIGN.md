@@ -2,7 +2,7 @@
 
 A read-only command-line tool for incidents. "PR 5" and similar mean pull
 requests in this repository. Written against `main` `ef5476e`, which has PR 4,
-PR 5 and PR 6. PR 8 (`c68e703`) and PR 9 (`08d9edc`) are unmerged. Everything
+PR 5 and PR 6. PR 8 (`c68e703`) and PR 9 (`53e8829`) are unmerged. Everything
 here that depends on PR 9 is provisional and is checked again when it merges.
 The runbooks named below arrive with PR 8, in `docs/runbooks/`.
 
@@ -106,6 +106,12 @@ The target comes from the environment. There is no flag for it.
 | `RAPT_OPS_R2_ACCESS_KEY_ID`, `RAPT_OPS_R2_SECRET_ACCESS_KEY` | Read-only Log A key |
 | `RAPT_OPS_WITNESS_B_ACCESS_KEY_ID`, `RAPT_OPS_WITNESS_B_SECRET_ACCESS_KEY` | Read-only Witness B key |
 | `RAPT_OPS_LEDGER_ANCHOR` | A head recorded earlier, `SEQ:HASH` |
+| `WAL_CHECKPOINT_LEDGER_ID`, `WAL_CHECKPOINT_PUBLIC_KEY_PEM` | The runtime's ledger ID and public checkpoint key |
+
+The last two are public values. PR 9 makes `readStorageConfig()` require them
+outside `local`, so once it merges no command starts without them. Before that
+they are ignored. The CLI passes them on and never prints them.
+`WAL_CHECKPOINT_PRIVATE_KEY_PEM`, the signing key, is refused.
 
 The CLI builds a fresh settings object from these names and nothing else, and
 maps the four `RAPT_OPS_*` credentials to the names `readStorageConfig()` reads,
@@ -145,7 +151,8 @@ each (`RAPT_OPS_LOCAL_LOG_ACCESS_KEY_ID`,
 `RAPT_OPS_LOCAL_WITNESS_SECRET_ACCESS_KEY`), and optionally
 `RAPT_OPS_LOCAL_REGION` and `RAPT_OPS_LOCAL_PREFIX`. For `--replay`:
 `RAPT_OPS_LOCAL_WAL_KEY_HEX` and optionally `RAPT_OPS_LOCAL_WAL_KEY_ID` and
-`RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON`. A local store is read with the
+`RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON`. Local mode takes no checkpoint
+setting. A local store is read with the
 `staging` cipher context.
 
 ## Output
@@ -204,7 +211,8 @@ are named by sequence number. Every list stops at 50 rows and gives the total.
 
 Every `ledger` command except `head` (and `verify` with a range), and
 `freeze explain`, walks the whole ledger, so each of them exits non-zero on any
-integrity failure that can be seen without the payload key. The walk reports
+integrity failure in the entries, decisions, payload digests and witness that can
+be seen without the payload key. The walk reports
 every bad entry. `reconstruct()` stops at the first.
 
 **`ok` does not mean `reconstruct()` passes.** Payloads are not decrypted
@@ -253,6 +261,18 @@ can still land between any two reads.
 the entry below the range, and reports a gap without them. Duplicates, orphans
 and everything else outside the range are then listed as unchecked. A range that
 checks no entry is `unknown`.
+
+**The audit fence.** PR 9 leaves `audit/fence.json` when a check has failed, and
+publishes nothing until a full `audit()` passes. Every command reads it before it
+runs and reports `audit_fence_present`, so `freeze explain` says
+`ledger_fail_closed`. A fence that cannot be read is `unknown`. Before PR 9 the
+object never exists.
+
+A replay of a ledger with signed checkpoints cannot load them, because the CLI
+takes no checkpoint key for it. That is `unknown` (`replay_signed_checkpoint`),
+not damage. Signed checkpoint segments count as baselines: no command checks
+them, so a lost or altered segment passes here and is only found by the
+runtime.
 
 `--replay` (local only) then runs `TwoPhaseLedger.reconstruct()` on the same
 read-only wrappers. It adds decryption, payload contents and baselines, and
@@ -499,6 +519,8 @@ jobs:
           RAPT_STORE_PREFIX: ${{ vars.RAPT_STORE_PREFIX }}
           RAPT_OPS_PREFIX_IS_ROOT: ${{ vars.RAPT_OPS_PREFIX_IS_ROOT }}
           RAPT_OPS_LEDGER_ANCHOR: ${{ vars.RAPT_OPS_LEDGER_ANCHOR }}
+          WAL_CHECKPOINT_LEDGER_ID: ${{ vars.WAL_CHECKPOINT_LEDGER_ID }}
+          WAL_CHECKPOINT_PUBLIC_KEY_PEM: ${{ vars.WAL_CHECKPOINT_PUBLIC_KEY_PEM }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_BUCKET_WAL: ${{ secrets.R2_BUCKET_WAL }}
           WITNESS_B_ENDPOINT: ${{ secrets.WITNESS_B_ENDPOINT }}
@@ -583,6 +605,7 @@ budget limit and another ledger behind a wrong setting.
 | The workflow file above | Lead | The CLI runs only locally. |
 | `bin` and a `./cli` export in `package.json` | Lead | Run `node dist/cli/bin.js`. |
 | The prefix and anchor variables in both environments | Lead | Live runs are refused without a prefix, and unverified without an anchor. |
+| The checkpoint ledger ID and public key variables in both environments | Lead | Once PR 9 merges, no live command starts without them. |
 | Read-only keys in both environments | Owner | The workflow cannot run. |
 
 ## Later
@@ -597,7 +620,5 @@ budget limit and another ledger behind a wrong setting.
   live replay review, and before it `ledger checkpoint` can add only unencrypted
   checkpoint metadata. `audit()` is not a drop-in for `reconstruct()`: in signed
   mode it writes its fence object, which the read-only wrappers refuse.
-  `freeze explain` should also report that fence, `audit/fence.json`, since it
-  blocks publishing.
 - Live replay, as above.
 - Not planned: anything that writes, deploy workflows and printing payloads.
