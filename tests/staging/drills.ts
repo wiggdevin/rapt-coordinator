@@ -1,3 +1,4 @@
+import { shell, settlement } from "./shell.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -41,7 +42,9 @@ async function verifyHead(drill: string, seq: number, kind: string) {
 // A durable decision loses its ACK and writer. A fresh coordinator must
 // finish the grant exactly once, including after another cold restart.
 async function recover() {
+  assert(requests.logA < 1400 && requests.witnessB < 1400);
   const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, "writer"], {
+    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("VERCEL_"))),
     stdio: ["ignore", "pipe", "ignore"], timeout: 180_000, killSignal: "SIGKILL",
   });
   let valid = true;
@@ -103,4 +106,4 @@ async function truncate() {
   return { witness_ahead: true, recovery_blocked: true, grant_blocked: true };
 }
 
-export const drills = { [takeover]: recover, [truncated]: truncate, [aborted]: reinstate };
+export const drills = { [shell]: settlement, [takeover]: recover, [truncated]: truncate, [aborted]: reinstate };

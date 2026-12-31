@@ -11,6 +11,7 @@ Individual suites are diagnostic. Runs never overlap.
 | `live` | `tests/storage/live/` | The storage checks ran against staging and passed. |
 | `chaos` | `tests/chaos/` | Ten simulated drills met their pass counts and produced evidence. |
 | `load` | `tests/load/` | A simulated 1,000-customer run kept its invariants in memory. It does not test 1,500 orders an hour, the 5x burst, 100,000 scans, edge p95 under 200 ms, database connections, webhooks or queue drain. |
+| `providers` | `tests/staging/` | Implemented provider checks passed, including shell settlement and restoration. This diagnostic cannot open the deployment gate. |
 | `all` | All three plus provider evidence | The suites passed and all ten drills met every required provider check in the same run and attempt on this commit. |
 
 Until the provider runner covers all ten drills, **`all` must fail**. A green
@@ -25,7 +26,7 @@ for physical scans, off-host recovery, real provider permissions and capacity.
 
 ## Before dispatch
 
-`chaos` and `load` need no environment settings. For `live` or `all`, configure
+`chaos` and `load` need no environment settings. For `live`, `providers` or `all`, configure
 the protected **staging** environment as follows. Live storage uses one marker, nine stored
 secrets and four settings generated for each attempt.
 
@@ -56,9 +57,15 @@ the required behavior. These two suites still use simulated providers.
   witness endpoint. No suite uses the database or callback URLs. **Live storage
   uses the witness endpoint**. Verify its host, region and bucket separately
   before dispatch. The job provides disposable Postgres 16 on loopback.
-- No current suite receives a Vercel credential. A future Vercel step must
-  supply `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_PRODUCTION_PROJECT_ID`
-  as secrets to the guard. Both IDs must start with `prj_` and differ exactly.
+- The provider step alone receives `VERCEL_TOKEN`, `VERCEL_PROJECT_ID`,
+  `VERCEL_TEAM_ID` and `VERCEL_PRODUCTION_PROJECT_ID` from staging secrets.
+  The step guards the IDs and scans its own proofs before upload. Use a token
+  limited to the disposable project. The production ID must be different.
+  The drill discovers two ready deployments through the API. Their public
+  version endpoints must identify shell versions a and b. The coordinator
+  publishes b, verifies the live address, freezes on repeated conflicts and
+  publishes a again. After an interrupted job check that a is serving. A
+  subsequent run also restores a before proceeding if b is still live.
 - `RAPT_LIVE_STAGING=1` enables live storage. Confine writes and cleanup to
   `RAPT_STORE_PREFIX` (`drills/<run-id>-<attempt>/`). Until integration adds
   run-prefix cleanup, check for leftovers after interrupted runs, including

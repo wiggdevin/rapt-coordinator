@@ -12,6 +12,7 @@ The guard runs before any request. Each drill has its own directory below
 
 | Drill | Guarantee checked against R2 and B2 |
 | --- | --- |
+| 01 | Confirm the served version after alias settlement, freeze on repeated conflicts and restore a through the coordinator. |
 | 02 | Exit the writer immediately after a successful decision PUT. Reconcile from a fresh coordinator twice and verify a single witnessed COMMIT. |
 | 06 | Lose the response to an ABORT witness write. Advance the witness and verify the copy remains withdrawn on cold replay. |
 | 07 | Remove a witnessed restriction. Verify that reconstruction detects the missing tail and the durable audit fence blocks a new grant. |
@@ -25,5 +26,5 @@ stores under that attempt's provider prefix for leftovers.
 
 Only `providers` writes a standalone diagnostic summary, always with
 `deployment_gate: false`. The `all` gate requires the provider evidence
-validator and proofs from all ten drills. These three cannot authorize a
+validator and proofs from all ten drills. These checks cannot authorize a
 deployment. See [Staging drills](../../docs/ops/STAGING-DRILLS.md).

@@ -51,7 +51,7 @@ async function run() {
 }
 
 try {
-  execFileSync(process.execPath, ["docs/ops/staging-guard.mjs", "preflight"], { stdio: "ignore" });
+  execFileSync(process.execPath, ["docs/ops/staging-guard.mjs", process.argv[2] === "writer" ? "preflight" : "preflight-providers"], { stdio: "ignore" });
   guard();
   if (process.argv[2] === "writer") await writer();
   else await run();

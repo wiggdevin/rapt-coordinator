@@ -74,7 +74,7 @@ function variants(value) {
   return forms;
 }
 
-function scan() {
+function scan(proofs = false) {
   const patterns = settings.filter(key => env[key]?.trim()).map(key => [key, variants(env[key].trim())]);
   // The private file is gone. Screen for the PEM markers and the common
   // Ed25519 PKCS#8 header (the first 12 bytes precede all key material).
@@ -89,10 +89,10 @@ function scan() {
       }
     }
   }
-  const dir = join(env.RUNNER_TEMP, "results");
+  const dir = join(env.RUNNER_TEMP, proofs ? "provider-proofs" : "results");
   if (!lstatSync(dir).isDirectory()) process.exit(1);
   const files = readdirSync(dir);
-  if (!files.includes("summary.json")) process.exit(1);
+  if (!proofs && !files.includes("summary.json")) process.exit(1);
   for (const file of files) {
     const path = join(dir, file);
     if (!/^(summary|load-metrics|drill-\d\d-[\w-]+)\.json$/.test(file) || !lstatSync(path).isFile()) process.exit(1);
@@ -110,6 +110,13 @@ function scan() {
 try {
   switch (process.argv[2]) {
     case "preflight": preflight(); break;
+    case "scan-providers": scan(env.SUITE === "all"); break;
+    case "preflight-providers":
+      for (const name of [...vercel, "VERCEL_TEAM_ID"]) if (!env[name]?.trim()) reject(name);
+      if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PROJECT_ID)) reject("VERCEL_PROJECT_ID");
+      if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PRODUCTION_PROJECT_ID)) reject("VERCEL_PRODUCTION_PROJECT_ID");
+      preflight();
+      break;
     case "scan": scan(); break;
     default: process.exit(1);
   }

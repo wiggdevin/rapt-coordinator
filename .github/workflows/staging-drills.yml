@@ -76,11 +76,29 @@ jobs:
         id: providers
         if: inputs.suite == 'providers' || inputs.suite == 'all'
         timeout-minutes: 10
-        env: *storage
+        env:
+          RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          WITNESS_B_ACCESS_KEY_ID: ${{ secrets.WITNESS_B_ACCESS_KEY_ID }}
+          WITNESS_B_SECRET_ACCESS_KEY: ${{ secrets.WITNESS_B_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET_WAL: ${{ secrets.R2_BUCKET_WAL }}
+          WITNESS_B_ENDPOINT: ${{ secrets.WITNESS_B_ENDPOINT }}
+          WITNESS_B_BUCKET: ${{ secrets.WITNESS_B_BUCKET }}
+          WITNESS_B_REGION: ${{ secrets.WITNESS_B_REGION }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
+          VERCEL_PRODUCTION_PROJECT_ID: ${{ secrets.VERCEL_PRODUCTION_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
           export RAPT_LIVE_STAGING=1
           source docs/ops/live-settings.sh load
-          node dist/staging/tests/staging/run.js
+          status=0
+          node dist/staging/tests/staging/run.js || status=$?
+          node docs/ops/staging-guard.mjs scan-providers
+          echo "scanned=true" >> "$GITHUB_OUTPUT"
+          exit "$status"
 
       - name: Live storage
         id: live
@@ -136,7 +154,7 @@ jobs:
           fi
           node docs/ops/staging-guard.mjs scan
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        if: "!cancelled() && steps.scan.outcome == 'success'"
+        if: "!cancelled() && steps.scan.outcome == 'success' && ((inputs.suite != 'providers' && inputs.suite != 'all') || steps.providers.outputs.scanned == 'true')"
         with:
           name: staging-drills-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/results/*.json

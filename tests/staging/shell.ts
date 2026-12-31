@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
+import { VercelAliasRequestSchema } from "../../src/contract/jan-v1-contract.js";
+import { SerializedShellCoordinator, SettlementFreezeError, type VercelApiClient } from "../../src/coordinator/vercel.js";
+import { sha256Hex } from "../../src/ledger/wal.js";
+import { open, requests, started } from "./stores.js";
+
+export const shell = "drill-01-vercel-settlement";
+const project = process.env.VERCEL_PROJECT_ID!;
+const team = process.env.VERCEL_TEAM_ID!;
+const token = process.env.VERCEL_TOKEN!;
+type Version = "a" | "b";
+
+// Only the API origin receives authorization. Never follow a redirect or
+// include provider responses in diagnostics. Reserve time for restoration.
+let restoring = false;
+async function request(url: URL, method = "GET", authorized = false) {
+  const remaining = started + (restoring ? 360_000 : 180_000) - Date.now();
+  assert(remaining > 0 && requests.vercel < (restoring ? 500 : 250));
+  requests.vercel++;
+  return fetch(new Request(url, {
+    method, redirect: "error", signal: AbortSignal.timeout(Math.min(remaining, 8000)),
+    headers: authorized ? { Authorization: "Bearer " + token } : {},
+  }));
+}
+function api(path: string, method = "GET") {
+  const url = new URL("https://api.vercel.com" + path);
+  url.searchParams.set("teamId", team);
+  return request(url, method, true);
+}
+async function read(path: string) {
+  const response = await api(path);
+  assert(response.ok);
+  return response.json();
+}
+async function version(host: string): Promise<Version> {
+  assert.match(host, /^[a-z0-9-]+\.vercel\.app$/);
+  const response = await request(new URL("https://" + host + "/version.json"));
+  assert(response.ok);
+  const value = await response.json();
+  assert(value.drill === "shell" && ["a", "b"].includes(value.version));
+  return value.version;
+}
+
+export async function settlement() {
+  const info = async () => {
+    const value = await read("/v9/projects/" + project + "?rollbackInfo=true");
+    assert.equal(value.id, project);
+    const target = value.targets.production;
+    const alias = value.lastAliasRequest;
+    return {
+      productionDeploymentId: target.id as string, aliases: target.alias as string[],
+      lastAliasRequest: alias ? VercelAliasRequestSchema.parse({ ...alias, requestedAt: Number(alias.requestedAt) }) : null,
+    };
+  };
+  const { deployments } = await read("/v7/deployments?state=READY&projectId=" + project);
+  assert.equal(deployments.length, 2);
+  const ids = new Map<Version, string>();
+  for (const deployment of deployments) {
+    assert.equal(deployment.projectId, project);
+    assert.match(deployment.uid, /^dpl_[a-zA-Z0-9]+$/);
+    ids.set(await version(deployment.url), deployment.uid);
+  }
+  assert.equal(new Set(ids.values()).size, 2);
+  const address = (await info()).aliases.filter(host => /^[a-z0-9-]+\.vercel\.app$/.test(host))
+    .sort((a, b) => a.length - b.length)[0]!;
+  async function live() {
+    for (let poll = 0; poll < 15; poll++) {
+      const state = await info();
+      const status = state.lastAliasRequest?.jobStatus;
+      if (status !== "pending" && status !== "in-progress") {
+        const served = await version(address);
+        if (state.productionDeploymentId === ids.get(served)) return served;
+      }
+      await sleep(500);
+    }
+    throw new Error("Alias still unsettled");
+  }
+
+  let conflicts = 0;
+  const provider: VercelApiClient = {
+    getSettlementInfo: info,
+    async promote(id, target) {
+      assert.equal(id, project);
+      const res = await api("/v10/projects/" + project + "/promote/" + target, "POST");
+      if (res.status === 409) conflicts++;
+      await res.body?.cancel();
+      return { status: res.status };
+    },
+    async rollback() { throw new Error("Unexpected rollback"); },
+  };
+
+  // Each independent publication uses a disposable primary and a real
+  // ledger. A frozen lease must never be released to make cleanup succeed.
+  async function publish(target: Version, operation: string, conflict = false) {
+    const prefix = shell + "/" + operation;
+    const { ledger, logA } = open(prefix);
+    const coordinator = new SerializedShellCoordinator(project, provider, logA, ledger);
+    const deployment = ids.get(target)!;
+    const now = Date.now();
+    let activated = false;
+    let initial = true;
+    const result = coordinator.executeForwardPublication({
+      holderId: "runner", tokenId: "staging", token, opId: operation, intentId: operation,
+      minShellVersion: "1.0.0", publicationRev: 1, pollIntervalMs: 750,
+      approval: {
+        approval_id: operation, edition_id: "shell", release_epoch: 1, git_sha: process.env.GITHUB_SHA!,
+        deployment_id: deployment, env_config_digest: sha256Hex(shell), bundle_sha256: sha256Hex(target),
+        release_rev: 1, rights_rev: 1, receipt_id: operation, proposer_id: "fixture", approver_id: "runner",
+        pre_signed_rollback_targets: [], nonce: operation, issued_at: new Date(now).toISOString(),
+        expires_at: new Date(now + 600_000).toISOString(), signature: "fixture",
+      },
+      primary: {
+        async validatePreconditions() {
+          if (!initial) assert.equal(await version(address), target);
+          initial = false;
+          return { ok: true };
+        },
+        async activatePointerAndConsumeApproval() { activated = true; },
+        async isPointerActivatedAndApprovalConsumed() { return activated; },
+        async revertEditionPointersBeforeShellRollback() { assert.fail(); },
+      },
+    });
+    if (conflict) {
+      await assert.rejects(result, SettlementFreezeError);
+      assert.equal(conflicts, 5);
+      assert.equal(await live(), target);
+      assert.equal((await coordinator.readLease())?.lease.intent.op_id, operation);
+      assert(!activated);
+      assert.equal((await open(prefix).ledger.audit()).logASeq, 0);
+      assert.equal(await ledger.getDecision(operation), null);
+      return;
+    }
+    const done = await result;
+    assert.equal(done.productionDeploymentId, deployment);
+    assert.equal(await live(), target);
+    const state = await open(prefix).ledger.audit();
+    assert.equal(state.witnessedSeq, done.ledgerSeq);
+    assert.equal(state.editions.get("shell")?.approval_id, operation);
+    assert.equal(await coordinator.readLease(), null);
+  }
+
+  try {
+    if (await live() === "b") await publish("a", "normalize");
+    await publish("b", "forward");
+    await publish("b", "conflict", true);
+  } finally {
+    restoring = true;
+    // Even a lost POST response can leave B live. Observe settlement before
+    // deciding whether to issue another coordinator publication.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (await live() === "b") await publish("a", "restore-" + attempt);
+        assert.equal(await live(), "a");
+        break;
+      } catch (error) {
+        if (attempt === 2) throw error;
+        await sleep(500);
+      }
+    }
+  }
+  return { alias_settled: true, conflict_frozen: true };
+}
