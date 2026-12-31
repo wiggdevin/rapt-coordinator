@@ -888,6 +888,9 @@ describe("epoch fence for an unsealed ABORT", () => {
     const getDecisionOutcome = vi.fn();
     // Leave ordinary decision reads on the underlying ledger. Inject the
     // competing outcome only for the explicit post-fence lookup.
+    if (!("getDecisionOutcome" in f.ledger)) {
+      Object.assign(f.ledger, { getDecisionOutcome });
+    }
     Object.assign(f.ledger, {
       tryAbortGrant: async (request: unknown) => {
         const result = await tryAbortGrant(request);
@@ -941,7 +944,7 @@ describe("epoch fence for an unsealed ABORT", () => {
     expect(f.getDecisionOutcome).not.toHaveBeenCalled();
     expect(f.revert).not.toHaveBeenCalled();
     expect(f.provider.rollbackCalls).toEqual([]);
-    Reflect.deleteProperty(f.ledger, "getDecisionOutcome");
+    if ("getDecisionOutcome" in TwoPhaseLedger.prototype) Reflect.deleteProperty(f.ledger, "getDecisionOutcome");
     f.getDecisionOutcome.mockResolvedValue({ status: "absent" });
     await expect(f.recover(f.primary)).resolves.toMatchObject({ status: "rolled_back", newEpoch: 2 });
     expect((await f.ledger.reconstruct()).logASeq).toBe(2);
