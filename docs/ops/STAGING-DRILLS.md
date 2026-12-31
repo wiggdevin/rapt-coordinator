@@ -2,8 +2,9 @@
 
 Use **Actions → Staging drills → Run workflow**, select **main**, then choose a
 suite. The CLI equivalent is `gh workflow run staging-drills.yml --ref main -f suite=all`.
-Only **`deployment_gate: true`** in `summary.json` counts. It requires a successful
-`suite=all` run on `refs/heads/main`. Individual suites are diagnostic. Runs never overlap.
+Deployment proof requires a green job and **`deployment_gate: true`** in
+`summary.json` for a `suite=all` run on `refs/heads/main`.
+Individual suites are diagnostic. Runs never overlap.
 
 | Choice | Path | What a green job establishes |
 | --- | --- | --- |
@@ -20,20 +21,26 @@ for physical scans, off-host recovery, real provider permissions and capacity.
 ## Before dispatch
 
 `chaos` and `load` need no environment settings. For `live` or `all`, configure
-the protected **staging** environment as follows. Live storage needs eleven settings
-including the environment marker, nine secrets and one generated key.
+the protected **staging** environment as follows. Live storage uses one marker, nine stored
+secrets and four settings generated for each attempt.
 
 | Type | Names |
 | --- | --- |
 | Variable | `RAPT_ENVIRONMENT` set to `staging` |
 | Secrets for access | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `WITNESS_B_ACCESS_KEY_ID`, `WITNESS_B_SECRET_ACCESS_KEY` |
 | Secrets for targets | `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_WAL`, `WITNESS_B_ENDPOINT`, `WITNESS_B_BUCKET`, `WITNESS_B_REGION` |
+| Generated per attempt | `WAL_AES_GCM_KEY_HEX`, `WAL_CHECKPOINT_LEDGER_ID`, `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, `WAL_CHECKPOINT_PRIVATE_KEY_PEM` |
 
 Move identifier values to secrets, verify the migration, then **delete the old
 identifier variables**. Each scanned setting must have at least eight characters
-after trimming. The workflow generates the eleventh setting,
-`WAL_AES_GCM_KEY_HEX`, from 32 random bytes per attempt. The preflight, live
-step and artifact scan share that key. The simulated tests receive no credentials.
+after trimming. The guard generates a 32-byte payload key, random ledger ID
+and disposable Ed25519 pair under the runner's temporary directory. It masks
+all four values before preflight. An unconditional step immediately after live
+storage deletes the private key file, even if the tests fail. The artifact
+scan removes the remaining files and screens for those values, private PEM
+markers and the Ed25519 private key format header.
+Live tests use fresh prefixes and need no stored signing key or persistent
+ledger identity. The simulated tests receive no credentials.
 In chaos and load, `RAPT_LIVE_STAGING=1` makes known defects run as tests of
 the required behavior. These two suites still use simulated providers.
 
@@ -64,12 +71,22 @@ load counts are three in `load-1k.test.ts` and four in `findings.test.ts`.
 the same file can preserve the expected count. The manifest does not pin
 individual test names.
 
+The reporter checks the staging flag and configuration at the start and end
+of each suite. This catches configuration mistakes. It cannot prove what a
+worker ran or turn simulated results into provider evidence. Review changes
+to the workflow, package scripts and root configuration together with the
+guard tests. A deliberate workflow change must update the SHA-256 pin in
+the same PR. npm supplies its own user and global config paths, so the
+workflow guard rejects explicit overrides of those paths.
+
 Vitest requires assertions. The [second reporter](known-failures.mjs) records
 tests marked `fails` alongside the JSON report. Each expected failure blocks
 the gate even if Vitest reports a pass. A retry or an unhandled error also
 blocks the gate. Skips and todos never count as passes. Only the two exact
 opt-in `LOAD_BURST=1` cases in
 [allowed-skips.json](allowed-skips.json) can be skipped, once each.
+Release verification uses the same names for manifest files and also permits
+the opt-in live storage suite to sit out. Every queue test must pass.
 
 Write `drill-NN-<name>.json` under `CHAOS_EVIDENCE_DIR` with a `drill` field
 matching the filename stem. Each file must include `unresolved_guarantees`
@@ -88,6 +105,9 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 | `invariant_violations`, `duplicate_vendor_orders`, `lost_acknowledged_writes`, `withdrawal_resurrections` | Exactly zero each |
 
 ## Reading evidence
+
+The gate prints its final line before the sensitive-value scan, so the job
+must also finish green even when the log says `deployment_gate: true`.
 
 Download `staging-drills-<run-id>-<attempt>` within 14 days. Check that the
 job is green and `summary.json` has `deployment_gate: true`, the expected
