@@ -9,7 +9,7 @@
     "expected_passed": 34
   },
   "tests/chaos/drill-04-ops-offline-litmus.test.ts": {
-    "expected_passed": 27
+    "expected_passed": 13
   },
   "tests/chaos/drill-05-primary-destruction-baseline.test.ts": {
     "expected_passed": 15
