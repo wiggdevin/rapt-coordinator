@@ -164,7 +164,7 @@ Each has a reproduction in `findings.test.ts`.
 | F1 | Fixed. Two concurrent `proposeGrant` calls for one op id no longer wedge `reconstruct()`. | Workaround removed: `singleFlightPropose` is off by default. |
 | F2 | The duplicate COMMIT/ABORT is fixed. A run with `reconcileMode: "concurrent"` still fails: callers exhaust their retry budget against the single reconcile lock (`ReconcileBusyError`, and the 5 minute lease expiring), and a few reconciles refuse with "Orphaned decision proposal mismatch". The last one looks like a read-order race in `readLedger` (log entries and witness are read before decisions), but that is not proven. | Workaround stays: `reconcileMode: "quiesced"`. |
 | F3 | Fixed. The ledger now requires an explicit payload cipher. | Nothing to work around. |
-| F4 | Open. A takeover that loses the Witness B write for its `EPOCH_INCREMENT` leaves a lease no later takeover can clear. | Workaround stays: takeovers run with witness faults suppressed and ledger writers paused. `takeoverWitnessFaults: true` leaves faults on; `findings.test.ts` runs that workload. |
+| F4 | Fixed on `main`. A takeover that loses the Witness B write for its `EPOCH_INCREMENT` can be retried; `findings.test.ts` checks it. | The harness still runs takeovers with witness faults suppressed by default. `takeoverWitnessFaults: true` leaves them on. |
 
 Not defects, but a caller has to know them:
 

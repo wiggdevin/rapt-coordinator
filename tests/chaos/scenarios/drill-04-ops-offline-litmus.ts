@@ -676,7 +676,8 @@ export function defineDrill04(stores: StoreFactory): void {
       expect(world.primary.revertCalls).toEqual([]);
       const lease = (await leaseOf(world));
       expect(lease).toMatchObject({ lease_generation: 3, holder_id: STANDALONE_HOLDER });
-      expect(lease?.intent).toMatchObject({ action: "ROLLBACK", target_deployment_id: "dpl-B", expected_epoch: 2 });
+      // The first lease write of a takeover keeps the original intent until the epoch is witnessed.
+      expect(lease?.intent).toMatchObject({ action: "PROMOTE", intent_id: "intent-inflight" });
 
       // The restriction reached Log A only. It may restrict (epoch 2) but grants nothing.
       expect((await epochIncrements(world))).toHaveLength(1);
@@ -716,28 +717,14 @@ export function defineDrill04(stores: StoreFactory): void {
       return { world, planeC, reverts, retry };
     }
 
-    unresolved({
-      guarantee: "a standalone rollback frozen before dispatch resumes once Witness B recovers, epoch witnessed first",
-      today: "re-running a standalone rollback that froze before dispatch freezes forever, even after the stale window",
-      holds: async () => {
-        const { world, reverts, retry } = await frozenBeforeDispatch();
-        await expect(retry()).resolves.toMatchObject({ status: "rolled_back", productionDeploymentId: "dpl-B" });
-        expect(reverts.length).toBeGreaterThan(0);
-        expect(reverts.every((r) => r.epochIncrementWitnessed && r.rollbackPostsSoFar === 0)).toBe(true);
-        expect(world.vercel.productionDeploymentId).toBe("dpl-B");
-        expect(await leaseOf(world)).toBeNull();
-        await expectCleanLedger(world);
-      },
-      observed: async () => {
-        const { world, planeC, reverts, retry } = await frozenBeforeDispatch();
-        const leaseBefore = (await peekHeldLease(world.logA))?.body;
-        world.clock.advance(VERCEL_STALE_JOB_MS * 2); // Witness B is healthy again, long after
-        await expect(retry()).rejects.toThrow(/3-min stale threshold/);
-        expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
-        expect(standaloneMutations(world, planeC)).toEqual([]);
-        expect(reverts).toEqual([]);
-        expect(world.vercel.productionDeploymentId).toBe("dpl-C");
-      },
+    it("a standalone rollback frozen before dispatch resumes once Witness B recovers, epoch witnessed first", async () => {
+      const { world, reverts, retry } = await frozenBeforeDispatch();
+      await expect(retry()).resolves.toMatchObject({ status: "rolled_back", productionDeploymentId: "dpl-B" });
+      expect(reverts.length).toBeGreaterThan(0);
+      expect(reverts.every((r) => r.epochIncrementWitnessed && r.rollbackPostsSoFar === 0)).toBe(true);
+      expect(world.vercel.productionDeploymentId).toBe("dpl-B");
+      expect(await leaseOf(world)).toBeNull();
+      await expectCleanLedger(world);
     });
 
     it("Witness B fully down: the standalone refuses to guess, mutates nothing and keeps the lease", async () => {

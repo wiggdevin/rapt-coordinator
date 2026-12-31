@@ -971,7 +971,7 @@ export function defineDrill02(stores: StoreFactory): void {
         const error = (result as { error: Error }).error;
         expect(error.name).toBe("PrimaryHookError");
         expect(error.message).toBe("Failed to mark restriction pending");
-        expect(await readLease(world)).toMatchObject({ lease_generation: 2, intent: { action: "ROLLBACK" } });
+        expect(await readLease(world)).toMatchObject({ lease_generation: 2, intent: { action: "PROMOTE" } });
         expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
         expect(world.vercel.productionDeploymentId).toBe("dpl-B");
       },
@@ -1340,13 +1340,8 @@ export function defineDrill02(stores: StoreFactory): void {
   }
 
   // Today's behaviour, by crash point. In the guarantee these must all be empty.
-  const PROVEN_UNSENT_WEDGES = [
-    "crashed:pre_propose k=4 after",
-    "crashed:pre_propose k=5 before",
-    "crashed:post_witness k=2 after",
-    "crashed:post_witness k=3 before",
-  ].map((c) => `${c}: unsent_rollback_intent`);
-  const RESENT_ROLLBACKS = ["crashed:pre_propose k=6 before", "crashed:post_witness k=4 before"];
+  const PROVEN_UNSENT_WEDGES: string[] = [];
+  const RESENT_ROLLBACKS = ["crashed:pre_propose k=7 before", "crashed:post_witness k=5 before"];
 
   describe("Drill 2: systematic crash sweeps (process death on the k-th store write)", () => {
     it("forward publication: for every k, before and after, safety holds and recovery reaches one terminal decision", async () => {
@@ -1431,7 +1426,7 @@ export function defineDrill02(stores: StoreFactory): void {
     unresolved({
       guarantee:
         "a ROLLBACK durably proven never dispatched is resolved by a second takeover; an uncertain one stays frozen with the lease held and is never sent again",
-      today: "a takeover that died between taking the lease and POST /rollback leaves an unresolvable lease",
+      today: "a takeover that died after POST /rollback is followed by one that sends the same rollback again",
       holds: async () => {
         const cases = await recoverySweep();
         expect(provenUnsentWedges(cases)).toEqual([]);
@@ -1466,27 +1461,17 @@ export function defineDrill02(stores: StoreFactory): void {
 
     it("no rollback is sent while the takeover's EPOCH_INCREMENT is unwitnessed", async () => {
       const world = await epochWitnessBlip();
-      expect((await readLease(world))!.intent.action).toBe("ROLLBACK");
+      // The first lease write of a takeover keeps the original intent until the epoch is witnessed.
+      expect((await readLease(world))!.intent.action).toBe("PROMOTE");
       expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
       expect(world.vercel.productionDeploymentId).toBe("dpl-B");
     });
 
-    unresolved({
-      guarantee:
-        "the takeover records a durable pre-dispatch phase, so a retry confirms the epoch and then sends the rollback",
-      today: "a retry after an unwitnessed EPOCH_INCREMENT freezes on the never-sent rollback",
-      holds: async () => {
-        const world = await epochWitnessBlip();
-        await takeover(world);
-        expect(world.vercel.productionDeploymentId).toBe("dpl-A");
-        expect(await readLease(world)).toBeNull();
-      },
-      observed: async () => {
-        const world = await epochWitnessBlip();
-        expectFrozen(await settle(takeover(world)));
-        expect(world.vercel.productionDeploymentId).toBe("dpl-B");
-        expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
-      },
+    it("the takeover records a durable pre-dispatch phase, so a retry confirms the epoch and then sends the rollback", async () => {
+      const world = await epochWitnessBlip();
+      await takeover(world);
+      expect(world.vercel.productionDeploymentId).toBe("dpl-A");
+      expect(await readLease(world)).toBeNull();
     });
   });
 

@@ -153,12 +153,8 @@ async function failedFirstAppend(cipher: AesGcmPayloadCipher | PlaintextTestCiph
   return { world, retry: () => world.ledger.proposeGrant(args) };
 }
 
-// FINDING: F4. recoverOrEmergencyRollback replaces the shell lease with the ROLLBACK intent
-// before it appends EPOCH_INCREMENT. If Witness B misses that one write it throws
-// SettlementFreezeError and keeps the lease, as designed. But the lease now names a rollback
-// that was never sent to Vercel, and every later takeover starts by waiting for that intent to
-// settle, which can never happen. The EPOCH_INCREMENT is also already in Log A, so the epoch has
-// moved although the rollback did not happen.
+// F4, fixed on main: a takeover that lost the Witness B write for its EPOCH_INCREMENT keeps the
+// original intent in the shell lease, so a later takeover can finish.
 async function takeoverThatLostItsEpochWitness() {
   const world = makeWorld();
   const takeover = () =>
@@ -252,49 +248,17 @@ describe("findings from the load harness (src defects, minimal reproductions)", 
     expect(await world.logA.keys("payloads/op-f3-")).toHaveLength(2);
   });
 
-  unresolved({
-    guarantee: "F4: a takeover that lost its EPOCH_INCREMENT witness can be retried",
-    today: "F4: every retry of that takeover freezes on a rollback that was never sent",
-    holds: async () => {
-      const { takeover } = await takeoverThatLostItsEpochWitness();
-      expect((await takeover()).status).toBe("rolled_back");
-    },
-    observed: async () => {
-      const { world, takeover } = await takeoverThatLostItsEpochWitness();
-      for (let i = 0; i < 2; i++) {
-        const retried = takeover();
-        await expect(retried).rejects.toThrow(SettlementFreezeError);
-        await expect(retried).rejects.toThrow(/did not settle within 10 polls/);
-      }
-      expect((await world.coordinator.readLease())?.lease.intent.action).toBe("ROLLBACK");
-      expect(world.vercel.mutationCalls().filter((c) => c.method === "rollback")).toEqual([]);
-    },
+  it("F4: a takeover that lost its EPOCH_INCREMENT witness can be retried", async () => {
+    const { takeover } = await takeoverThatLostItsEpochWitness();
+    expect((await takeover()).status).toBe("rolled_back");
   });
 
-  unresolved(
-    {
-      guarantee: "F4 under load: a takeover with Witness B faults on recovers the shell lease",
-      today: "F4 under load: one lost EPOCH_INCREMENT witness leaves the shell lease stuck for the day",
-      holds: async () => {
-        const report = await runLoad(failingTakeoverDay);
-        expect(report.violations).toEqual([]);
-        expect(report.counts.publicationsEmergencyRolledBack).toBeGreaterThan(0);
-        expect(report.counts.publicationsSkipped).toBe(0);
-      },
-      observed: async () => {
-        const report = await runLoad(failingTakeoverDay);
-        expect([...report.violations].sort()).toEqual([
-          expect.stringMatching(
-            /^callerRecoverable: shell lease for edition-load-0 could not be recovered: SettlementFreezeError: .* did not settle within 10 polls/,
-          ),
-          "restrictionsFinalized: EPOCH_INCREMENT:2 still PENDING_DURABLE before the primary was destroyed",
-        ]);
-        expect(report.counts.publicationsEmergencyRolledBack).toBe(0);
-        expect(report.counts.publicationsSkipped).toBe(2);
-      },
-    },
-    120_000,
-  );
+  it("F4 under load: a takeover with Witness B faults on recovers the shell lease", async () => {
+    const report = await runLoad(failingTakeoverDay);
+    expect(report.violations).toEqual([]);
+    expect(report.counts.publicationsEmergencyRolledBack).toBeGreaterThan(0);
+    expect(report.counts.publicationsSkipped).toBe(0);
+  }, 120_000);
 });
 
 drillEvidence("load-findings", () => ({ simulated: true }));
