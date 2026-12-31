@@ -1,17 +1,18 @@
 import { writeFile } from "node:fs/promises";
 
-function part(raw, key, simulated) {
+function part(raw, key) {
   try {
     const data = JSON.parse(raw)[key];
-    if (typeof data.passed === "boolean" && data.simulated === simulated) return data;
+    if (typeof data.passed === "boolean" && typeof data.simulated === "boolean") return data;
   } catch { /* Missing job output is a failed measurement. */ }
-  return { passed: false, simulated, errors: 1 };
+  return { passed: false, simulated: true, errors: 1 };
 }
 
-const orders = part(process.env.ORDERS_REPORT, "orders", true);
-const edge = part(process.env.EDGE_REPORT, "edge", false);
+const orders = part(process.env.ORDERS_REPORT, "orders");
+const edge = part(process.env.EDGE_REPORT, "edge");
 const result = {
-  orders, edge, passed: orders.passed && edge.passed,
+  orders, edge, passed: orders.passed && !orders.smoke && edge.passed && !edge.simulated &&
+    edge.completed >= 100_000 && edge.throttled === 0,
   limitations: ["deployed_webhook_ingress", "production_database_pool", "worldwide_player_latency"],
 };
 await writeFile(process.argv[2], JSON.stringify(result, (key, value) => {

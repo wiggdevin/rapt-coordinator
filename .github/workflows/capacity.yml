@@ -1,0 +1,103 @@
+name: Capacity
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_path:
+        description: Head path under the staging bucket prefix
+        required: true
+        default: v2/head.json
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-capacity
+  cancel-in-progress: false
+
+jobs:
+  orders:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_DB: capacity
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d capacity"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    outputs:
+      report: ${{ steps.measure.outputs.report }}
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22.18.0
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts && npm run build
+      - id: measure
+        env:
+          DATABASE_DIRECT_URL: postgresql://postgres@127.0.0.1:5432/capacity
+        run: |
+          status=0
+          node tests/staging/capacity/orders.mjs "$RUNNER_TEMP/orders.json" || status=$?
+          echo "report=$(cat "$RUNNER_TEMP/orders.json")" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+  edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: staging
+    outputs:
+      report: ${{ steps.measure.outputs.report }}
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22.18.0
+          package-manager-cache: false
+      - id: measure
+        env:
+          EDGE_BASE_URL: ${{ vars.EDGE_BASE_URL }}
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+        run: |
+          status=0
+          node tests/staging/capacity/edge.mjs "$RUNNER_TEMP/edge.json" "$MANIFEST_PATH" || status=$?
+          echo "report=$(cat "$RUNNER_TEMP/edge.json")" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+  aggregate:
+    needs: [orders, edge]
+    if: "!cancelled() && github.ref == 'refs/heads/main'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Combine measurements
+        env:
+          ORDERS_REPORT: ${{ needs.orders.outputs.report }}
+          EDGE_REPORT: ${{ needs.edge.outputs.report }}
+        run: node tests/staging/capacity/aggregate.mjs "$RUNNER_TEMP/capacity.json"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: "!cancelled()"
+        with:
+          name: capacity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/capacity.json
+          if-no-files-found: error
+          retention-days: 14
