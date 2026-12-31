@@ -21,14 +21,16 @@ the lease held. A write that succeeds does not prove that nothing was lost: see
 | Message | What it means |
 | --- | --- |
 | `S3 unavailable`, `Witness B unreachable` | Availability. Not damage by itself. |
-| `S3 authorization failed` | A key or a permission. Not damage by itself. |
+| `S3 authorization failed` | A key or a permission. Not damage by itself. Once #9 lands, a read-only inspection of a damaged signed ledger can show only this, so treat it as possible damage. |
 | `Log A truncated behind Witness B`, `Log A tail truncated`, `Missing Log A prefix` | Entries are missing. The most dangerous case. |
 | `Witness B head_hash mismatch at seq N` | Log A or Witness B was rewritten, or a write took the place of a lost entry. |
 | `Witness B fork`, `Witness B gap`, `Witness B delete marker`, `Witness B version disappeared`, `Missing or hidden Witness B version`, `Invalid Witness B record` | Witness B is damaged. |
 | `Sequence gap in Log A`, `Listed object missing or changed` | An entry or another object is missing or changed. |
 | `Hash-chain fork at seq N`, `Corrupt entry_hash`, `Invalid Log A entry or digest`, `Epoch regression at seq N` | An entry was changed. |
 | `Missing replayable payload blob`, `Corrupt payload blob digest`, `Missing payload metadata`, `Invalid proposal payload` | A payload is missing or changed. |
-| `Invalid baseline checkpoint` | A checkpoint does not fit the witness, for example an empty or older Witness B. Once #9 lands, also a reader that lacks the signed-checkpoint settings. |
+| `Invalid baseline checkpoint` | A checkpoint does not fit the witness, for example an empty or older Witness B. Once #9 lands, also a reader built without the signed-checkpoint settings. The environment loader refuses to start that way in `staging` and `production`. |
+| `Invalid signed checkpoint` | Once #9 lands: an empty or older Witness B, a missing or changed checkpoint segment, or a wrong ledger ID or public key. It sets the audit fence. |
+| `Full audit required after ...` | Once #9 lands: `audit/fence.json` is set. Grants stop, and a restriction returns `witnessed: false`. Only a clean full `audit()` that can write and delete on R2 clears it. Never delete the object. |
 | `Atomic decision mutex mismatch for ...`, `Invalid decision record`, `Decision key mismatch` | A `decisions/` object is missing, changed or disagrees with the log. |
 | `Duplicate PROPOSE for op_id ... at seq N`, `Duplicate sequenced decision for op_id ...`, `ABORT ... ref_seq mismatch ...`, `COMMIT ... invalid proposal association ...` | Writers raced and the log itself is now invalid. No function removes an entry. |
 | `Payload authentication failed` | Wrong or missing payload key or key label, or a `RAPT_ENVIRONMENT` different from the writer's. |
@@ -70,9 +72,9 @@ by hand:
 | --- | --- |
 | `RecoveryFailClosedError` | Treat as damage. One message with this name, `Witness B unreachable`, reports a witness read that failed and is not damage by itself. Either way, write nothing and escalate. |
 | `StorageUnavailableError` | A store could not be reached. Not damage by itself. An inspection that hit it has failed. A write that threw it may still be recorded: read Log A before any repeat. If only Witness B is down, `recordRestriction` does not throw: it returns `witnessed: false`. |
-| `StorageAuthError` | See [storage credential rotation](storage-credential-rotation.md). |
+| `StorageAuthError` | See [storage credential rotation](storage-credential-rotation.md). Once #9 lands, a read-only inspection of a signed ledger may throw it for damage: see step 6 of "Safe to do". |
 | `ReconcileBusyError` | A reconciler holds the lock, or this one ran past its five minutes and may have done part of the work. Wait, then inspect again. |
-| `PayloadDecryptionError` | Wrong or missing payload key or key label, or a different `RAPT_ENVIRONMENT`. Do not change the key. Escalate. |
+| `PayloadDecryptionError` | Wrong or missing payload key or key label, or a different `RAPT_ENVIRONMENT`. Do not change the key. Escalate ([the ledger keys](README.md#the-ledger-keys)). |
 | `PrimaryHookError` | `Failed to mark restriction pending`: nothing was written to Log A. `Failed to finalize witnessed restriction`: it is written and witnessed, but the primary is not final. Keep the block either way. |
 | `ConditionalRequestConflictError` | Not damage by itself. For a ledger write, read the state, then repeat with the same `op_id` and arguments. From a publication or takeover, do not repeat it: read the lease and go to [stuck shell lease](stuck-shell-lease.md). |
 | `StorageSizeError` | A request over 16 MiB was not sent. Not damage. |
@@ -113,7 +115,10 @@ escalate. See [who runs live operations](README.md#who-runs-live-operations).
    - once #9 lands, after the copy, run a full `audit()` from a fresh reader.
 6. **Then, by result.** Today each of these ends frozen and escalated.
    - **Witness unreachable or key refused:** not damage by itself. The block
-     stays. Inspect again once access is back.
+     stays. Inspect again once access is back. Once #9 lands, a refused key while
+     inspecting a signed ledger may be damage instead: keep writers stopped,
+     copy the evidence and escalate. Do not rotate or revoke a key on that sign
+     alone.
    - **It succeeds, but `witnessedSeq < logASeq` or there are orphaned or pending
      decisions:** the protected operation may call
      `reconcilePendingDecisions(state.epoch)` only after every check in
@@ -139,6 +144,9 @@ lease release write too. Before a protected operation does any of these:
 - the inspection passed: every witness read succeeded and `reconstruct()`
   succeeded. Once #9 lands, a full `audit()` from a fresh reader succeeded too;
 - both checks below pass.
+
+A run of the operator CLI is not this inspection and does not clear anyone to
+reconcile or write ([why](README.md#inspecting-the-ledger)).
 
 If any of this fails, or you cannot tell, write nothing, keep the blocks and
 escalate.
@@ -186,9 +194,11 @@ If another reconciler holds the lock, it throws `ReconcileBusyError`: see
   withdrawals or commits.
 - Calling `witnessEntry` or `commitHead` to clear an error. Neither repairs
   damage, and a record written to Witness B cannot safely be taken back.
-- Editing or deleting anything under `log/`, `decisions/` or `payloads/`. A
-  `decisions/` object is the mutex, not a stale lock. Recomputing hashes only
-  moves the error.
+- Editing or deleting anything under `log/`, `decisions/` or `payloads/`, or,
+  once #9 lands, `checkpoint-segments/`, `checkpoint-index/`, `pending/` or
+  `audit/`. A `decisions/` object is the mutex, not a stale lock. Recomputing
+  hashes only moves the error. Deleting `audit/fence.json` hides the failure and
+  repairs nothing.
 - Restoring an old Log A copy together with an equally old witness copy. The pair
   agrees with itself and plays cards withdrawn since.
 - Deleting a B2 version, or uploading a "correct" one. A delete leaves a marker

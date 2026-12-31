@@ -5,7 +5,7 @@ The drill workflow and the live storage tests are on `main`. The `chaos` and
 
 ## Known problems at the heads checked
 
-Checked with `main` `ef5476e` and PR 7 `2a85457`.
+Checked with `main` `ef5476e`, PR 7 `b1a0174` and PR 9 `08d9edc`.
 
 - Until PR 7 merges, `main` has no `chaos` or `load` tests. Those suites, and
   `all`, are red: the gate says `no tests found (or all skipped)` and
@@ -14,8 +14,13 @@ Checked with `main` `ef5476e` and PR 7 `2a85457`.
   runs as a failing test, and its drill says
   `unresolved_guarantees must be numeric zero`. PR 7's description lists them.
   Read it before you blame `src/` for a red run.
-- `drill-manifest.json` holds expected pass counts. PR 7 has to update them to its
-  own tests, so `expected N passes, got M` can appear where nothing fails.
+- `drill-manifest.json` holds expected pass counts. PR 7's counts match its
+  tests, so `expected N passes, got M` comes with a failing test in the same file.
+- Once #9 lands, `live` and `all` are red. `staging` then needs
+  `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, and the
+  workflow passes neither. The gate shows only
+  `tests/storage/live/staging.test.ts test #N failed`. The workflow needs a
+  change.
 
 ## Start a drill
 
