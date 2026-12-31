@@ -6,11 +6,15 @@ its label `WAL_AES_GCM_KEY_ID` (`default` when unset), and the earlier keys in
 Checked against `main` at `ef5476e`.
 
 Live values and live operations stay inside a protected GitHub Actions
-environment: see [who runs live operations](README.md#who-runs-live-operations).
-**No workflow rotates this key yet, and a person cannot do it by hand:** GitHub
-never shows a saved secret again, so only a job inside the environment can move
-the old key. Keep things as they are and escalate to the owner. The steps below
-are what that job must do, in this order.
+environment (see [who runs live operations](README.md#who-runs-live-operations)),
+with one exception: the Lead creates this key and keeps its second copy in the
+owner's vault, saved there first and only then in the GitHub environment.
+
+**No workflow rotates or checks this key yet.** Do not start a rotation until one
+can run the checks in steps 1, 3 and 5. Keep things as they are and escalate to
+the owner. The steps below are the order a rotation must follow. GitHub never
+shows a saved secret again, so the old keys come from the vault. Never trust a
+vault value you have not compared with the one in use.
 
 ## Know this first
 
@@ -19,14 +23,22 @@ are what that job must do, in this order.
 - Payload objects and cache bundles are encrypted. Once #9 lands, checkpoint
   segments are too. Log entries, decisions, locks and witness records are not.
 - Nothing re-encrypts old objects. **Keep every old key for good.**
-- Start-up checks only the format. A process with a wrong key starts, and can
-  write, without any error.
-- **Once #9 lands,** a process that cannot decrypt the latest checkpoint cannot
-  record a withdrawal or deletion either: the call fails and nothing is written.
-- **There is no agreed backup of this key.** A secret that is overwritten or
-  deleted is gone, and every record under it with it. The owner must decide how a
-  second copy is held before real data depends on a key. A workflow must never
-  print or upload a key: this repository is public.
+- Start-up checks only the format. A process with a wrong key starts, and on
+  `main` it can publish. It can usually record withdrawals and deletions too, so
+  a successful one shows nothing about the key. While a proposal in the log is
+  still unwitnessed, the same call fails with `Payload authentication failed` on
+  `main`, and returns `witnessed: false` once #9 lands: send it again with the
+  same `op_id` once the key is right.
+- **Once #9 lands,** a process on a signed ledger that cannot open a record it has
+  to read fails its reads and publications with `Payload authentication failed`,
+  and refuses publications until it is restarted. It does not open closed records
+  behind the last checkpoint, so a missing old key can go unseen until `audit()`.
+- A process that holds a new key the others lack can still publish records they
+  cannot read.
+- **The second copy of this key lives in the owner's vault,** with its label. A
+  key that exists only in GitHub is a setup fault: tell the owner before real
+  data depends on it. Keep every old key there too. A workflow must never print
+  or upload a key: this repository is public.
 
 ## When to rotate
 
@@ -42,25 +54,34 @@ The rule: every process can read the new key before any process writes with it.
 1. Run a full read of the ledger (see [Check it worked](#check-it-worked)). If it
    fails now, stop: [witness fork or gap](witness-fork-or-gap.md). Save a
    [record of the witness head](README.md#inspecting-the-ledger).
-2. Create a new random 32-byte key and a label that was never used before
-   (letters, digits, `_`, `.`, `-`).
+2. The Lead creates a new random 32-byte key and a label that was never used
+   before (letters, digits, `_`, `.`, `-`), and saves both in the owner's vault
+   before anything is saved in GitHub.
 3. **Add, do not switch.** Add the new key to `WAL_AES_GCM_HISTORICAL_KEYS_JSON`
    under the new label, and keep every key that is already there. Leave the
-   active key and label as they are.
+   active key and label as they are. GitHub drops whatever the new object leaves
+   out, so save it under a temporary name first, have a run confirm that every
+   label already held is there with the same value, and only then save it under
+   the real name. Delete the temporary one.
 4. Restart every process that opens the ledger: publisher, reconciler, takeover,
    checkpoint job, every reader, and whatever records withdrawals and deletions.
    Do not go on while one of them still runs the old settings.
-5. **Switch.** Secrets are saved one at a time and can never be read back by a
-   person. A wrong mix can write a record that nothing can ever read, and saving
-   over the only copy of a key loses it. Do exactly this:
+5. **Switch.** Secrets are saved one at a time and GitHub never shows them
+   again. A wrong mix can write a record that nothing can ever read. Do exactly
+   this:
    1. `WAL_AES_GCM_HISTORICAL_KEYS_JSON`: add the old key under its old label
       (`default` if no label was set). The object now holds both keys. Never
       change the value under a label that is already there.
-   2. `WAL_AES_GCM_KEY_ID`: the new label.
-   3. `WAL_AES_GCM_KEY_HEX`: the new key.
-   4. In a new run, check without printing anything that the active label is the
+   2. In a new run, check without printing anything that the object's entry
+      under the old label is the same as `WAL_AES_GCM_KEY_HEX`, and that every
+      other label it held is still there. If not, the vault does not hold the key
+      in use: remove the old label from the object again, do not save over
+      `WAL_AES_GCM_KEY_HEX`, and escalate.
+   3. `WAL_AES_GCM_KEY_ID`: the new label.
+   4. `WAL_AES_GCM_KEY_HEX`: the new key.
+   5. In a new run, check without printing anything that the active label is the
       new one and that the object holds the active key under it.
-   5. Only when that passes, `WAL_AES_GCM_HISTORICAL_KEYS_JSON`: remove the
+   6. Only when that passes, `WAL_AES_GCM_HISTORICAL_KEYS_JSON`: remove the
       active label. Keep every other entry.
 
    From the first save until the last, a process that starts refuses its
@@ -99,23 +120,36 @@ whoever holds it and a copy of the storage.
 
 ## If it is lost
 
-Every record under that label becomes unreadable and the ledger fails closed.
-Only another copy of the key can bring it back. Never make a new key and give it
-the old label.
+1. Stop all publishing and the checkpoint job.
+2. If anything may have been published while GitHub held another value, save
+   nothing over it and escalate: that value may be the only key for those
+   records.
+3. Otherwise the Lead saves the key again from the owner's vault, under the same
+   label.
+4. Keep publishing stopped until a full read passes
+   ([check it worked](#check-it-worked)). Nothing runs one on a live ledger yet,
+   so escalate.
 
-Once #9 lands, withdrawals and deletions fail too. Block the card or order where
-it is served ([safe to do](witness-fork-or-gap.md#safe-to-do); nothing does that
-for you yet), give the owner the list, and send each failed call again with the
-same `op_id` once the key works.
+If the vault has no copy either, every record under that label is unreadable for
+good and the ledger fails closed. Never make a new key and give it the old label.
+
+Until the key is back, reads fail. If the secret is missing, no process starts, so
+withdrawals and deletions are not recorded either: keep them, and send each one
+with its `op_id` once the key is back. Do not save another key to get processes
+running. Block the card or order where it is served
+([safe to do](witness-fork-or-gap.md#safe-to-do); nothing does that for you yet),
+give the owner the list, and send again, with the same `op_id`, every call that
+failed or returned `witnessed: false`.
 
 ## Check it worked
 
-A full read decrypts every payload the log refers to. From a fresh process:
+A full read decrypts every payload the log refers to. From a fresh process inside
+the environment:
 
-- `reconstruct()` succeeds. Through the operator CLI this is
-  `ledger verify --replay` (once #11 lands, and its workflow exists). Not on a
-  signed ledger (#9): the command has no checkpoint keys and reports
-  `replay_checkpoint_invalid` even when the ledger is healthy.
+- `reconstruct()` succeeds. Nothing runs this on a live ledger yet. The operator
+  CLI (once #11 lands) cannot: in `staging` and `production` it refuses `--replay`
+  and takes no payload key, so its `ok` says nothing about this key. A CLI run
+  does not clear anyone to reconcile or write.
 - **Once #9 lands,** a ledger with signed checkpoints skips closed records behind
   the checkpoint. Only `audit()` proves that all of them still decrypt. No
   workflow or command runs it yet.
@@ -134,17 +168,18 @@ A full read decrypts every payload the log refers to. From a fresh process:
 Always keep the new key, for good. A record may already use it.
 
 - **After step 3 or 4:** nothing to undo.
-- **Part way through step 5:** once its first save is done, the object holds both
-  keys. To go back, do parts 2 to 5 with the old label and the old key. To go on,
+- **Part way through step 5:** once part 2 has passed, the object holds both
+  keys. To go back, do parts 3 to 6 with the old label and the old key. To go on,
   do them with the new ones.
-- **After step 5:** do all five parts with old and new swapped. The first save
+- **After step 5:** do all six parts with old and new swapped. The first save
   adds the new key under the new label to the object.
 
 The same rules hold if a roll back stops part way.
 
 ## Never
 
-- Remove a key from the historical object, except the active one in save 5.
+- Save a key in GitHub that is not already in the owner's vault.
+- Remove a key from the historical object, except the active one in save 6.
 - Overwrite `WAL_AES_GCM_KEY_HEX` while the historical object does not hold its
   current value.
 - Reuse a label for a different key, or write one label twice in the JSON

@@ -13,9 +13,10 @@ takes one secret, and nothing calls it.
 Live values and live operations stay inside a protected GitHub Actions
 environment: see [who runs live operations](README.md#who-runs-live-operations).
 **No workflow rotates these yet.** Do not start a planned rotation: escalate to
-the owner. Revoking a leaked secret in the Stripe Dashboard is the one step to
-take by hand. Do not copy a replacement to your machine. Apart from that, the
-steps below are what that workflow must do.
+the owner. Making and revoking keys in the Stripe Dashboard is done by hand, by
+the Lead or the owner: no automation holds a Stripe admin login. A leaked secret
+is revoked at once. Do not copy a replacement to your machine. The other steps
+below are what that workflow must do.
 
 ## Know this first
 
@@ -53,13 +54,18 @@ that is the time you chose. After that, create another key.
 
 ## API key: leaked
 
-1. In Stripe, expire the key **now**.
-2. Read its
+1. The Lead or the owner opens the key's menu on Stripe's
+   [API keys](https://dashboard.stripe.com/apikeys) page and picks **Expire key**,
+   not Rotate. Check the mode: live and test keys are separate.
+2. **Prove it:** no usable row for that key remains, and any call still made with
+   it shows 401 `api_key_expired` in the request logs. Our service will not tell
+   you: it reports a refused key as `stripe_unavailable`, like an outage.
+3. Read its
    [request log](https://docs.stripe.com/keys-best-practices) for calls you did
    not make. If it was a full secret key, also check refunds, payouts and account
    changes.
-3. Escalate to have a new restricted key deployed (see Know this first).
-4. Start the failed checkouts again (below).
+4. Escalate to have a new restricted key deployed (see Know this first).
+5. Start the failed checkouts again (below).
 
 ## What fails while the key is wrong
 
@@ -97,7 +103,8 @@ deploy again before Stripe expires it.
 
 A holder can forge payment events, including "paid".
 
-1. In Stripe, roll the secret and expire the old one **now**.
+1. The Lead or the owner opens the endpoint under Workbench, Webhooks, picks
+   **Roll secret** and expires the old one **now**.
 2. Escalate to have only the new one deployed. Never set a leaked value as
    `previousSigningSecret`. **Step 1 does not protect our side:** the running
    service accepts the old secret until this is live. If that cannot happen at
@@ -108,7 +115,12 @@ A holder can forge payment events, including "paid".
    Dashboard. No workflow can block a card yet, so give the owner the order
    numbers. Stripe [retries for up to 3 days](https://docs.stripe.com/webhooks);
    after that, resend from the Dashboard (up to 15 days).
-4. Check against Stripe every order marked paid, and every card turned off by a
+4. **Check that the old secret is dead:** every instance, older deployments that
+   still answer too, has been restarted or removed, with the new secret as
+   `signingSecret` and no `previousSigningSecret`. A delivered event proves only
+   the instance that took it. If you cannot show this for all of them, treat the
+   old secret as live.
+5. Check against Stripe every order marked paid, and every card turned off by a
    refund or dispute, since the leak. A forged event can do either. Nothing turns
    a card back on by itself: escalate.
 

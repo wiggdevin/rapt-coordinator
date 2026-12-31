@@ -16,8 +16,9 @@ Live values and live operations stay inside a protected GitHub Actions
 environment: see [who runs live operations](README.md#who-runs-live-operations).
 **No workflow rotates these keys yet.** Do not do it by hand. Keep things as
 they are and escalate to the owner. The steps below are what that workflow must
-do. Revoking a leaked token in Cloudflare is the one step to take by hand. Do
-not copy a replacement to your machine.
+do. Cloudflare tokens are the exception: the Lead or the owner makes and revokes
+them by hand, because no automation holds an admin login. Do not copy a
+replacement to your machine.
 
 ## Know this first
 
@@ -32,7 +33,10 @@ not copy a replacement to your machine.
   shows a saved secret again, and roll back needs the old value.
 - **Never delete an old `EDGE_MANIFEST_SIGNING_KEY` value.** Keep it as long as
   anyone may hold a reference made with it.
-- There is no agreed backup of these keys. The owner decides that.
+- No second copy of these two keys is agreed yet. A saved GitHub secret cannot
+  be read back, so ask the owner to have new edge keys saved in the owner's vault
+  first and only then in GitHub, as the ledger's keys are. The reference key
+  matters most: it cannot be replaced once a restriction is published.
 - **Before you need it:** ask the owner to build a second, unused public key into
   every player, with its private key saved in a protected environment that no
   running job uses. A leaked key can then be replaced without waiting for a
@@ -151,13 +155,19 @@ remove the leaked key from `previousRefs`, references made with it stop working.
 2. Put it in the protected environment and restart the publisher, the link minter
    and whatever runs the media deletion sweeps. They read it once.
 3. Check one publish and one new media link.
-4. Wait 5 minutes, the longest life of a signed link, then revoke the old token.
+4. Wait 5 minutes, the longest life of a signed link. Then the Lead or the owner
+   revokes the old token and
+   [proves it is dead](leaked-secret.md#revoke-at-the-provider-and-prove-it).
 
 **Roll back:** until step 4 the old token still works. If you no longer hold it,
 create another.
 
-**Leaked:** revoke at once. Publishing and media links fail until a new token is
-in place, and after 10 minutes every card shows as unavailable. Revoke anyway.
+**Leaked:** the Lead or the owner revokes it at once, in the Cloudflare dashboard
+under R2, Account Details, Manage next to API Tokens. **Prove it:** the token you saw there before is no
+longer listed ([what counts](leaked-secret.md#revoke-at-the-provider-and-prove-it)),
+and a publisher that still holds it fails with `R2 get failed: 401` or `403`.
+Publishing and media links fail until a new token is in place, and after 10
+minutes every card shows as unavailable. Revoke anyway.
 Then treat the customer photos as read, changed or deleted (they have no backup)
 and tell the owner. Run the health check on the head and shards before you trust
 them. It does not read `v2/jwks.json`: publish that again from your own public

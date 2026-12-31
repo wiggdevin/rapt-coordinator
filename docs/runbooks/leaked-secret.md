@@ -12,11 +12,12 @@ pull request, an issue, a chat or a shared screen.
    user can read workflow logs and download artifacts. A value shown as `***` in
    one place can be readable in another.
 3. Cancel the job that is printing it. Do not run it again.
-4. **Revoke it at the provider** (table below). This needs no value and is the
-   one live step to take by hand
-   ([who runs live operations](README.md#who-runs-live-operations)). For a key
-   that nobody can revoke (marked below), remove the public copies first.
-5. Tell the owner.
+4. **Tell the Lead or the owner at once,** with the name and where it appeared.
+5. **The Lead or the owner revokes it by hand at the provider** and then
+   [proves it is dead](#revoke-at-the-provider-and-prove-it). No automation or
+   agent holds a provider admin credential. Revoking needs no copy of the leaked
+   value ([who runs live operations](README.md#who-runs-live-operations)). For a
+   key that nobody can revoke (marked below), remove the public copies first.
 
 Do not copy a replacement to your machine. Putting a new value in place needs a
 protected workflow, and none exists yet, so keep that operation frozen and
@@ -60,22 +61,51 @@ misses formats, each looks in only some places, and a green scan proves nothing.
 | Edge publisher and media R2 token (`rapt-private` #5) | Revoke the token in Cloudflare | [Edge keys](edge-manifest-key-rotation.md#the-r2-token-for-the-edge-and-media-buckets) |
 | `EDGE_MANIFEST_ES256_PRIVATE_KEY`, `EDGE_MANIFEST_SIGNING_KEY` (`rapt-private` #5) | Cannot be revoked: needs player or publisher releases | [Edge keys](edge-manifest-key-rotation.md) |
 | Signed media link | Nothing to revoke: it dies within 5 minutes | If links keep leaking, stop what logs them. Ask the owner before revoking the edge R2 token: it takes every card down |
-| Stripe API key or webhook secret | Expire it now in Stripe | [Payment keys](payment-key-rotation.md) |
+| Stripe API key or webhook secret | Expire the key, or roll the secret, in Stripe | [Payment keys](payment-key-rotation.md) |
 | `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` | Delete the key, or rotate the signing secret, in Resend | [Mail keys](mail-key-rotation.md) |
-| Vercel token | Delete it in Vercel | Check deployments and aliases for changes you did not make. If the token could deploy, or you find one, replace every secret kept in those projects. Otherwise replace at least those not marked sensitive: it could read them. A held release may need [stuck shell lease](stuck-shell-lease.md) |
-| `PRODIGI_API_KEY`, Cardly key | Revoke it with the vendor | Check for orders you did not place, then [print vendor outage](print-vendor-outage.md) for dead jobs |
+| Vercel token | The person who made it deletes it in Vercel | Check deployments and aliases for changes you did not make. If the token could deploy, or you find one, replace every secret kept in those projects. Otherwise replace at least those not marked sensitive: it could read them. A held release may need [stuck shell lease](stuck-shell-lease.md) |
+| `PRODIGI_API_KEY`, Cardly key | Replace it in the vendor's dashboard | Treat the old key as live until the vendor confirms it is not. Check for orders you did not place, then [print vendor outage](print-vendor-outage.md) for dead jobs |
 | `PRINT_CALLBACK_TOKEN_SECRET`, `..._PREVIOUS` | Cannot be revoked at a provider: escalate. The replacement must also remove `..._PREVIOUS`. **Never put a leaked value there** | Once replaced, callbacks for earlier orders are refused. Polling covers them |
 | One print callback address (`?token=...`) | Nothing to revoke: it can only make the service read that order again | Delete the log once checked |
-| `DATABASE_URL`, `DATABASE_DIRECT_URL` | Reset the database password at the provider, then end every open database session | Services stay down until the new one is in place. Check database logs |
+| `DATABASE_URL`, `DATABASE_DIRECT_URL` | Close off the role named in the address and end its sessions ([how](#revoke-at-the-provider-and-prove-it)). The app has its own login role (`rapt-private` #4), which a dashboard password reset does not change | Services stay down until the new one is in place. Once #4 lands, check people, passkeys, sessions and invites for anything you cannot explain: a new password does not remove them |
+| Owner recovery token (`rapt-private` #4) | It enrolls nothing until an operator has run the recovery with its digest. Not run yet: tell them not to run it, then make a new token. Already run: enroll with it now (30 minutes), or have the recovery run again with a new token's digest, which ends the old invite and removes the owner's passkeys | If someone else may have used it, escalate at once |
 | `BETTER_AUTH_SECRET` (`rapt-private` #4) | Cannot be revoked at a provider: escalate to have it replaced. Signed-in operators then sign in again | Check that `BETTER_AUTH_SECRETS` and `AUTH_SECRET` are unset: the sign-in library reads them too |
 | Console session cookie (`rapt-private` #4) | Sign that session out. If you cannot, escalate to have `BETTER_AUTH_SECRET` replaced | Check what that operator approved |
 | Operator enrollment token (`rapt-private` #4) | If it is yours and unused, enroll with it now. It lasts 30 minutes | If someone else may have used it, escalate at once. No route or workflow removes a passkey or person yet |
 | Android upload keystore and passwords (`RAPT_UPLOAD_...`) | Ask for an upload key reset in Play Console | Replace the keystore in the release environment. Remove the old upload fingerprint from `assetlinks.json` if it is there |
-| `PLAY_SERVICE_ACCOUNT_JSON` | Delete that key in Google Cloud | Check Play Console for releases you did not make |
+| `PLAY_SERVICE_ACCOUNT_JSON` | Delete that key in Google Cloud. If it may have been used, disable the service account too | Check Play Console for releases you did not make |
 | GitHub personal token | Revoke it in GitHub settings | Check repository and environment changes |
 | A card code or card link | Do not paste it anywhere else | Tell the owner: revoke and reissue that card |
 | A Cloudflare, Backblaze, GitHub or provider **account** login or admin key | Reset it and end its sessions | It can create other keys: check for new ones, then rotate everything it could read |
 | Anything else | Treat it as the most powerful thing it could be | Revoke, then ask the owner |
+
+## Revoke at the provider and prove it
+
+The Lead or the owner does this in the provider's console. Do not test a leaked
+value yourself: that copies it again. Button names are from the providers'
+documents on 2026-12-31 and can move.
+
+A "no longer listed" check counts only if you saw that entry in the same list,
+account and mode before you removed it. A Cloudflare user token shows only to the
+person who made it, and an account token only to its maker or a Super
+Administrator. If you never saw the entry, treat the value as live and escalate.
+
+| Credential | Where and what | Proof that the old value is dead |
+| --- | --- | --- |
+| Cloudflare R2 token | R2, Account Details, Manage next to API Tokens ([about R2 tokens](https://developers.cloudflare.com/r2/api/tokens/)). Revoke the token | The token you removed, known by its name, is no longer listed. A process that still holds it gets an authorization error |
+| Backblaze B2 key | Application Keys page, Delete Key | Its keyID is no longer listed. Allow a few minutes. Backblaze does not say that this ends a session already opened with the key, which can last 24 hours |
+| Stripe API key | [API keys](https://dashboard.stripe.com/apikeys), in the key's own mode, live or test: the key's menu, Expire key. Do not use Rotate: it puts a new live key on your screen | No usable row for it remains. A call still made with it shows 401 `api_key_expired` in the request logs |
+| Stripe webhook secret | Workbench, Webhooks, the endpoint's menu: Roll secret, expiring the old one at once | Stripe stops signing with it, but our service accepts it until every instance is redeployed: [payment keys](payment-key-rotation.md#webhook-secret-leaked) |
+| Resend API key | [API keys](https://resend.com/api-keys), More options, Remove API key | No longer listed (note its name first), which Resend says revokes it at once. Check Logs for later successful requests, if the filter still offers the key |
+| Resend webhook secret | The webhook's page in the Resend dashboard: rotate the signing secret. The old one still signs for 24 hours | Only our service's setting ends it: [mail keys](mail-key-rotation.md#webhook-secret-planned-or-leaked) |
+| Vercel token | [Account Tokens](https://vercel.com/account/tokens) of the person who made it. Only they can delete it | No longer listed. A process that still holds it reports `Vercel rejected token (401)` or `Vercel invalidToken (403)` |
+| GitHub personal token | The account that made it: Settings, Developer settings, Personal access tokens (Fine-grained or Classic): Delete | No longer listed |
+| Google service account key | Cloud console, Service accounts, the account, Keys: Delete | Its key ID is gone from Keys. Tokens already issued from it work for up to an hour, or longer if so configured, unless the account is disabled |
+| Android upload key | Play Console, Play app signing: Request upload key reset | Google documents no check. Treat the old key as live until the time Google gives for the new one. If none is given, ask Play support and leave the incident open |
+| Database login role (the app's) | The provider's SQL editor: `alter role <login role> nologin`, then end that role's sessions. The statement holds no secret. A new password needs a protected step, which does not exist yet | `pg_roles` shows `rolcanlogin` false and `pg_stat_activity` shows no session of the role |
+| Database admin password | The provider's database settings: reset the password, then end its sessions | No session of the role from before the reset remains. A pooler can accept the old password for a few minutes. Also look for login roles you did not create |
+| Prodigi or Cardly key | Prodigi: settings, Show API keys, regenerate (live and sandbox are separate). Cardly: Settings, API Keys, reissue | Neither documents a check, or that the old key stops at once. Ask their support to confirm, and leave the incident open until they do |
+| Account login or admin key | The account holder, on the provider's security page: reset it and end all sessions. Backblaze master key: Generate New Master Application Key | The old key or session is no longer listed, and the provider's audit log shows nothing by it after the reset. With no such check, leave the incident open |
 
 ## Check for misuse
 
@@ -87,8 +117,9 @@ turned off by a refund or dispute.
 
 ## Close
 
-- The new value works, checked inside its protected environment, and the old one
-  is refused.
+- The old value is [proven dead](#revoke-at-the-provider-and-prove-it), and the
+  new one works, checked inside its protected environment. For a key that nobody
+  can revoke, the incident stays open until the owner accepts what stays exposed.
 - The copies are gone.
 - You wrote down the name, time, place, what you revoked and what you checked.
   No values.

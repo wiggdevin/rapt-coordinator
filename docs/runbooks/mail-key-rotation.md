@@ -12,9 +12,10 @@ No mail host exists yet.
 Live values and live operations stay inside a protected GitHub Actions
 environment: see [who runs live operations](README.md#who-runs-live-operations).
 **No workflow rotates these yet.** Do not start a planned rotation: escalate to
-the owner. Deleting a leaked key or rotating a leaked signing secret in Resend
-is the one step to take by hand. Do not copy a replacement to your machine.
-Apart from that, the steps below are what that workflow must do.
+the owner. Making, deleting and rotating keys in Resend is done by hand, by the
+Lead or the owner: no automation holds a Resend admin login. A leak is dealt with
+at once. Do not copy a replacement to your machine. The other steps below are
+what that workflow must do.
 
 ## Know this first
 
@@ -54,10 +55,15 @@ retried mail that differs from its first try is refused and fails for good.
 
 ## API key: leaked
 
-1. **Delete the old key first.** It takes effect at once.
-2. Check the Resend logs for mail you did not send. If it was a full-access key,
+1. **Delete the old key first.** The Lead or the owner opens Resend's
+   [API keys](https://resend.com/api-keys) page, then the key's More options,
+   **Remove API key**. It takes effect at once.
+2. **Prove it:** the key is no longer listed. Also check Logs for later
+   successful requests, if the filter still offers the key. A sender that still
+   holds it defers its mail as refused (`api_key_rejected`, or HTTP 401).
+3. Check the Resend logs for mail you did not send. If it was a full-access key,
    also check API keys, domains and webhooks, and rotate the webhook secret.
-3. Escalate to have a new key deployed, ideally within 23 hours.
+4. Escalate to have a new key deployed, ideally within 23 hours.
 
 While the key is rejected, mail stays queued:
 
@@ -74,15 +80,27 @@ check the Resend logs first.
 
 ## Webhook secret: planned or leaked
 
-1. [Rotate the signing secret](https://resend.com/docs/api-reference/webhooks/rotate-signing-secret)
-   in Resend. For 24 hours it signs with the old and the new one.
+1. The Lead or the owner rotates the signing secret on the webhook's page in the
+   Resend dashboard. For 24 hours Resend signs with the old and the new one.
+   Resend's documents describe rotation only through its
+   [API](https://resend.com/docs/api-reference/webhooks/rotate-signing-secret),
+   which needs a full-access key and returns the new secret. If the page has no
+   rotate control, that is the owner's call, and after a leak ask the owner to
+   take the webhook route offline meanwhile.
 2. Set `RESEND_WEBHOOK_SECRET` and restart the webhook host: within 24 hours when
    planned, at once when leaked. The host accepts only the value it is set to.
 3. Check that the webhook is still enabled in Resend (it turns off one that keeps
    failing) and that deliveries succeed. **Success in the first 24 hours does not
-   show which value is loaded,** because Resend signs with both. Confirm that the
-   running host refuses a message signed with the old value only (at once after a
-   leak), and check deliveries again after the 24 hours.
+   show which value is loaded,** because Resend signs with both.
+4. **Prove that the old secret is dead,** at once after a leak: the running host
+   refuses a test message signed with it. A job can make one while the old value
+   is still under its old secret name; no such job exists yet. Without it, wait
+   out the 24 hours. Resend then signs only with the new secret, so a delivery
+   that succeeds proves the host that took it holds the new one, and it accepts
+   nothing else.
+5. Either proof covers only one instance. Replace or remove every other one, older
+   deployments too, before you call the old secret dead. Then check deliveries
+   again after the 24 hours.
 
 If you miss the 24 hours, deliveries fail. Resend
 [retries for about a day](https://resend.com/docs/webhooks/retries-and-replays),
