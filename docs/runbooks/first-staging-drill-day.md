@@ -38,12 +38,12 @@ without an error.
 | 1 | `chaos` | The workflow and artifact upload work. Uses no secrets. | Red |
 | 2 | `live` | The storage checks pass on the real staging providers. | Red until PR 13 |
 | 3 | `load` | The simulated customer day. Uses no secrets. | Red |
-| 4 | `all` | The gate. Only this counts. | Red |
+| 4 | `all` | The gate. Only this can count (section 3). | Red |
 
 ```sh
 gh workflow run staging-drills.yml --ref main -f suite=chaos
 gh run list --workflow staging-drills.yml --limit 3
-gh run watch <run-id>
+gh run watch <run-id> --exit-status
 ```
 
 If a `live` or `all` run fails in the live step or is interrupted, it can leave
@@ -52,7 +52,11 @@ before the next `live` or `all` run.
 
 ## 3. A green gate
 
-An `all` run on `main` with every line true:
+**A green run is not yet a staging drill.** `chaos` and `load` run on in-memory
+stores today. A run counts only when the gate reports provider-backed evidence,
+and that needs a gate change that is not on `main` yet.
+
+A green gate is an `all` run on `main` with every line true:
 
 - [ ] The job is green.
 - [ ] `summary.json`: `deployment_gate: true`, `success: true`,
@@ -76,7 +80,7 @@ gate.
 ## 4. The red you should expect
 
 Read the error lines of the gate step, "Require coverage, evidence and load
-budgets": `gh run view <run-id> --log-failed`
+budgets": `gh run view <run-id> --attempt <attempt> --log-failed`
 
 | `main` holds | `chaos` and `load` print |
 | --- | --- |
@@ -97,8 +101,9 @@ A suite with failed tests also prints `test step did not succeed`,
 
 **Until PR 13 merges**, `live` and `all` also print
 `tests/storage/live/staging.test.ts test #1 failed` and `test #2 failed`,
-because the workflow does not pass the checkpoint settings yet. Do not add them
-by hand: PR 13 makes new ones for each run (confirm after merge: PR 13).
+because the workflow does not pass the checkpoint ledger ID and public key yet.
+Do not add them by hand: PR 13 makes new ones for each run (confirm after merge:
+PR 13).
 
 **Anything else is new.** That includes another file or test number,
 `unhandled error`, `retried`, `unexpected skip/todo`,
@@ -109,8 +114,9 @@ Never loosen the manifest, the skip list or the thresholds to get green.
 ## 5. Copy into the status file
 
 Do this for every run, in the Lead's status file. The artifact is deleted after
-14 days. A run that is interrupted, or fails the settings check or the
-sensitive-value check, has no artifact.
+14 days. A skipped job, an interrupted run and a failure in setup, the settings
+check or the sensitive-value check leave none. Record "no artifact" and why, and
+skip the download.
 
 ```sh
 gh run download <run-id> -n staging-drills-<run-id>-<attempt> -D <new-empty-dir>
