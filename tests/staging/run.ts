@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, guard, removed, requests, started } from "./stores.js";
+import { databaseDrills, guardPostgres } from "./postgres.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
@@ -14,7 +15,7 @@ async function run() {
   let success = false;
   try {
     try {
-      for (const [drill, execute] of Object.entries(drills)) {
+      for (const [drill, execute] of Object.entries({ ...drills, ...databaseDrills })) {
         const started_at = new Date().toISOString();
         const before = { ...requests };
         const checks = await execute();
@@ -53,6 +54,7 @@ async function run() {
 try {
   execFileSync(process.execPath, ["docs/ops/staging-guard.mjs", "preflight"], { stdio: "ignore" });
   guard();
+  if (Object.keys(databaseDrills).length) guardPostgres();
   if (process.argv[2] === "writer") await writer();
   else await run();
 } catch {

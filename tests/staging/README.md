@@ -5,6 +5,14 @@ loopback fake S3 server, compiles the runner, and uses the same fake from
 both processes. It supplies synthetic settings only. No live credentials
 or persistent signing keys are needed.
 
+For drills 03 and 05, set `RAPT_TEST_PG_PORT` to the port of a disposable
+Postgres service on loopback with a `drills` database and the `postgres`
+role. The staging job already supplies these settings and requires the
+service. The runner ignores database URLs. Its primary is a temporary
+editions table with a pending restriction and a conditional activation.
+The proof covers that table and the signed ledger. It does not exercise
+a hosted database, production schema or external publication service.
+
 On main, the staging workflow runs these checks for `providers` and `all`.
 The protected environment supplies the same storage targets as `live`.
 The guard runs before any request. Each drill has its own directory below
@@ -13,6 +21,8 @@ The guard runs before any request. Each drill has its own directory below
 | Drill | Guarantee checked against R2 and B2 |
 | --- | --- |
 | 02 | Exit the writer immediately after a successful decision PUT. Reconcile from a fresh coordinator twice and verify a single witnessed COMMIT. |
+| 03 | Commit a stale pointer during withdrawal finalization. Check both the pending and withdrawn primary row reject activation. |
+| 05 | Drop the session primary, reconnect and restore both sides of a signed checkpoint, retaining withdrawals. |
 | 06 | Lose the response to an ABORT witness write. Advance the witness and verify the copy remains withdrawn on cold replay. |
 | 07 | Remove a witnessed restriction. Verify that reconstruction detects the missing tail and the durable audit fence blocks a new grant. |
 

@@ -20,7 +20,7 @@ afterAll(() => rmSync(build, { recursive: true, force: true }));
 let cwd: string;
 let fake: FakeS3;
 const prefix = "drills/123-2/providers/";
-let fail: "abort" | "cleanup" | undefined;
+let fail: "checkpoint" | "abort" | "cleanup" | undefined;
 const server = createServer(async (req, res) => {
   const witness = req.url!.startsWith("/history-staging-abcdef");
   const path = req.url!.replace(/^\/(log|history)-staging-abcdef/, "/$1-staging");
@@ -34,6 +34,10 @@ const server = createServer(async (req, res) => {
   const reject = (fail === "abort" && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
     (fail === "cleanup" && req.method === "DELETE" && witness);
   const reply = reject ? new Response("", { status: 403 }) : await fake.fetch(request);
+  if (fail === "checkpoint" && req.method === "GET" && path.includes("checkpoint-segments/")) {
+    res.writeHead(200, { etag: '"invalid"' });
+    return res.end("corrupt");
+  }
   res.writeHead(reply.status, Object.fromEntries(reply.headers));
   res.end(await reply.text());
 });
@@ -149,3 +153,46 @@ it.each([
   await expect(run(settings)).rejects.toMatchObject({ code: 1 });
   expect(fake.requests).toHaveLength(0);
 });
+
+it.each([{ PGHOST: "remote.invalid" }, { GITHUB_ACTIONS: "true" }])("requires job-local Postgres", async settings => {
+  await expect(run(settings)).rejects.toMatchObject({ code: 1 });
+  expect(fake.requests).toHaveLength(0);
+});
+
+const pgPort = process.env.RAPT_TEST_PG_PORT;
+if (pgPort) {
+  const postgres = { PGHOST: "127.0.0.1", PGPORT: pgPort, PGDATABASE: "drills", PGUSER: "postgres" };
+  it.each(["providers", "all"])("proves withdrawal and restoration with local Postgres for %s", async SUITE => {
+    const { stdout } = await run({ SUITE, ...postgres });
+    const { requests } = JSON.parse(stdout);
+    expect(Math.max(...Object.values<number>(requests))).toBeLessThan(2000);
+    verifyCleanup();
+    const dir = join(cwd, SUITE === "providers" ? "results" : "provider-proofs");
+    const files = readdirSync(dir).filter(name => /^drill-(03|05)-/.test(name)).sort();
+    expect(files).toHaveLength(2);
+    const proofs = files.map(name => JSON.parse(readFileSync(join(dir, name), "utf8")));
+    for (const proof of proofs) {
+      expect(proof.adapters.postgres).toBe("postgres");
+      for (const key of ["logA", "witnessB", "postgres"]) expect(proof.requests[key]).toBeGreaterThan(0);
+    }
+    expect(requests.postgres).toBe(proofs[0].requests.postgres + proofs[1].requests.postgres);
+    if (SUITE === "all") {
+      const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+      const result = providerEvidence(cwd, {
+        GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+        PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: readFileSync(join(cwd, "out"), "utf8").trim().slice(7),
+      }, () => {});
+      expect(result.accepted).toEqual(expect.arrayContaining(proofs.map(proof => proof.drill)));
+      for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
+      console.info("Verified proofs", result.accepted, requests);
+    }
+  }, 30_000);
+
+  it("withholds proof and cleans both stores after a damaged checkpoint", async () => {
+    fail = "checkpoint";
+    await expect(run(postgres)).rejects.toMatchObject({ code: 1 });
+    expect(fake.requests.some(r => r.method === "GET" && r.key.includes("checkpoint-segments/"))).toBe(true);
+    verifyCleanup();
+    expect(readdirSync(join(cwd, "results"))).toEqual(["summary.json"]);
+  }, 30_000);
+}
