@@ -24,7 +24,7 @@ it("rejects inconsistent phases and unsanitized dispatch records", () => {
   const valid = { ...prepared, phase: "REJECTED", refusals: Array(16).fill(422) };
   expect(ExternalShellLeaseSchema.safeParse({ ...lease, dispatch: valid }).success).toBe(true);
   for (const change of [
-    { refusals: [409] }, { ...valid, refusals: Array(17).fill(422) }, { epoch_seq: 1 },
+    { ...valid, refusals: Array(17).fill(422) }, { epoch_seq: 1 },
     { settlement: { outcome: "failed", productionDeploymentId: "old" } },
     { phase: "UNKNOWN" }, { phase: "REJECTED" }, { phase: "REJECTED", refusals: [500] },
     { phase: "EPOCH_PENDING" }, { phase: "EPOCH_WITNESSED" }, { phase: "SETTLED" },
@@ -38,4 +38,14 @@ it("rejects inconsistent phases and unsanitized dispatch records", () => {
   for (const dispatch of [prepared, { ...reversion, phase: "CANCELLING" }]) {
     expect(ExternalShellLeaseSchema.safeParse({ ...rollback, dispatch }).success).toBe(false);
   }
+});
+
+it.each(["PREPARED", "EPOCH_PENDING", "EPOCH_WITNESSED"])("rejects refusal evidence in %s", phase => {
+  const rollback = { ...lease, intent: { ...intent, action: "ROLLBACK" } };
+  const dispatch = {
+    ...prepared, phase, epoch_seq: phase === "EPOCH_WITNESSED" ? 1 : undefined,
+    context: { kind: "takeover", source_op_id: "op", epoch_op_id: "epoch", shell_version: "1.0.0" },
+  };
+  expect(ExternalShellLeaseSchema.safeParse({ ...rollback, dispatch }).success).toBe(true);
+  expect(ExternalShellLeaseSchema.safeParse({ ...rollback, dispatch: { ...dispatch, refusals: [409] } }).success).toBe(false);
 });
