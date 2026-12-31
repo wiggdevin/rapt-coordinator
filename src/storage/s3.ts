@@ -146,7 +146,7 @@ export class S3Client {
     const fullPrefix = this.#prefix + prefix;
     const query: Query = versions ? { versions: "", prefix: fullPrefix } : { "list-type": "2", prefix: fullPrefix };
     query["max-keys"] = String(this.#maxKeys);
-    if (startAfter) query["start-after"] = this.#prefix + startAfter;
+    if (startAfter) query[versions ? "key-marker" : "start-after"] = this.#prefix + startAfter;
     const seen = new Set<string>();
     const result: ListedObject[] = [];
     for (;;) {

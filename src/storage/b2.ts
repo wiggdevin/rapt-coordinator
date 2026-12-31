@@ -26,9 +26,14 @@ export class B2WitnessStore extends VersionedWitnessStore {
     }
   }
 
-  protected async readVersions(onlySeq?: number): Promise<WitnessVersion[]> {
+  async getHistoryFrom(first: number) {
+    return this.verifiedRange(first);
+  }
+
+  protected async readVersions(onlySeq?: number, first = 1): Promise<WitnessVersion[]> {
     const prefix = onlySeq ? witnessKey(onlySeq) : "witness/";
-    let items = await this.client.list(prefix, true);
+    const marker = first > 1 ? witnessKey(first - 1) : undefined;
+    let items = await this.client.list(prefix, true, marker);
     for (let pass = 0; pass < 8; pass++) {
       let fetched = false;
       const versions = await mapReads(items, async ({ key, versionId, deleted }) => {
@@ -51,7 +56,7 @@ export class B2WitnessStore extends VersionedWitnessStore {
         return { seq, id: versionId, body };
       });
       if (!fetched) return versions;
-      const confirmed = await this.client.list(prefix, true);
+      const confirmed = await this.client.list(prefix, true, marker);
       const ids = (list: typeof items) => list.map((v) => JSON.stringify([v.key, v.versionId, v.deleted])).sort();
       const before = ids(items);
       const after = ids(confirmed);

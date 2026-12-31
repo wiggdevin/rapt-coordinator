@@ -25,11 +25,11 @@ function fork(): never {
 /** Shared verification for append-only stores. Version order and wall time carry no authority. */
 export abstract class VersionedWitnessStore implements WitnessStore {
   private readonly proofs = new WeakSet<WitnessHead[]>();
-  protected abstract readVersions(onlySeq?: number): Promise<WitnessVersion[]>;
+  protected abstract readVersions(onlySeq?: number, first?: number): Promise<WitnessVersion[]>;
   protected abstract append(seq: number, body: string): Promise<string>;
 
-  private async verify(written?: WitnessVersion): Promise<WitnessHead[]> {
-    const versions = await this.readVersions(written?.seq);
+  private async verify(written?: WitnessVersion, first = 1): Promise<WitnessHead[]> {
+    const versions = await this.readVersions(written?.seq, first);
     const records = new Map<number, { hash: string; body: string }>();
     let found = false;
     for (const { seq, id, body } of versions) {
@@ -45,7 +45,7 @@ export abstract class VersionedWitnessStore implements WitnessStore {
     if (written && !found) throw new RecoveryFailClosedError("Witness B write not visible");
     const history: WitnessHead[] = [];
     for (let i = 1; i <= records.size; i++) {
-      const seq = written?.seq ?? i;
+      const seq = written?.seq ?? (first + i - 1);
       const version = records.get(seq);
       if (!version) throw new RecoveryFailClosedError("Witness B gap");
       const { body } = version;
@@ -64,7 +64,13 @@ export abstract class VersionedWitnessStore implements WitnessStore {
   }
 
   async getHistory() {
-    const history = await this.verify();
+    return this.verifiedRange(1);
+  }
+
+  protected async verifiedRange(first: number) {
+    if (!Number.isSafeInteger(first) || first < 1) throw new RecoveryFailClosedError("Invalid witness range");
+    const history = await this.verify(undefined, first);
+    if (first > 1 && !history.length) throw new RecoveryFailClosedError("Witness B anchor missing");
     history.forEach(Object.freeze);
     this.proofs.add(Object.freeze(history) as WitnessHead[]);
     return history;

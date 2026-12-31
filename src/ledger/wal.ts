@@ -18,7 +18,7 @@ import { acquireReconcileLock } from "./lease.js";
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
 import type { CacheEvent } from "./cache.js";
 export type { CacheEvent, SerializedBaselineSnapshot };
-import { checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, toWitness, type Prefix } from "./protocol.js";
+import { atSeq, height, checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, toWitness, type Prefix } from "./protocol.js";
 
 export class PreconditionFailedError extends Error {
   readonly status = 412;
@@ -46,6 +46,7 @@ export interface ConditionalObjectStore {
 }
 
 export interface WitnessStore {
+  getHistoryFrom?(first: number): Promise<WitnessHead[]>;
   getHistory?(): Promise<WitnessHead[]>;
   exportVersions?(): Array<[string, string]>;
   resetVersions?(): void;
@@ -237,7 +238,7 @@ export class TwoPhaseLedger {
       if (partial.ref_seq) {
         const prop = entries[partial.ref_seq - 1];
         if (prop?.kind !== "PROPOSE" || prop.op_id !== partial.op_id ||
-            (partial.kind === "COMMIT" && partial.ref_seq > prefix.history.length)) {
+            (partial.kind === "COMMIT" && partial.ref_seq > height(prefix.history))) {
           throw new RecoveryFailClosedError("Decision proposal mismatch");
         }
       }
@@ -260,20 +261,24 @@ export class TwoPhaseLedger {
     throw new PreconditionFailedError("Exceeded max concurrent Log A append retries");
   }
 
-  private async cover(entry: LogAEntry, { history, entries }: Prefix): Promise<WitnessHead> {
-    checkWitness(entries[entry.seq - 1], toWitness(entry));
-    if (history.length >= entry.seq) {
-      checkWitness(entry, history[entry.seq - 1]!);
-      return history[entry.seq - 1]!;
+  private async cover(entry: LogAEntry, prefix: Prefix): Promise<WitnessHead> {
+    const { history, entries } = prefix;
+    const offset = prefix.boundary?.seq ?? 0;
+    checkWitness(atSeq(prefix, entry.seq), toWitness(entry));
+    if (height(history) >= entry.seq) {
+      const record = history.find(h => h.seq === entry.seq) ?? (await this.reader.read()).history[entry.seq - 1];
+      if (!record) throw new RecoveryFailClosedError("Witness B gap");
+      checkWitness(entry, record);
+      return record;
     }
     // A delayed writer may have been overtaken. Verify each missing predecessor.
-    for (const next of entries.slice(history.length, entry.seq - 1)) {
+    for (const next of entries.slice(height(history) - offset, entry.seq - offset - 1)) {
       if (next.kind === "PROPOSE") await this.payload(next);
       if (next.kind === "COMMIT" || next.kind === "ABORT") {
         this.checkDecision(next, await this.getDecision(next.op_id));
       }
     }
-    const pending = entries.slice(history.length, entry.seq);
+    const pending = entries.slice(height(history) - offset, entry.seq - offset);
     if (pending.length > 1 && this.witnessB.commitBatch) {
       await this.witnessB.commitBatch(pending.map(toWitness), history, head => this.reader.witnessed(head));
       this.reader.witnessed(toWitness(entry));
@@ -281,14 +286,14 @@ export class TwoPhaseLedger {
     }
     for (const next of pending) {
       try {
-        const result = await this.witnessB.commitHead(toWitness(next), next.seq === history.length + 1 ? history : undefined);
+        const result = await this.witnessB.commitHead(toWitness(next), next.seq === height(history) + 1 ? history : undefined);
         checkWitness(next, result);
         this.reader.witnessed(result);
       } catch (error) {
         if (!(error instanceof PreconditionFailedError)) throw error;
         const current = await this.reader.read(true);
-        if (current.history.length < next.seq) throw error;
-        checkWitness(next, current.history[next.seq - 1]!);
+        if (height(current.history) < next.seq) throw error;
+        checkWitness(next, current.history.find(h => h.seq === next.seq)!);
       }
     }
     return toWitness(entry);
@@ -424,7 +429,7 @@ export class TwoPhaseLedger {
     checkIds(params.payload);
     const initial = await this.reader.read(true);
     if (params.op_type === "BASELINE_CHECKPOINT") {
-      parseBaseline(params.payload, initial.entries.length + 1, initial.history.length);
+      parseBaseline(params.payload, initial.entries.length + 1, height(initial.history));
     }
     const plaintext = canonicalJson(params.payload);
     const body = this.options.cipher.encrypt(plaintext, params);
@@ -449,7 +454,7 @@ export class TwoPhaseLedger {
     const prefix = await this.reader.read(true, false, params.ref_seq);
     const prop = prefix.entries[params.ref_seq - 1];
     const stale = params.epoch < (prefix.entries.at(-1)?.epoch ?? 0);
-    if (prop?.kind !== "PROPOSE" || prop.op_id !== params.op_id || prop.seq > prefix.history.length ||
+    if (prop?.kind !== "PROPOSE" || prop.op_id !== params.op_id || prop.seq > height(prefix.history) ||
         (stale && !prefix.entries.some(e => e.kind === "COMMIT" && e.op_id === params.op_id))) {
       throw new PreconditionFailedError("COMMIT proposal mismatch or stale epoch");
     }
@@ -530,7 +535,7 @@ export class TwoPhaseLedger {
         if (!dec.ref_seq) continue; // Pre-PROPOSE intent ABORT.
         const prop = initial.entries[dec.ref_seq - 1];
         if (prop?.kind !== "PROPOSE" || prop.op_id !== dec.op_id ||
-            (dec.decision === "COMMIT" && dec.ref_seq > initial.history.length)) {
+            (dec.decision === "COMMIT" && dec.ref_seq > height(initial.history))) {
           throw new RecoveryFailClosedError("Orphaned decision proposal mismatch");
         }
       }
@@ -547,7 +552,7 @@ export class TwoPhaseLedger {
         });
       }
       const prefix = initial.state.orphanedDecisions.size ? await this.readLedger() : initial;
-      const pending = prefix.entries.slice(prefix.history.length);
+      const pending = prefix.entries.slice(height(prefix.history) - (prefix.boundary?.seq ?? 0));
       if (pending.length) {
         lock.check();
         await this.cover(pending.at(-1)!, prefix);
@@ -779,6 +784,6 @@ export class TwoPhaseLedger {
       }
     }
 
-    return { state, entries, history, decisionMap };
+    return { state, entries, history, decisionMap, boundary: undefined as LogAEntry | undefined };
   }
 }

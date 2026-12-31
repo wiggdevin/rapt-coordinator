@@ -35,7 +35,7 @@ export function checkEpoch(entry: Pick<LogAEntry, "op_type" | "epoch" | "payload
   }
 }
 
-function decode(body: string) {
+export function decode(body: string) {
   try {
     const entry = LogAEntrySchema.parse(JSON.parse(body));
     checkIds(entry);
@@ -54,6 +54,15 @@ export interface Prefix {
   entries: LogAEntry[];
   history: WitnessHead[];
   unavailable?: boolean;
+  boundary?: LogAEntry;
+}
+
+export function height(history: WitnessHead[]) {
+  return history.at(-1)?.seq ?? 0;
+}
+
+export function atSeq(prefix: Prefix, seq: number) {
+  return prefix.entries[seq - (prefix.boundary?.seq ?? 0) - 1];
 }
 
 /** Snapshot B before A. A may legally advance between the two observations. */
@@ -76,13 +85,36 @@ export class LogReader {
     if (!this.knownHead || head.seq > this.knownHead.seq) this.knownHead = { ...head };
   }
 
+  // Inclusive overlap proves that neither store lost the verified boundary.
+  async suffix(boundary: LogAEntry): Promise<Prefix> {
+    if (!this.witness.getHistoryFrom || !this.log.listObjects) throw new RecoveryFailClosedError("Range reads unavailable");
+    const history = await this.witness.getHistoryFrom(boundary.seq);
+    checkWitness(boundary, history[0]!);
+    const items = await this.log.listObjects("log/seq-", boundary.seq > 1 ? entryKey(boundary.seq - 1) : undefined);
+    if (items[0]?.key !== entryKey(boundary.seq)) throw new RecoveryFailClosedError("Log A checkpoint missing");
+    const records = await mapReads(items, async item => decode((await this.cache.read(item)).body));
+    let prev = boundary;
+    for (const [i, entry] of records.entries()) {
+      if (entry.seq !== boundary.seq + i || items[i]!.key !== entryKey(entry.seq) ||
+          (i === 0 ? entry.entry_hash !== boundary.entry_hash : entry.prev_hash !== prev.entry_hash) ||
+          entry.epoch < prev.epoch) throw new RecoveryFailClosedError("Invalid Log A checkpoint suffix");
+      prev = entry;
+    }
+    for (const [i, head] of history.entries()) checkWitness(records[i], head);
+    this.witnessed(history.at(-1)!);
+    return { boundary, entries: records.slice(1), history };
+  }
+
   async read(incremental = false, restricting = false, verifyFrom = Infinity): Promise<Prefix> {
     // Legacy head-only witnesses authenticate the full previous-hash chain.
     let unavailable = false;
     let history: WitnessHead[];
     let head: WitnessHead | null | undefined;
     try {
-      history = this.witness.getHistory ? await this.witness.getHistory() : [];
+      const first = Math.min(this.knownHead?.seq ?? 1, this.prefix.length, verifyFrom);
+      history = incremental && first > 1 && this.witness.getHistoryFrom
+        ? await this.witness.getHistoryFrom(first)
+        : this.witness.getHistory ? await this.witness.getHistory() : [];
       head = this.witness.getHistory ? history.at(-1) : await this.witness.getHead();
     } catch (error) {
       if (!restricting || !(error instanceof StorageUnavailableError)) {
@@ -125,7 +157,7 @@ export class LogReader {
     if (unavailable) {
       if (head) checkWitness(entries[head.seq - 1], head);
     } else if (this.witness.getHistory) {
-      for (const [index, record] of history.entries()) checkWitness(entries[index], record);
+      for (const record of history) checkWitness(entries[record.seq - 1], record);
     } else if (head) {
       checkWitness(entries[head.seq - 1], head);
       history.push(...entries.slice(0, head.seq).map(toWitness));

@@ -70,7 +70,10 @@ export class FakeS3 {
     const all = this.versions.filter((v) => v.key.startsWith(query.get("prefix") ?? ""))
       .sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
     let start = 0;
-    if (query.has("key-marker") || query.has("version-id-marker")) {
+    if (query.has("key-marker") && !query.has("version-id-marker")) {
+      const first = all.findIndex(v => v.key > query.get("key-marker")!);
+      start = first < 0 ? all.length : first;
+    } else if (query.has("version-id-marker")) {
       start = all.findIndex((v) => v.key === query.get("key-marker") && v.id === query.get("version-id-marker")) + 1;
       if (!start) return error(400, "InvalidArgument");
     }
