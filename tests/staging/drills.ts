@@ -1,3 +1,4 @@
+import { offline, rollback } from "./offline.js";
 import { shell, settlement } from "./shell.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -126,4 +127,4 @@ async function truncate() {
   return { witness_ahead: true, recovery_blocked: true, grant_blocked: true };
 }
 
-export const drills = { [shell]: settlement, [takeover]: recover, [truncated]: truncate, [aborted]: reinstate };
+export const drills = { [offline]: rollback, [shell]: settlement, [takeover]: recover, [truncated]: truncate, [aborted]: reinstate };

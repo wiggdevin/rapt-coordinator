@@ -7,6 +7,7 @@ import { open, requests, started } from "./stores.js";
 
 export const shell = "drill-01-vercel-settlement";
 const project = process.env.VERCEL_PROJECT_ID!;
+const invalid = "invalid-drill-token";
 const team = process.env.VERCEL_TEAM_ID!;
 const token = process.env.VERCEL_TOKEN!;
 type Version = "a" | "b";
@@ -43,7 +44,7 @@ async function version(host: string): Promise<Version> {
   return value.version;
 }
 
-export async function settlement() {
+export async function shellFixture(drill: string) {
   const info = async () => {
     const value = await read("/v9/projects/" + project + "?rollbackInfo=true");
     assert.equal(value.id, project);
@@ -82,7 +83,6 @@ export async function settlement() {
     throw new Error("Alias still unsettled");
   }
 
-  const invalid = "invalid-drill-token";
   const denied = new Error("Promotion refused");
   let conflicts = 0;
   const provider: VercelApiClient = {
@@ -98,13 +98,19 @@ export async function settlement() {
       }
       return { status: res.status };
     },
-    async rollback() { throw new Error("Unexpected rollback"); },
+    async rollback(id, target, auth) {
+      assert.equal(id, project);
+      assert.equal(target, ids.get("a"));
+      const res = await api("/v1/projects/" + project + "/rollback/" + target, "POST", auth);
+      await res.body?.cancel();
+      return { status: res.status };
+    },
   };
 
   // Each independent publication uses a disposable primary and a real
   // ledger. A frozen lease must never be released to make cleanup succeed.
   async function publish(target: Version, operation: string) {
-    const prefix = shell + "/" + operation;
+    const prefix = drill + "/" + operation;
     const { ledger, logA } = open(prefix);
     const coordinator = new SerializedShellCoordinator(project, provider, logA, ledger);
     const deployment = ids.get(target)!;
@@ -157,6 +163,27 @@ export async function settlement() {
     assert.equal(await coordinator.readLease(), null);
   }
 
+  async function restore(original: Version) {
+    restoring = true;
+    try {
+      // A lost response can still change the alias. Observe settlement first.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          if (await live() !== original) await publish(original, "restore-" + attempt);
+          assert.equal(await live(), original);
+          return;
+        } catch (error) {
+          if (attempt === 2) throw error;
+          await sleep(500);
+        }
+      }
+    } finally { restoring = false; }
+  }
+  return { ids, live, publish, restore, provider, project, token };
+}
+
+export async function settlement() {
+  const { live, publish, restore } = await shellFixture(shell);
   try {
     if (await live() === "b") await publish("a", "normalize");
     const readBack = await api("/v9/projects/" + project + "?rollbackInfo=true", "GET", invalid);
@@ -167,19 +194,7 @@ export async function settlement() {
     await publish("b", "forward");
     await publish("b", "conflict");
   } finally {
-    restoring = true;
-    // Even a lost POST response can leave B live. Observe settlement before
-    // deciding whether to issue another coordinator publication.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        if (await live() === "b") await publish("a", "restore-" + attempt);
-        assert.equal(await live(), "a");
-        break;
-      } catch (error) {
-        if (attempt === 2) throw error;
-        await sleep(500);
-      }
-    }
+    await restore("a");
   }
   return { alias_settled: true, conflict_frozen: true, invalid_token_refused: true };
 }

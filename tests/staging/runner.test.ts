@@ -96,6 +96,8 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   expect(stderr).toBe("");
   const { requests, removed } = JSON.parse(stdout);
   expect(shell.refused).toEqual(["GET", "POST"]);
+  expect(shell.rollbacks).toBe(1);
+  expect(shell.starts).toEqual([initial, initial]);
   expect(shell.conflicts).toBe(5);
   expect(shell.served).toBe("a");
   expect(requests.vercel).toBe(shell.calls);
@@ -111,7 +113,7 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   verifyCleanup();
   const dir = join(cwd, "provider-proofs");
   const files = readdirSync(dir).filter(name => name.startsWith("drill-")).sort();
-  expect(files.map(name => name.slice(6, 8))).toEqual(["01", "02", "06", "07"]);
+  expect(files.map(name => name.slice(6, 8))).toEqual(["01", "02", "04", "06", "07"]);
   const proofs = [];
   for (const name of files) {
     const body = readFileSync(join(dir, name), "utf8");
@@ -135,13 +137,24 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
 }, 30_000);
 
+it.each(["a", "b"])("restores %s after losing the rollback response", async initial => {
+  shell.target = shell.served = initial;
+  shell.failAfterRollback = true;
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(shell.rollbacks).toBe(1);
+  expect(shell.served).toBe(initial);
+  expect(shell.target).toBe(initial);
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+  verifyCleanup();
+}, 30_000);
+
 it("requires a refusal and never retries a denial probe on conflict", async () => {
   shell.refusal = 409;
   await expect(run()).rejects.toMatchObject({ code: 1 });
   expect(shell.refused).toEqual(["GET", "POST"]);
   expect(shell.served).toBe("a");
   verifyCleanup();
-});
+}, 30_000);
 
 it("restores a even if the response after moving the target to b fails", async () => {
   shell.failAfterPromote = true;

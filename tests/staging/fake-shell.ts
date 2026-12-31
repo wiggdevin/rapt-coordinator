@@ -6,6 +6,9 @@ export class FakeShell {
   pending = 0;
   delay = 2;
   failAfterPromote = false;
+  failAfterRollback = false;
+  rollbacks = 0;
+  starts: string[] = [];
   calls = 0;
   conflicts = 0;
   refused: string[] = [];
@@ -35,6 +38,7 @@ export class FakeShell {
       return json({ domains: [{ verified: false }, { name: "fixture.vercel.app", verified: true }] });
     }
     if (url.pathname === "/v7/deployments" && url.searchParams.get("projectId") === "prj_fixture") {
+      this.starts.push(this.served);
       return json({ deployments: ["old", "prior", "olderB", "a", "b"].map((v, created) => ({
         meta: { shellVersion: v === "olderB" ? "b" : v.length === 1 ? v : undefined },
         projectId: "prj_fixture", uid: "dpl_" + v, created, readySubstate: "PROMOTED",
@@ -63,6 +67,10 @@ export class FakeShell {
     };
     this.pending = this.delay;
     this.target = match[3]!;
+    if (match[2] === "rollback") {
+      this.rollbacks++;
+      if (this.failAfterRollback) return res.writeHead(503).end();
+    }
     if (this.failAfterPromote && this.target === "b") return res.writeHead(503).end();
     res.writeHead(201).end();
   }
