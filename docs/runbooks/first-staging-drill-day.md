@@ -4,13 +4,13 @@ For the first runs of the "Staging drills" workflow. The full rules are in
 [Staging drills](../ops/STAGING-DRILLS.md). For a red step, use
 [A failed staging drill](failed-staging-drill.md).
 
-Checked on 2026-12-31 against `main` `7df7d2d`. The PR 7 rows in section 4 come
-from PR 7 `d7afeb1` on `main` `2e1e823`. The red output below comes from running
-the simulated suites locally.
+Checked on 2026-12-31 against `main` `eb7b788`. The output in section 4 comes
+from running the `chaos` and `load` steps and the gate locally.
 
-**Expect red today** from `chaos`, `load` and `all`. `live` passed once on
-`main`, at `749ef44`. That is not proof for a later commit.
-`chaos` and `load` wait for PR 7, and some of its tests still fail (section 4).
+**Expect red today** from `chaos` and `all`. `live` passed once on `main`, at
+`749ef44`. That is not proof for a later commit.
+`chaos` stays red until all ten drill files are on `main` (section 4), and
+`load` passes in a local run.
 `all` needs both, plus a provider step that does not exist yet.
 
 ## 1. Before the first dispatch
@@ -38,7 +38,7 @@ without an error.
 | --- | --- | --- | --- |
 | 1 | `chaos` | The workflow and artifact upload work. Uses no secrets. | Red |
 | 2 | `live` | The storage checks pass on the real staging providers. | Passed once, at `749ef44` |
-| 3 | `load` | The simulated customer day. Uses no secrets. | Red |
+| 3 | `load` | The simulated customer day. Uses no secrets. | Passes locally |
 | 4 | `all` | The gate. Only this can count (section 3). | Red |
 
 ```sh
@@ -69,7 +69,7 @@ A green gate is an `all` run on `main` with every line true:
   the others.
 - [ ] `passed` is 2 for `live`. For `chaos` and `load` it is the sum of
   `expected_passed` in [drill-manifest.json](../ops/drill-manifest.json):
-  319 and 7 on `main` today, 352 and 11 once PR 7 merges.
+  319 and 11 on `main` today.
 - [ ] All ten chaos files (`drill-NN-<name>.json`, not `-provider.json`) have
   `unresolved_guarantees: 0`, and `provider_proofs` has ten `accepted` and no
   `issues`.
@@ -85,20 +85,11 @@ gate.
 Read the error lines of the gate step, "Require coverage, evidence and load
 budgets": `gh run view <run-id> --attempt <attempt> --log-failed`
 
-| `main` holds | `chaos` and `load` print |
-| --- | --- |
-| No PR 7 | `Missing <path>` for every drill and load file, and `no tests found (or all skipped)`. `load` adds `Missing or invalid load metrics`. The test steps themselves pass. |
-| PR 7 (confirm after merge: PR 7) | Treat every failed test as new and escalate it. |
+On `main` today:
 
-The list below is from older code (PR 7 `d7afeb1`). Do not take it as proof
-that a failure is expected:
-
-| File | Failed test numbers | Also prints |
-| --- | --- | --- |
-| `drill-01-vercel-settlement` | 8, 9, 57 | `unresolved_guarantees must be numeric zero` |
-| `drill-02-wal-takeover-crash` | 28, 31, 35, 36, 38 | the same |
-| `drill-04-ops-offline-litmus` | 13, 22, 27, 28 | the same |
-| `load/findings` | 5, 6 | |
+- `chaos` prints `Missing <path>` for each of the ten drill files, and
+  `chaos: no tests found (or all skipped)`. The test step itself passes.
+- `load` passes. It prints two `allowed skip` lines.
 
 A suite with failed tests also prints `test step did not succeed`,
 `<path> failed` and `unsuccessful or inconsistent report`.
@@ -109,10 +100,10 @@ add them to `staging` by hand.
 Until the provider step exists, `all` also prints
 `Incomplete provider evidence. See summary.json`.
 
-**Anything else is new.** That includes another file or test number,
+**Anything else is new.** That includes any failed test,
 `unhandled error`, `retried`, `unexpected skip/todo`,
 `marked as expected failure`, `Load budget missed`, any `live` failure, or
-a red settings or sensitive-value step. Test numbers move when the tests change.
+a red settings or sensitive-value step.
 Never loosen the manifest, the skip list or the thresholds to get green.
 
 ## 5. Copy into the status file

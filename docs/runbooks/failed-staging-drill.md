@@ -1,22 +1,16 @@
 # A failed staging drill
 
-The drill workflow and the live storage tests are on `main`. The `chaos` and
-`load` suites come from PR 7 (confirm after merge: PR 7).
+The drill workflow, the live storage tests and the `load` suite are on `main`.
+The ten `chaos` drill files are not.
 
 ## Known problems at the heads checked
 
-Checked with `main` `7df7d2d`. The PR 7 notes were checked at PR 7 `8b8dbad`.
+Checked with `main` `eb7b788`.
 
-- Until PR 7 merges, `main` has no `chaos` or `load` tests. Those suites, and
-  `all`, are red: the gate says `no tests found (or all skipped)` and
-  `Missing <path>`.
+- `chaos` and `all` are red: the gate says `Missing <path>` for each drill file
+  and `chaos: no tests found (or all skipped)`.
 - `all` stays red until a provider step exists. None does yet. The gate says
   `Incomplete provider evidence. See summary.json`.
-- In Actions, a PR 7 drill can fail with
-  `unresolved_guarantees must be numeric zero`. Keep the gate failed and
-  escalate.
-- `drill-manifest.json` holds expected pass counts. PR 7's counts match its
-  tests, so `expected N passes, got M` comes with a failing test in the same file.
 - `live` passed once on `main`, at `749ef44`. That is not proof for a later
   commit. The workflow makes the checkpoint settings for each run. Do not add
   them to `staging` by hand.
@@ -65,7 +59,7 @@ check these names by hand.
 | `<path> test #N unexpected skip/todo` | A skip that is not on the allow list. |
 | `<path> test #N marked as expected failure` | A test marked `it.fails`. Always red. Full names are in `summary.json` under `known_failures.names`. |
 | `<path> expected N passes, got M` | `chaos` and `load`: the passes differ from `drill-manifest.json`, more or fewer. Skips, retried tests and `it.fails` tests do not count. |
-| `<path> unresolved_guarantees must be numeric zero` | The drill's evidence does not hold the number 0. After a fix, update the drill harness as well (confirm after merge: PR 7). |
+| `<path> unresolved_guarantees must be numeric zero` | The drill's evidence does not hold the number 0. After a fix, update the drill harness as well. |
 | `Missing <path>` | A file in the manifest is not in the report. |
 | `<path> unexpected or duplicate drill` | A `chaos` or `load` test file that the manifest does not list. |
 | `<path> missing or invalid evidence` | `drill-NN-<name>.json` is absent, or its `drill` field does not match. |
@@ -87,8 +81,8 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
 1. Reproduce `chaos` or `load` on your machine. They use simulated providers and
    need no credentials, and you see test names and stack traces. Use a shell that
    holds no live or staging settings. Actions runs them with
-   `RAPT_LIVE_STAGING=1`, which names requirement tests `guarantee:` (confirm
-   after merge: PR 7). A pass without it does not count.
+   `RAPT_LIVE_STAGING=1`, which names requirement tests `guarantee:`. A pass
+   without it does not count.
 
    To reproduce Actions, set `RAPT_LIVE_STAGING=1` on these two commands only:
 
