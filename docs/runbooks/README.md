@@ -3,100 +3,132 @@
 One page per incident. Each page says how you notice, what is safe to do, what
 is never safe, and how to confirm recovery.
 
-Written from `main` at `508f6fc` and Target Architecture v2.7. A step marked
-**confirm after merge** depends on an unmerged pull request. Check that the pull
-request merged, then check the step, before you rely on it. "PR 4" means a pull
-request in this repository. Pull requests in `rapt-private` are named as such.
-Pull request steps were checked at PR 4 `92fd553`, PR 5 `b3a97b6`, PR 6
-`46b0651` and PR 7 `ab00636`.
+Written against Target Architecture v2.7 and checked on 2026-12-31:
+
+| Source | State | Checked at |
+| --- | --- | --- |
+| `main`, with PR 4 (real R2 and B2 stores) and PR 6 (print queue) | Merged | `99f9321` |
+| PR 5, contract and staging drill workflow | Open | `45e8ad3` |
+| PR 7, simulated drills | Open | `906eab3` |
+| PR 9, bounded reads and signed checkpoints | Open | `4837d64` |
+| PR 10 (design) and PR 11 (code), read-only operator CLI | Open | `caa0f50`, `3a9655c` |
+
+"PR 4" means a pull request in this repository. Pull requests in `rapt-private`
+are named as such. A step marked **confirm after merge** depends on an open pull
+request. Check that the pull request merged, then check the step, before you rely
+on it. **Once #9 lands** marks what depends on PR 9.
+
+There are two kinds of checkpoint. On `main`, `writeBaselineCheckpoint` writes an
+ordinary one, an encrypted snapshot committed to the ledger, and `reconstruct()`
+still checks the whole history. Once #9 lands, a ledger can instead be set up for
+signed checkpoints, with its own ledger ID and Ed25519 keys. Its `reconstruct()`
+can start at the last signed checkpoint, so damage below it can go unseen until a
+full `audit()`.
 
 ## What you have today
 
-- No operator CLI, server or script. "Call X" means a library call that you run
-  from a short script of your own.
-- No logs, metrics or alerts in `src/`. You learn from a thrown error or a
-  return value.
-- The only ledger stores on `main` are in memory. Real R2 and B2 stores arrive
-  with PR 4 (confirm after merge: PR 4). So on `main` alone, no script can reach
-  a real ledger or lease.
-- The Vercel and Prodigi clients on `main` are real. A script with a live token
-  or key changes production. So do the Vercel console, the Vercel CLI and Stripe.
-- No primary database adapter (`PrimaryPublicationAdapter`,
-  `PrimaryDurableHook`) exists in this repository.
+- No operator CLI, server or script exists, and no workflow that operates the
+  ledger, production or printing.
+- Where a page names a library call, it says what a protected operation must do
+  and what you must see in its result. It is not a command for you to run.
+- Nothing in `src/` writes logs, metrics or alerts by itself. You learn from a
+  thrown error or a return value. A host can pass callbacks (`onCacheEvent`, the
+  print queue's `onError`) and read the queue's `stats()`.
+- The R2 and B2 stores, and the Vercel, Prodigi and Cardly clients, are real.
+  With live settings they change production. So do the Vercel console, the Vercel
+  CLI and Stripe.
+- `src/` has no implementation of `PrimaryPublicationAdapter`,
+  `PrimaryDurableHook` or the print queue's `PrintStore`. Nothing here serves or
+  blocks playback or media, or decides whether an order may print.
+
+## Who runs live operations
+
+Local examples use synthetic fixtures and local adapters only. Live storage, payment, print and deployment operations require a reviewed workflow in the corresponding GitHub Actions protected environment, with credentials injected there. Never export live credentials to an operator machine, repository file, command argument, log or artifact. If the required protected operation is unavailable, keep the affected operation frozen and escalate. Owner approval alone does not change the credential boundary.
+
+No protected workflow exists yet for ledger inspection, ledger repair, lease
+recovery, rollback, print submit or redrive, webhook resend or credential
+rotation. Today, keep each of these frozen and escalate.
+
+An authorized person may read a provider console where the spec requires it, for
+example to check a Vercel job that will not settle. Never use a console to change
+production outside the coordinator.
 
 ## Rules for every incident
 
-1. Stop the writers before you change anything. Revoking a Vercel token does not
-   stop a process from writing the ledger. Stop the process.
-2. Read first. Record what you saw, then act.
-3. Do not edit or delete objects under `log/`, `decisions/`, `payloads/`,
-   `witness/` or `locks/` unless a page tells you to.
-4. An error does not mean nothing was written. Read the state before you retry.
-5. Never change the payload key, `WAL_AES_GCM_KEY_HEX`, as part of incident work
-   (the variable arrives with PR 4: confirm after merge: PR 4).
-6. Keep credentials, bucket names, account IDs and customer data out of tickets,
+1. **Block first.** Before you investigate, deny affected playback, printing,
+   media access and new grants. Keep incoming withdrawals, deletion requests,
+   refunds and disputes durably. If you cannot tell what is affected, block the
+   whole scope. Never call a restriction durable until it is saved. Nothing in
+   this repository serves playback or receives requests. If the service cannot
+   block or keep them, escalate at once.
+2. Freeze ledger writers while you investigate suspected damage. Revoking a
+   Vercel token does not stop a process from writing the ledger. Stop the
+   process. Freezing writers must not stop you keeping incoming requests.
+3. After the block, read before you act. Record what you saw.
+4. Do not edit or delete objects under `log/`, `decisions/`, `payloads/`,
+   `witness/`, `locks/` or `checkpoints/` by hand. Once #9 lands, the same holds
+   for `checkpoint-segments/`, `checkpoint-index/`, `pending/` and `audit/`.
+5. An error does not mean nothing was written. Read the state before anything is
+   retried.
+6. Never change the payload key, `WAL_AES_GCM_KEY_HEX`, as part of incident work.
+7. Keep credentials, bucket names, account IDs and customer data out of tickets,
    pull requests and chat.
+8. Before you reopen, verify every pending restriction, its primary finalization,
+   all required ledger checks and any outstanding deletion or cancellation work.
 
 ## Which page
 
 | You see | Page |
 | --- | --- |
 | `RecoveryFailClosedError`, a witness, hash-chain or sequence message | [Witness fork or gap](witness-fork-or-gap.md) |
-| `SettlementFreezeError`, a publication refused because a lease is held, a reconcile that does nothing | [Stuck shell lease](stuck-shell-lease.md) |
+| `SettlementFreezeError`, a publication refused because a lease is held, `ReconcileBusyError` | [Stuck shell lease](stuck-shell-lease.md) |
 | A bad release is live | [Emergency rollback](emergency-rollback.md) |
-| `Prodigi ... failed`, `Print provider ...` (confirm after merge: PR 6), dead or stuck print jobs | [Print vendor outage](print-vendor-outage.md) |
+| `Print provider ...` or another print error code, dead or stuck print jobs | [Print vendor outage](print-vendor-outage.md) |
 | An order stays `DELETING`, a receipt stays `PROVISIONAL` | [A deletion that cannot finish](deletion-cannot-finish.md) |
-| Failing webhooks, a paid order not marked, a refund still playing | [Webhook backlog](webhook-backlog.md) |
+| Failing webhooks, a paid order not marked, a refunded or disputed card still playing | [Webhook backlog](webhook-backlog.md) |
 | A storage key is leaked, expiring or rejected | [Storage credential rotation](storage-credential-rotation.md) |
-| A red "Staging drills" run | [A failed staging drill](failed-staging-drill.md) |
+| A red "Staging drills" run (confirm after merge: PR 5) | [A failed staging drill](failed-staging-drill.md) |
 
-## Read-only look at the ledger
+## Inspecting the ledger
 
-**Confirm after merge: PR 4.** The script below only reads.
+No protected workflow for this exists yet, so a live ledger cannot be inspected
+today. Keep the affected operation frozen and escalate. The planned route is the
+read-only operator CLI in PR #10 (its code is PR #11). It is not available yet.
+Do not write a script to stand in for it.
 
-**Who runs it.** Only a person, on a machine the owner has approved and that no
-agent can reach. `AGENTS.md` keeps live credentials in GitHub Actions protected
-environments, and no workflow runs this script, so ask the owner first. Use
-read-only keys for both stores. Never give these values to an agent.
+The list below is a requirement on that tool. A live inspection must:
 
-**Keep a record.** Run it after each release and keep the output. Several pages
-compare against your last record.
-
-Put it in a scratch file at the repository root, set the storage variables
-listed in [storage credential rotation](storage-credential-rotation.md), then run
-`npm run build && node inspect.mjs`. Do not commit it or share its output
-outside the team.
-
-```js
-// inspect.mjs
-import { createStoresFromEnv } from "./dist/config/index.js";
-import { TwoPhaseLedger } from "./dist/index.js";
-
-const { logA, witnessB, cipher } = createStoresFromEnv();
-
-try {
-  const head = await witnessB.getHead();
-  console.log("witness head", head && { epoch: head.epoch, seq: head.seq, head_hash: head.head_hash });
-} catch (err) {
-  console.log("witness head unreadable:", err.name, err.message);
-}
-
-// Assumes the coordinator keeps its lease in the Log A store (the PR 4 design).
-for (const key of ["locks/shell-mutation.json", "locks/wal-reconcile.json"]) {
-  console.log(key, (await logA.get(key))?.body ?? "absent");
-}
-
-const state = await new TwoPhaseLedger(logA, witnessB, { cipher }).reconstruct();
-console.log({
-  epoch: state.epoch,
-  logASeq: state.logASeq,
-  witnessedSeq: state.witnessedSeq,
-  pendingLogACommits: [...state.pendingLogACommits],
-  orphanedDecisions: [...state.orphanedDecisions.keys()],
-  withdrawnEditions: [...state.withdrawnEditions],
-  withdrawnCopies: state.withdrawnCopies.size,
-  deletedOrders: state.deletedOrders.size,
-});
-```
-
-A lock object that says `"state":"released"` is free.
+1. Run in the protected environment of that ledger, with read-only keys for both
+   stores, and write nothing.
+2. Verify the configured ledger identity and both storage destinations
+   independently. A wrong bucket or prefix can read as an empty ledger, and an
+   empty ledger passes the checks.
+3. Read the witness head (`witnessB.getHead()`: `epoch`, `seq`, `head_hash`).
+   **Any failed witness read fails the inspection.** It exits nonzero and keeps a
+   sanitized error classification. A later successful `reconstruct()` does not
+   turn it into a pass.
+4. Run `reconstruct()` with the production cipher.
+5. Once #9 lands, for a signed ledger: take the provisioned ledger ID and the
+   trusted public verification key (never the signing key) and run
+   `await ledger.audit()` from a fresh reader. Require full-history success
+   before incident repair, takeover, key cutover or reopening. A reader without
+   those settings fails on a signed checkpoint with
+   `Invalid baseline checkpoint`, which by itself does not prove damage. Reads of
+   a signed ledger can write: finding damage writes `audit/fence.json`, and a
+   clean `audit()` deletes it. With a read-only key that write fails, and so does
+   the inspection.
+6. Report a lock only after validating it. `coordinator.readLease()` returns
+   `null` when there is no shell lease object or it holds a valid released
+   marker, and throws on a malformed one. A marker is valid only with `state`
+   `released`, a positive whole-number `generation`, a non-blank `nonce` and no
+   other field. The `state` field alone is not enough. The reconcile lock uses
+   the same marker. Never print a raw lock body, or infer from one that a lock is
+   valid or free.
+7. Report `witnessedSeq`, `logASeq`, and whether `pendingLogACommits` or
+   `orphanedDecisions` hold anything. Compare each withdrawal and deletion inside
+   protected storage. Set sizes are not enough.
+8. Keep payloads, raw object bodies and identifiers that could name a customer or
+   an order out of its output. Exit nonzero if anything could not be checked.
+9. Save the witness head as a record. Run after each release. Several pages
+   compare against the last record. Unless you already hold one, treat the latest
+   verified height as unknown.

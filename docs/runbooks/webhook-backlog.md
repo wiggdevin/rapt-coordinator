@@ -2,22 +2,22 @@
 
 ## What exists
 
-Neither repository has a webhook endpoint, inbox, queue or backlog metric on
-`main`. Today a backlog waits at the provider.
+Neither repository has a webhook endpoint, inbox, webhook queue or backlog metric
+on `main`. Today a backlog waits at the provider.
 
 - **Stripe:** `rapt-private` has `verifyStripeWebhookSignature` only. No handler
   and no event de-duplication yet.
-- **Prodigi:** on `main`, `verifyWebhook` expects a signature header. Prodigi
-  callbacks carry none, so it would reject real ones. (After PR 6 it checks a
-  `token` query parameter instead: confirm after merge.) Read order state with
-  `lookup(clientOrderId)`.
+- **Prodigi:** `verifyWebhook` checks a `token` query parameter, because Prodigi
+  callbacks carry no signature header. No endpoint calls it yet. Cardly callbacks
+  are disabled.
 
 A Stripe inbox is planned. Revise this page when it lands.
 
 ## How you notice
 
 - Stripe shows deliveries pending or failing.
-- An order is paid in Stripe but not marked paid. A refunded card still plays.
+- An order is paid in Stripe but not marked paid. A refunded or disputed card
+  still plays.
 - Verification errors:
 
 | Error | Look at |
@@ -28,32 +28,51 @@ A Stripe inbox is planned. Revise this page when it lands.
 
 ## Safe to do
 
-1. **Refunds and disputes first.** Block only the refunded copies, where playback
-   is served (primary database or edge; nothing on `main` does this). In the
-   ledger call `recordRestriction` with `WITHDRAW_COPY` for each card and check
-   `witnessed: true` (confirm after merge: PR 4). Never use `WITHDRAW_EDITION`
-   for a refund: it blocks every buyer. `charge.refunded` also fires for partial
-   refunds, so check the amount first.
-2. While you cannot save events, answer with a non-2xx status. Stripe
-   [retries for up to three days](https://docs.stripe.com/webhooks/process-undelivered-events).
-3. Fix the cause: secret, clock, raw body or database. Check that the Stripe
-   endpoint is still enabled.
-4. Before you resend anything, check the handler can take the same event twice.
-5. [Catch up](https://docs.stripe.com/webhooks):
-   - Wait for automatic retries.
-   - Resend from the Dashboard, up to 15 days after the event.
-   - `stripe events resend <event_id> --webhook-endpoint=<endpoint_id> --live`,
-     up to 30 days. Without `--live` the command uses a sandbox.
-   - List events with `delivery_success=false` to find what is left (30 days).
-6. Events can arrive in any order. Act on the current state of the payment or
-   refund, not on the order of arrival.
+No protected workflow for this exists yet, so keep resends, reinstatements and
+fulfilment for the affected orders frozen and escalate. See
+[who runs live operations](README.md#who-runs-live-operations).
 
-**Prodigi:** call `lookup` for each open order.
-**Confirm after merge: PR 6.** Polling covers missed callbacks: about 1 and 5
-hours after acceptance, then every 12 hours, for 21 days. Callbacks are checked
-with a `token` query parameter and allow one read per order per 30 seconds. A
-dead `print.reconcile` job stops polling that order: see
-[redrive](print-vendor-outage.md#queue-redrive-confirm-after-merge-pr-6).
+1. **Block first, for every refund and dispute.** Include partial and unresolved
+   ones. Hold playback and fulfilment for the affected orders at once, then
+   verify the payment's identity and real state while the hold stands. If you
+   cannot tell which orders are affected, hold every one that might be. Keep the
+   hold and a retry record durably, through duplicate, delayed and out-of-order
+   events. Neither repository can hold playback or fulfilment yet, so escalate at
+   once. For print jobs, see
+   [print vendor outage](print-vendor-outage.md#safe-to-do).
+2. **Restrict the affected copies.** This is a requirement on a protected
+   operation that does not exist yet. It must call `recordRestriction` with
+   `WITHDRAW_COPY` for each card, on a ledger built with a durable `primaryHook`,
+   which is also not written. A restriction is done only when the result says
+   `witnessed: true` and the primary shows it finalized. A retry keeps the same
+   `op_id` and payload. If ledger integrity is uncertain, do not write: keep the
+   hold and the retry record, and follow
+   [witness fork or gap](witness-fork-or-gap.md).
+3. While events cannot be saved, the endpoint must answer with a non-2xx status.
+   Stripe
+   [retries for up to three days](https://docs.stripe.com/webhooks/process-undelivered-events).
+4. Find the cause: secret, clock, raw body or database. Check in the Dashboard
+   that the Stripe endpoint is still enabled. Changing the endpoint, a secret or
+   the deployment needs a protected workflow.
+5. Catch up:
+   - Let automatic retries run.
+   - Do not resend from the Dashboard or the CLI. Stripe
+     [limits how late](https://docs.stripe.com/webhooks) an event can be resent
+     (15 days from the Dashboard, 30 days by CLI) or listed (30 days), so
+     escalate early.
+   - A protected resend, which does not exist yet, must first check that the
+     handler can take the same event twice.
+6. Events can arrive in any order. Act on the current state of the payment or
+   refund, not on the order of arrival. A later payment or dispute event never
+   lifts a hold by itself.
+
+**Prodigi:** while a print worker runs, polling covers missed callbacks for an
+accepted or in-production order: about 1 and 5 hours after acceptance, then every
+12 hours, for 21 days. Callbacks are checked with the `token` and allow one read
+per order per 30 seconds. `event_id` is a hash of the order state read from
+Prodigi, so de-duplicate on it. A dead `print.reconcile` job stops polling that
+order: see [redrive](print-vendor-outage.md#queue-redrive). Reading an order by
+hand needs the live key, so escalate.
 
 **Confirm after merge: `rapt-private` PR 4.** `runStripeEventOnce` saves the
 event ID and its effects in one transaction and answers `processed`, `ignored` or
@@ -62,10 +81,16 @@ not in that table. Delay is `processed_at` minus `stripe_created_at`.
 
 ## Never safe
 
-- Raising `toleranceSeconds`, or replaying a saved request by hand. Resend from
-  Stripe.
-- Answering 2xx before the effects are saved. Stripe then stops retrying, and
-  nothing here keeps a copy.
+- Running the Stripe CLI, a ledger write or a print call with live credentials
+  from an operator machine.
+- Waiting for the amount or the final outcome before holding a refunded or
+  disputed order.
+- Reinstating automatically because a later payment or dispute event arrived.
+- Using `WITHDRAW_EDITION` for a refund or dispute. It blocks every buyer.
+- Raising `toleranceSeconds`, or replaying a saved request by hand.
+- Resending an event by hand. No protected resend exists yet.
+- Answering 2xx before the hold and the effects are saved. Stripe then stops
+  retrying, and nothing here keeps a copy.
 - Disabling or deleting the Stripe endpoint to quiet it. Retries due in that time
   are dropped. Stripe may disable a long-failing endpoint itself.
 - Starting the handler without its webhook secret set. Check the setting is
@@ -74,15 +99,16 @@ not in that table. Delay is `processed_at` minus `stripe_created_at`.
   the new one. A leaked secret is the other way round: expire it at once.
 - **Confirm after merge: `rapt-private` PR 4.** Recording an event type you do not
   handle yet as ignored. Later deliveries answer `duplicate` for good.
-- On `main`, de-duplicating Prodigi events on `event_id` when the body has no
-  `id`, because it is built from the clock. Use a hash of the raw body. (After
-  PR 6 `event_id` is a hash of the order state read from Prodigi, so
-  de-duplicate on it: confirm after merge.)
 
 ## Confirm recovery
 
 - The Stripe endpoint is enabled, with no failing deliveries for the period.
-  Everything that `delivery_success=false` still returns is accounted for.
+  Everything that `delivery_success=false` still returns is accounted for. Only
+  a protected operation may run that list.
 - Each paid checkout session has exactly one paid order.
-- Every refund or dispute that should stop playback has it restricted.
+- Every affected payment, copy and order is checked. Each refund and dispute that
+  should stop playback is still held or has its copies restricted.
+- Before anything reopens, every pending restriction is witnessed and finalized
+  by the primary, the required ledger checks pass, and every cancellation it
+  needs is done or still tracked.
 - No new verification errors.

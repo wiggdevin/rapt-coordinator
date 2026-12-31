@@ -2,8 +2,7 @@
 
 For the R2 (Log A) and B2 (Witness B) keys. Not the ledger payload key.
 
-`main` has no storage client or credential settings. **The variables, errors and
-steps that use them are confirm after merge: PR 4.**
+`createStoresFromEnv` reads these (`src/config/index.ts`).
 
 | Provider | Variables |
 | --- | --- |
@@ -12,115 +11,192 @@ steps that use them are confirm after merge: PR 4.**
 | Also needed to run | `RAPT_ENVIRONMENT`, `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_WAL`, `WITNESS_B_ENDPOINT`, `WITNESS_B_BUCKET`, `WITNESS_B_REGION`, `WAL_AES_GCM_KEY_HEX`, optional `RAPT_STORE_PREFIX` |
 | Payload key settings, if the runtime sets them (use the same values) | `WAL_AES_GCM_KEY_ID`, `WAL_AES_GCM_HISTORICAL_KEYS_JSON` (secret) |
 
-Keys are read once, when the stores are built. Every process needs a restart.
+Keys are read once, when the stores are built. Every process that builds them
+needs a restart.
 
 ## How you notice
 
 A scheduled rotation, a suspected leak, or:
 
 - `StorageAuthError: S3 authorization failed` (401 or 403) from `reconstruct()`
-  or a write. It does not say which provider, so test each. If only Witness B
-  writes are refused, the Log A entry is **already stored** when this is thrown.
-  (`StorageUnavailableError: S3 unavailable` is an outage, not a key.)
+  or a write. It does not say which provider, so treat both keys as suspect. Do
+  not try them from your machine. If only Witness B writes are refused, the Log A
+  entry is **already stored** when this is thrown, and `recordRestriction` has
+  not finalized it on the primary. A revoked or expired key is refused on reads
+  too, and then `recordRestriction` stores nothing, not even as
+  `witnessed: false`. (`StorageUnavailableError: S3 unavailable` is an outage,
+  not a key.)
 - At start-up: `Missing NAME`, `Invalid NAME` (whitespace such as a pasted
   newline, or a badly formed value) or `Environment mismatch for NAME` (a bucket
   name does not match the environment).
 
-## Safe to do: a leaked key
+## Safe to do: a leaked or refused key
 
-Assume someone could write or delete. Stop every writer, then revoke the key at
-once. Put a new key in place. Before any writer restarts, check the ledger as in
-[witness fork or gap](witness-fork-or-gap.md) against your last record of the
-witness head. A leaked key can add objects that pass the checks, so also confirm
-that you made every Log A entry and `decisions/` object since then. If you did
-not, write nothing and escalate.
+No protected workflow for this exists yet, so keep ledger writes and the key
+replacement frozen and escalate. Revoking a leaked key at its provider is the
+one step to take by hand. See
+[who runs live operations](README.md#who-runs-live-operations).
+
+Use these steps for a leaked key, and for a refused key that you cannot explain.
+Assume someone could write or delete with a leaked key.
+
+1. Block first. Deny affected playback, printing, media access and new grants at
+   once. If you cannot tell what is affected, deny all of it. Keep every
+   incoming withdrawal, deletion request, refund and dispute durably in the
+   service, with its `op_id`. Never acknowledge one as durable until the write it
+   needs has succeeded. This repository has no service that does any of this.
+   Check what the running service can do. If it cannot, or you cannot tell, say
+   so and escalate at once.
+2. If the key is leaked, or you cannot rule that out, revoke it at the provider.
+   Do not wait for step 1 to be confirmed. Do not create, roll or copy a
+   replacement by hand. From then on no withdrawal can be written to the ledger,
+   so the service must hold each one.
+3. Stop every ledger writer and keep it stopped.
+4. Keep the evidence. Do not edit or delete anything under `log/`, `decisions/`,
+   `payloads/`, `witness/` (every version), `locks/` or `checkpoints/`, or (once
+   #9 lands) `checkpoint-segments/`, `checkpoint-index/`, `pending/` or `audit/`.
+   Keep your records of the witness head.
+5. Escalate. Before any writer restarts, a protected operation, which does not
+   exist yet, must show all of this:
+   - A new key that has never been outside the protected environment, proven as
+     in step 3 of the planned rotation below.
+   - The complete affected history checked as in
+     [witness fork or gap](witness-fork-or-gap.md), against your last record of
+     the witness head. A matching older head proves only the part up to that
+     height. If entries may be missing, or the latest height is unknown, it must
+     not append or reconcile.
+   - That you made every Log A entry and `decisions/` object since that record.
+     A leaked key can add objects that pass the checks. If it cannot show this,
+     it writes nothing.
+   - Everything under [confirm recovery](#confirm-recovery), before you reopen.
 
 ## Safe to do: a planned rotation
 
-Both providers let the old and new keys work side by side.
+No protected workflow for this exists yet, so keep planned rotation frozen,
+leave the current key in place and escalate. See
+[who runs live operations](README.md#who-runs-live-operations).
 
-1. Quiet the system: no lease held, no reconcile running, no write in flight.
+Both providers let the old and new keys work side by side. The rotation
+operation does not exist yet. This is what it must do, in order, inside the
+protected environment, showing each result before the next. If any read or
+check fails, it stops with a non-zero exit. It never prints a key, a bucket name
+or a raw lock body.
+
+The new key is a second key, limited to the one bucket. The current one stays as
+it is. Do not [roll](https://developers.cloudflare.com/fundamentals/api/how-to/roll-token/)
+the current R2 token: rolling invalidates it, and then there is no way back.
+
+| Provider | The new key |
+| --- | --- |
+| R2 | An [API token](https://developers.cloudflare.com/r2/api/tokens/) with Object Read and Write. Its choices do not list write without delete. |
+| Witness B | An [application key](https://www.backblaze.com/docs/cloud-storage-create-and-manage-app-keys) with `listFiles`, `readFiles` and `writeFiles`, never `deleteFiles`. A key that can delete can hide a fork for good. |
+
+1. Close mutation admission until step 7. Keep incoming withdrawals, deletion
+   requests, refunds and disputes durably, and block what they affect at once.
+   Require a quiet system: no shell lease (`readLease()` returns null, never the
+   raw body), no reconcile lock held, no write in flight.
 2. Record the witness head, `logASeq`, `witnessedSeq` and `epoch`
-   ([read-only script](README.md#read-only-look-at-the-ledger)).
-3. Create the new key, limited to the one bucket. The secret is shown once. The
-   design asks for a runtime key that cannot delete.
-   - R2: an [API token](https://developers.cloudflare.com/r2/api/tokens/) with
-     Object Read and Write. Its choices do not list write without delete.
-   - Witness B: create the
-     [application key](https://www.backblaze.com/docs/cloud-storage-create-and-manage-app-keys)
-     with the `b2` CLI or `b2_create_key`, giving `listFiles`, `readFiles` and
-     `writeFiles`, never `deleteFiles`. A key that can delete can hide a fork for
-     good. The web console offers only fixed access types.
-4. Put the new values where the runtime reads them. Never commit or print them.
-5. Restart every process.
-6. Check reads: `logA.list("log/seq-")` for R2 and `witnessB.getHead()` for
-   Witness B. Reads do not prove write access, so write one throwaway object with
-   each new key, under a prefix the ledger never reads. Only a person runs this,
-   on an owner-approved machine that no agent can reach, from the repository root
-   after `npm run build`. Ask the owner first: `AGENTS.md` keeps live keys in
-   GitHub Actions protected environments.
-
-   ```js
-   import { randomUUID } from "node:crypto";
-   import { createStoresFromEnv, readStorageConfig } from "./dist/config/index.js";
-   import { S3Client } from "./dist/storage/s3.js";
-
-   const key = `rotation-check/${randomUUID()}`;
-   await createStoresFromEnv().logA.putIfAbsent(key, "ok");
-   await new S3Client(readStorageConfig().b2).request("PUT", key, { body: "ok" });
-   ```
-
-   A key that cannot delete leaves these objects behind.
-7. Do not use the `live` drill to prove a key from step 3. Its clean-up deletes
-   Witness B versions, so without `deleteFiles` it fails and leaves them behind.
-   Never add `deleteFiles` to a runtime key, and never put a runtime key in the
-   drill settings. Run the drill only to check a rotated `staging` drill key,
-   once that key is confirmed to reach staging only
-   ([drill page](failed-staging-drill.md), confirm after merge: PR 5). Run it with
-   `-f suite=live`.
-8. Only after both writes succeed, revoke the old key.
+   ([inspecting the ledger](README.md#inspecting-the-ledger)). Stop if
+   `pendingLogACommits` or `orphanedDecisions` is not empty, or `witnessedSeq` is
+   below `logASeq`.
+3. Prove the new key while the old one still works and is still configured.
+   Build separate stores with the new values, and require all of these:
+   - The same account, endpoint, region, buckets and `RAPT_STORE_PREFIX` as
+     before.
+   - Historical reads from the newly built stores: `logA.get` of an old entry,
+     and `witnessB.getHistory()`, which lists and reads every version. The head
+     matches the record.
+   - `reconstruct()` from a new ledger succeeds. It can reuse cached bytes, so it
+     does not replace the reads above. It also passes with a read-only key, so it
+     does not replace the canaries below. Once #9 lands, a ledger with signed
+     checkpoints also needs a full `audit()` from a fresh reader, with the
+     provisioned ledger ID and trusted public verification key.
+   - Canaries under a prefix the ledger never reads. R2: `putIfAbsent`, a second
+     `putIfAbsent` refused with `PreconditionFailedError`, `putIfMatch`, and a
+     read back. Witness B: a plain `S3Client.request` write that returns a
+     version ID, then that version listed and read back. Once #9 lands, signed
+     checkpoints also delete on R2 (`deleteIfMatch`, for pending markers and the
+     audit fence), so test that too. A key that cannot delete leaves the canaries
+     behind.
+4. Cut over: put the new values in the protected environment, restart every
+   process that holds the old ones, and show that each one now uses the new
+   ones.
+5. On any failure up to here, go back to the old, still valid values, restart,
+   keep admission closed and investigate.
+6. Only after every process is verified, revoke the old key. Show that a request
+   with it is refused (`S3 authorization failed`) without logging it, and record
+   completion.
+7. Meet [confirm recovery](#confirm-recovery), then reopen.
 
 If a ledger call throws, it may already be in Log A: retry it with the same
 `op_id` and arguments. Do not make a publication the first real write. If it
 throws, the shell lease stays held and a retry is refused
 ([stuck shell lease](stuck-shell-lease.md)).
 
+The `live` drill does not prove a runtime key. Its clean-up deletes Witness B
+versions, so without `deleteFiles` it fails and leaves them behind. Never add
+`deleteFiles` to a runtime key, and never put a runtime key in the drill
+settings. Run the drill only to check a rotated `staging` drill key, once that
+key is confirmed to reach staging only ([drill page](failed-staging-drill.md),
+confirm after merge: PR 5). Run it with `-f suite=live`.
+
 ## Never safe
 
+- Creating, testing or installing a live key on your machine, or putting one in a
+  file, command, script or provider CLI there. Owner approval does not change
+  this.
+- Restoring a leaked key, or leaving it active while you investigate.
+- In a planned rotation, revoking the old key before the new one is proven and
+  every process uses it.
+- Reopening before every held restriction is written, witnessed and finalized.
 - **Changing `WAL_AES_GCM_KEY_HEX` as part of a storage rotation.** It is not a
   storage key. Replacing it on its own makes the ledger unreadable, and old
   payloads cannot be re-encrypted because their digests are in the hash chain.
-  Changing the payload key is a separate, owner-approved change (confirm after
-  merge: PR 4): stop every process; set the new key with a new label in
-  `WAL_AES_GCM_KEY_ID`; add the old key under its old label (`default` if none
-  was set) to `WAL_AES_GCM_HISTORICAL_KEYS_JSON`, a secret JSON object of label
-  to hex key; give every process all three before any write; keep old keys for
-  good.
-- **Confirm after merge: PR 4.** Changing `RAPT_ENVIRONMENT` for an existing
-  ledger. Payloads stop decrypting.
+  Changing the payload key is a separate, owner-approved change with no protected
+  workflow either, so escalate. That workflow must stop every process; set the
+  new key with a new label in `WAL_AES_GCM_KEY_ID`; add the old key under its old
+  label (`default` if none was set) to `WAL_AES_GCM_HISTORICAL_KEYS_JSON`, a
+  secret JSON object of label to hex key; give every process all three before any
+  write; and keep old keys for good.
+- Changing `RAPT_ENVIRONMENT` for an existing ledger. Payloads are bound to it
+  and fail with `Payload authentication failed`.
 - Changing a bucket, endpoint or `RAPT_STORE_PREFIX` as part of a rotation. An
   empty location reads as an empty ledger, with nothing withdrawn and no error.
-- Rotating during a publication, takeover or reconcile. On `main` a failed lock
-  release is silent and leaves reconcile switched off.
+- Rotating during a publication, takeover or reconcile. A refused reconcile lock
+  release throws and leaves the lock held until it expires, five minutes after it
+  was taken.
 - Assuming a staging key reaches staging only. Check its scope at the provider.
 
 ## Confirm recovery
 
-- From a fresh process, `reconstruct()` succeeds, `logASeq` has not gone down,
-  and `logA.get("log/seq-<sequence, 12 digits>.json")` has an `entry_hash` equal
-  to the recorded `head_hash`.
-- The next real `recordRestriction` or `commitGrant` returns `witnessed: true`.
-  Do not invent a withdrawal to test this.
+The protected operation must show all of this from a fresh process. Any failed
+read fails it with a non-zero exit.
+
+- `reconstruct()` succeeds, and `logASeq` and `witnessedSeq` are not below the
+  record.
+- `logA.get("log/seq-<recorded head seq, 12 digits>.json")` returns `body` and
+  `etag`. The `body`, parsed as JSON, has an `entry_hash` equal to the recorded
+  `head_hash`.
+- Once #9 lands, a ledger with signed checkpoints passes a full `audit()` from a
+  fresh reader.
+- Every restriction held during the window was written with its original `op_id`,
+  returned `witnessed: true` and was finalized on the primary.
+  `pendingLogACommits` and `orphanedDecisions` are empty, and every outstanding
+  deletion and cancellation is accounted for.
+- After reopening, the next real `recordRestriction` or `commitGrant` returns
+  `witnessed: true`. Do not invent a withdrawal to test this.
 - The old key is gone at the provider.
 
 ## Other secrets
 
-Overlap is for a planned rotation only. Revoke a leaked value at once.
+No protected workflow rotates these yet, so keep planned rotation of them frozen
+and escalate. Revoke a leaked value at once where its provider can do that, and
+do not copy a replacement to your machine. Overlap is for a planned rotation
+only.
 
 | Secret | Watch out |
 | --- | --- |
 | Vercel token | Passed in per call. A rejected token on a promote leaves a lease nothing can settle. A successful read does not prove the token can promote. |
-| `PRODIGI_API_KEY` | A bad key dead-letters every job that runs (confirm after merge: PR 6). |
-| `PRINT_CALLBACK_TOKEN_SECRET` | In a planned rotation, keep the old value in `PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS` until earlier orders finish (confirm after merge: PR 6). |
+| `PRODIGI_API_KEY` | A missing or rejected key (`configuration`, `http_401`, `http_403`) dead-letters each print job that has to call Prodigi with it, with no retry. Jobs that make no Prodigi call are not affected. A dead-lettered cancel job leaves the cancellation unconfirmed: escalate ([print vendor outage](print-vendor-outage.md)). |
+| `PRINT_CALLBACK_TOKEN_SECRET` | Signs Prodigi callback tokens. In a planned rotation, keep the old value in `PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS` until earlier orders finish. Never put a leaked value there. No provider can revoke this one, so escalate a leak. |
 | Stripe webhook secret | Stripe can keep the old one [active for up to 7 days](https://docs.stripe.com/events/manage-webhook-endpoints) and signs with both. Swap inside that window. |
-| Prodigi webhook secret on `main` | One value, no overlap. |

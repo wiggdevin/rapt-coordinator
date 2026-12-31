@@ -8,160 +8,220 @@ should see "temporarily unavailable", never "withdrawn" and never a guess.
 ## How you notice
 
 Nothing checks the ledger on a schedule. On `main`, `reconstruct()` runs only
-during a publication and a baseline checkpoint.
+during a publication, a takeover and a baseline checkpoint. A ledger write also
+checks the log against the witness before it appends, when the witness answers.
 
-A successful publication is not a check. It writes before it reconstructs, so
-after a one-entry truncation it can write over the lost entry and report
-`LIVE_VERIFIED`.
+A publication is not an early warning. It promotes the shell before it first
+reads the ledger, so on a damaged ledger it can fail with the new shell live and
+the lease held. A write that succeeds does not prove that nothing was lost: see
+"Not detected" below.
 
-`RecoveryFailClosedError` reports only the first problem it finds:
+`RecoveryFailClosedError` and its subclasses report only the first problem found:
 
 | Message | What it means |
 | --- | --- |
-| `Witness B unreachable: ...` | Availability or credentials. Not damage by itself. |
-| `Log A truncated behind Witness B: witness seq N > Log A seq M` | Entries are missing from the end. The most dangerous case. |
-| `Witness B head_hash mismatch at seq N` | Log A or Witness B was rewritten. |
-| `Sequence gap in Log A: ...`, `Missing Log A entry object: ...` | An entry is missing. |
-| `Hash-chain fork at seq N`, `Corrupt entry_hash at seq N`, `Epoch regression at seq N: ...` | An entry was changed. |
-| `Missing replayable payload blob: ...`, `Corrupt payload blob digest for ...`, `PROPOSE ... missing payload metadata` | A payload is missing or changed. |
-| `Atomic decision mutex mismatch for ...` | A `decisions/` object is missing or disagrees with the log. |
+| `S3 unavailable`, `Witness B unreachable` | Availability. Not damage by itself. |
+| `S3 authorization failed` | A key or a permission. Not damage by itself. |
+| `Log A truncated behind Witness B`, `Log A tail truncated`, `Missing Log A prefix` | Entries are missing. The most dangerous case. |
+| `Witness B head_hash mismatch at seq N` | Log A or Witness B was rewritten, or a write took the place of a lost entry. |
+| `Witness B fork`, `Witness B gap`, `Witness B delete marker`, `Witness B version disappeared`, `Missing or hidden Witness B version`, `Invalid Witness B record` | Witness B is damaged. |
+| `Sequence gap in Log A`, `Listed object missing or changed` | An entry or another object is missing or changed. |
+| `Hash-chain fork at seq N`, `Corrupt entry_hash`, `Invalid Log A entry or digest`, `Epoch regression at seq N` | An entry was changed. |
+| `Missing replayable payload blob`, `Corrupt payload blob digest`, `Missing payload metadata`, `Invalid proposal payload` | A payload is missing or changed. |
+| `Invalid baseline checkpoint` | A checkpoint does not fit the witness, for example an empty or older Witness B. Once #9 lands, also a reader that lacks the signed-checkpoint settings. |
+| `Atomic decision mutex mismatch for ...`, `Invalid decision record`, `Decision key mismatch` | A `decisions/` object is missing, changed or disagrees with the log. |
 | `Duplicate PROPOSE for op_id ... at seq N`, `Duplicate sequenced decision for op_id ...`, `ABORT ... ref_seq mismatch ...`, `COMMIT ... invalid proposal association ...` | Writers raced and the log itself is now invalid. No function removes an entry. |
-| `Invalid encrypted payload envelope` | A payload cannot be read. |
-
-Treat these raw errors the same way: `SyntaxError`, `ZodError`, `TypeError`
-(usually no cipher) and `Unsupported state or unable to authenticate data`
-(usually a wrong key).
+| `Payload authentication failed` | Wrong or missing payload key or key label, or a `RAPT_ENVIRONMENT` different from the writer's. |
+| `Ledger reconstruction failed` | Any other failure inside `reconstruct()`. |
 
 Related signals:
 
-- `PreconditionFailedError: Witness B sequence regression: N < M`: a writer is
-  behind the witness, usually because Log A lost entries. Stop writers.
-- `recordRestriction` or `commitGrant` returns `witnessed: false`: the witness
-  did not record it. The Log A entry exists. On `main`, `recordRestriction` also
-  returns this when only the primary hook's finalize step failed. (PR 4 throws
-  `PrimaryHookError` instead: confirm after merge: PR 4.)
-- **Confirm after merge: PR 4.** A restriction is also written while Witness B is
-  unavailable, without the primary hook's finalize step. Once B is back, call
-  `recordRestriction` again with the same `op_id` and payload until it returns
-  `witnessed: true`. A reconcile alone does not finalize the primary.
+- `recordRestriction` or `commitGrant` returns `witnessed: false`: the call could
+  not confirm a witness record. It is not proof that the record did not arrive.
+  The Log A entry exists. An unavailable witness causes this. A refused key does
+  not: it throws `StorageAuthError`, sometimes after the Log A entry was written.
+  Once #9 lands, a signed ledger that is fenced after a failed check also returns
+  it for a restriction.
+- A restriction is also written while Witness B is unavailable, without the
+  primary hook's finalize step. A reconcile alone does not finalize the primary.
+  See step 7 of "Safe to do".
+- A `COMMIT` that returns `witnessed: false` is already decided. See
+  [a COMMIT the primary has not activated](stuck-shell-lease.md#a-commit-the-primary-has-not-activated).
 
-**Not detected:** an empty or reset Witness B. `reconstruct()` succeeds and
-silently ignores every committed change. Restrictions still apply. Compare the
-witness head with your last record of it.
+**Not detected:**
 
-**Confirm after merge: PR 4.** Messages change (`Witness B fork`,
-`Witness B gap`, `Witness B delete marker`, `Log A tail truncated`,
-`Invalid Log A entry or digest`, `Ledger reconstruction failed` and others).
-Outages and lock contention are also subclasses of `RecoveryFailClosedError`, so
-sort by `err.name`:
-
-| `err.name` | Do |
-| --- | --- |
-| `RecoveryFailClosedError` | Damage. Write nothing and escalate. |
-| `StorageUnavailableError` | Wait and retry. A withdrawal that threw this may not be recorded: check Log A. If only Witness B is down, `recordRestriction` does not throw: it returns `witnessed: false`. |
-| `StorageAuthError` | See [storage credential rotation](storage-credential-rotation.md). |
-| `ReconcileBusyError` | Another reconciler is running. Wait. |
-| `PayloadDecryptionError` | Wrong or missing payload key or key label, or a `RAPT_ENVIRONMENT` different from the writer's. |
-| `PrimaryHookError` | The primary hook failed. If it failed on finalize, the restriction is already written and witnessed. |
-| `ConditionalRequestConflictError` | Not damage. Repeat the call with the same `op_id` and arguments. From a publication or takeover, read the lease first. |
-| `StorageSizeError` | A request over 16 MiB was not sent. Not damage. |
+- An empty or reset Witness B, on a ledger with no baseline checkpoint.
+  `reconstruct()` succeeds. Restrictions in Log A still apply, but no commit
+  does: each shows in `pendingLogACommits`. The next write copies the log into
+  the empty witness, and the reset disappears. Compare the witness head with your
+  last record of it.
+- Entries lost from the end of Log A that never reached Witness B, such as one
+  that returned `witnessed: false`. `reconstruct()` can succeed, and the next
+  write takes the lost sequence number. A withdrawal can be lost this way, so
+  keep every request.
 
 A fork is permanent: two different versions at one sequence, whichever is newer.
 
+Outages and lock contention are also subclasses of `RecoveryFailClosedError`, so
+sort by `err.name`. The calls named here are made by a protected operation, never
+by hand:
+
+| `err.name` | Meaning and next step |
+| --- | --- |
+| `RecoveryFailClosedError` | Treat as damage. Write nothing and escalate. |
+| `StorageUnavailableError` | A store could not be reached. Not damage by itself. An inspection that hit it has failed. A write that threw it may still be recorded: read Log A before any repeat. If only Witness B is down, `recordRestriction` does not throw: it returns `witnessed: false`. |
+| `StorageAuthError` | See [storage credential rotation](storage-credential-rotation.md). |
+| `ReconcileBusyError` | A reconciler holds the lock, or this one ran past its five minutes and may have done part of the work. Wait, then inspect again. |
+| `PayloadDecryptionError` | Wrong or missing payload key or key label, or a different `RAPT_ENVIRONMENT`. Do not change the key. Escalate. |
+| `PrimaryHookError` | `Failed to mark restriction pending`: nothing was written to Log A. `Failed to finalize witnessed restriction`: it is written and witnessed, but the primary is not final. Keep the block either way. |
+| `ConditionalRequestConflictError` | Not damage by itself. For a ledger write, read the state, then repeat with the same `op_id` and arguments. From a publication or takeover, do not repeat it: read the lease and go to [stuck shell lease](stuck-shell-lease.md). |
+| `StorageSizeError` | A request over 16 MiB was not sent. Not damage. |
+| Any other name | Write nothing and escalate. |
+
 ## Safe to do
 
-1. Stop every writer: publisher, reconciler, takeover, checkpoint job, and
-   anything that records withdrawals or deletions.
-2. Record the witness head (`witnessB.getHead()`: `epoch`, `seq`, `head_hash`),
-   and find your last record from before the incident. (With PR 4, `getHead()`
-   throws on a damaged witness. Record the error and list every version under
-   `witness/` with the provider's read-only tools: confirm after merge: PR 4.)
-3. Run `reconstruct()` **with the production cipher**. On `main`, a ledger built
-   without a cipher assumes plaintext and can return a wrong state with no
-   error. (PR 4 requires a cipher. Confirm after merge: PR 4.)
-4. Copy `log/`, `decisions/` and `payloads/` somewhere private, using list and
-   get only. This is your evidence. With PR 4, also copy every version of every
-   `witness/` object, and `checkpoints/` (confirm after merge: PR 4).
-5. Then, by result:
-   - **Unreachable:** restore access and run `reconstruct()` again.
-   - **It succeeds, but `witnessedSeq < logASeq` or there are orphaned or
-     pending decisions:** pass both checks below, then call
-     `reconcilePendingDecisions(state.epoch)` with every writer stopped.
-   - **Any other error:** write nothing. Escalate to the owner. There is no
-     repair, restore or truncate function. The one repair the code can verify is
-     putting back a byte-identical original object, and the owner decides that.
-6. If something must be withdrawn right now, block it where it is served (primary
-   database or edge) and write the ledger entry after recovery. Nothing on `main`
-   does that blocking for you.
+No protected workflow for this exists yet, so keep ledger repair frozen and
+escalate. See [who runs live operations](README.md#who-runs-live-operations).
+
+1. **Block first.** Immediately deny affected playback, printing, media access
+   and new grants. If you cannot tell which cards or orders are affected, block
+   the whole scope. Nothing in this repository serves or blocks playback or
+   media. For printing, see
+   [the print queue](print-vendor-outage.md#queue-during-the-outage). If the
+   service cannot block, say so and escalate at once.
+2. **Keep what comes in.** Keep every incoming withdrawal, deletion request,
+   refund and dispute durably in the isolated service, outside the damaged
+   ledger. Never call a restriction durable until it is saved. If the service
+   cannot keep them, say so and escalate at once.
+3. **Freeze ledger writers:** publisher, reconciler, takeover, checkpoint job, and
+   any process that writes withdrawals or deletions to the ledger. Stop the
+   processes. The intake in step 2 stays up and writes nothing to the ledger.
+4. **Note what you know:** the first error name and message, the time, and your
+   last record of the witness head from before the incident. Change nothing in
+   either store.
+5. **Evidence and inspection.** A protected operation that does not exist yet
+   must:
+   - inspect as in [inspecting the ledger](README.md#inspecting-the-ledger). A
+     failed witness read fails the inspection. On a damaged witness `getHead()`
+     throws: record the error name.
+   - run `reconstruct()` with the production cipher. A ledger built without one
+     throws `Payload cipher required`.
+   - copy to private storage, with list and get only: `log/`, `decisions/`,
+     `payloads/`, every version of every `witness/` object, `checkpoints/` and
+     `locks/`. Once #9 lands, also `checkpoint-segments/`, `checkpoint-index/`,
+     `pending/` and `audit/`.
+   - once #9 lands, after the copy, run a full `audit()` from a fresh reader.
+6. **Then, by result.** Today each of these ends frozen and escalated.
+   - **Witness unreachable or key refused:** not damage by itself. The block
+     stays. Inspect again once access is back.
+   - **It succeeds, but `witnessedSeq < logASeq` or there are orphaned or pending
+     decisions:** the protected operation may call
+     `reconcilePendingDecisions(state.epoch)` only after every check in
+     [before you reconcile](#before-you-reconcile).
+   - **Any other error:** write nothing. Escalate to the owner. No function
+     repairs, restores or truncates the ledger. The one repair the code can
+     verify is putting back a byte-identical original object. The owner decides
+     that, and it needs a protected operation too.
+7. **Record the kept restrictions, only once the history is shown intact**, as
+   [before you reconcile](#before-you-reconcile) requires. The protected
+   operation calls `recordRestriction` for each one until it returns
+   `witnessed: true`, with the current verified epoch. Each request keeps one
+   `op_id`, `op_type` and payload from its first attempt on. The operation then
+   verifies the primary finalization separately.
 
 ## Before you reconcile
 
-Reconciling writes. It can make a loss permanent, so check these first. The
-takeover and the manual lease release write too.
+Reconciling writes. It can make a loss permanent. The takeover and the manual
+lease release write too. Before a protected operation does any of these:
 
-1. **It is not an erasure in disguise.** A reset witness plus a shortened log
-   also reconstructs cleanly. Compare with your last record from before the
-   incident. Go on only if the witness head is not older than it and Log A still
-   has that `head_hash` at that sequence
+- the blocks are in place, incoming requests are being kept, and other ledger
+  writers are stopped;
+- the inspection passed: every witness read succeeded and `reconstruct()`
+  succeeded. Once #9 lands, a full `audit()` from a fresh reader succeeded too;
+- both checks below pass.
+
+If any of this fails, or you cannot tell, write nothing, keep the blocks and
+escalate.
+
+1. **It is not an erasure in disguise.** A reset witness plus a shortened log can
+   also reconstruct cleanly. Compare with your last record from before the
+   incident. The witness head must not be older than it, and Log A must still
+   have that `head_hash` at that sequence
    (`log/seq-<sequence, 12 digits>.json`, field `entry_hash`). An empty or older
-   head, or no record: write nothing and escalate.
-2. **On `main`, no half-written abort over a proposal.** Look at each value in
-   `state.orphanedDecisions`. If one is an `ABORT` with `ref_intent_id` and
-   `findProposalForOp(op_id)` returns a proposal, do not reconcile. It would
-   make the ledger unreadable for good. Escalate. (PR 4 handles this case:
-   confirm after merge: PR 4.)
-3. **After a leaked or misused storage key, everything new is yours.** Confirm
-   that you made every Log A entry and `decisions/` object since your last
-   record. The checks above cannot tell. If you cannot confirm it, keep writers
-   stopped and escalate.
+   head, or no record, fails this check.
+2. **The entries after the record are accounted for.** An older matching head
+   establishes only the recorded prefix. If erasure is suspected, the latest
+   verified height is unknown, or the tail after your record cannot be accounted
+   for, do not append or reconcile.
 
-On `main`, reconcile leaves a restriction or proposal at the very end
-unwitnessed until a later write. (PR 4 witnesses those too: confirm after merge:
-PR 4.) If reconcile returns two empty lists and orphans remain, see
+After a leaked or misused storage key there is a third check:
+
+3. **Everything new is yours.** Confirm that you made every Log A entry and
+   `decisions/` object since your last record. The checks above cannot tell. If
+   you cannot confirm it, keep writers stopped and escalate.
+
+Reconcile sequences orphaned decisions and witnesses the whole tail, including a
+restriction or proposal at the very end. It does not finalize the primary. A
+`COMMIT` that it drives forward still owes
+[primary activation](stuck-shell-lease.md#a-commit-the-primary-has-not-activated).
+If another reconciler holds the lock, it throws `ReconcileBusyError`: see
 [the reconcile lock](stuck-shell-lease.md#the-reconcile-lock).
 
 ## Never safe
 
 - **Writing to a ledger that reports truncation or a gap, even an urgent
-  withdrawal or deletion.** On `main` a later write can reuse a lost sequence
-  number. The witness accepts it, the error disappears, and so does the lost
-  withdrawal. A write that reports `witnessed: false` still appended. Reconcile,
+  withdrawal or deletion.** Block it where it is served and keep the request. Do
+  not work around a refused write with another process or during a witness
+  outage. A write that reports `witnessed: false` still appended. Reconcile,
   takeover and publishing all write.
-- **Confirm after merge: PR 4.** It refuses appends to a truncation it can see,
-  but not always: while Witness B is down, a fresh process can write a
-  restriction into the lost slot, and the ledger then fails with
-  `Witness B head_hash mismatch` when B returns. Before any write during a
-  witness outage, check that Log A still has your last recorded `head_hash` at
-  that sequence. If it does not, or you have no record, write nothing and block
-  it where it is served.
+- **Appending or reconciling because an old record still matches.** While Witness
+  B is down, a fresh process cannot see how long the log was. Its restriction can
+  take a lost sequence number, and the ledger then fails with
+  `Witness B head_hash mismatch` when B returns. Keep the block and the durable
+  retry record, and write only once the intact history is established.
+- Taking a later successful `reconstruct()` or write as a pass after a failed
+  witness read or a suspected erasure.
 - Resetting, emptying or repointing Witness B, or pointing either store at
-  another bucket or prefix. An empty store passes the checks and forgets
+  another bucket or prefix. An empty store can pass the checks and forget
   withdrawals or commits.
-- Calling `witnessEntry` or `commitHead` to clear an error. On `main` the witness
-  accepts a different hash at the same sequence.
+- Calling `witnessEntry` or `commitHead` to clear an error. Neither repairs
+  damage, and a record written to Witness B cannot safely be taken back.
 - Editing or deleting anything under `log/`, `decisions/` or `payloads/`. A
   `decisions/` object is the mutex, not a stale lock. Recomputing hashes only
   moves the error.
 - Restoring an old Log A copy together with an equally old witness copy. The pair
   agrees with itself and plays cards withdrawn since.
-- **Confirm after merge: PR 4.** Deleting a B2 version, or uploading a "correct"
-  one. A delete leaves a marker or hides a fork. An upload with different bytes
-  is another fork.
+- Deleting a B2 version, or uploading a "correct" one. A delete leaves a marker
+  or hides a fork. An upload with different bytes is another fork.
+- Running a repair from your own machine, your own script or a provider console.
 
 ## Confirm recovery
 
-All of these, from a fresh process:
+A protected operation must show all of these, from a fresh process. It does not
+exist yet, so keep the blocks and escalate.
 
-1. `reconstruct()` succeeds.
+1. Every witness read succeeds and `reconstruct()` succeeds. Once #9 lands, a
+   full `audit()` from a fresh reader succeeds.
 2. `pendingLogACommits` and `orphanedDecisions` are empty, and
-   `witnessedSeq === logASeq`. On `main` the only allowed gap is a restriction or
-   proposal at the very end. Restart writers once 1, 3 and 4 pass, and check
-   equality again after the next write that returns `witnessed: true`.
-3. `logASeq` is at least the sequence you recorded, and the entry at that
-   sequence still has the `head_hash` you recorded. Success alone is not proof: a
-   later write can hide a truncation.
-4. Every withdrawal and deletion made before the incident is still in
-   `withdrawnEditions`, `withdrawnCopies` or `deletedOrders`.
+   `witnessedSeq === logASeq`.
+3. `logASeq` is at least the sequence you recorded, the entry at that sequence
+   still has the `head_hash` you recorded, and every entry after it is accounted
+   for. Success alone is not proof: a later write can hide a lost entry.
+4. Every withdrawal and deletion made before or during the incident, including
+   each one you kept, is in `withdrawnEditions`, `withdrawnCopies` or
+   `deletedOrders`. Every refund and dispute hold is still in place. Compare them
+   one by one in protected storage, not by set size.
+5. The primary finalization of each pending restriction is verified. Every
+   `COMMIT` from the incident is activated in the primary and its approval
+   consumed, with the withdrawal blocks kept.
+6. Outstanding deletion and cancellation work is done, or tracked with an owner.
 
-Code: `src/ledger/wal.ts`. Spec: §§2 and 3. PR 7 (unmerged) has tests that
-reproduce the defects behind the warnings above.
+Ledger writes for the kept restrictions start only after the history passes
+[before you reconcile](#before-you-reconcile). Publishing restarts, and the
+blocks are lifted, only after all six pass. A block that a withdrawal, deletion,
+refund or dispute requires stays.
+
+Code: `src/ledger/wal.ts`, `src/ledger/protocol.ts`, `src/ledger/witness.ts`.
+Spec: §§2 and 3. PR 7 has drills for these cases. They were written against
+`main` before PR 4, so some defects they record are now fixed (confirm after
+merge: PR 7).

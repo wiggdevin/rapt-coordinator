@@ -22,50 +22,113 @@ that stays `PROVISIONAL`.
 | `Deletion verification failed: N objects/versions/multiparts remain` | Storage did not empty. |
 | `No deletion receipt for X` | The receipt was never saved. |
 | `Orphaned internal objects/versions/multiparts found for X; refusing FINAL receipt` | Something landed after the sweep. |
-| `Cannot request Prodigi deletion for X: deletionDispatcher not configured ...` | No ticket can be opened. Here `X` is the vendor order ID. |
+| `missing_dispatcher` from a `print.vendor-deletion` job | No deletion ticket can be opened with the print vendor. |
 
 ## Safe to do
 
-Read the order and its receipt first.
+No protected workflow for this exists yet, so keep finalization and receipt
+confirmation frozen and escalate. See
+[who runs live operations](README.md#who-runs-live-operations).
 
-**Build the fence with the same `maxGrantHorizonMs` as the code that issues
-upload grants** (default 5 minutes). A shorter one can issue `FINAL` while an
+1. **Block first.** Deny playback, printing, media access and new grants for the
+   order at once, revoke artwork access, and keep the deletion request durably.
+   Do not acknowledge it as recorded until it is saved. Neither repository can do
+   all of this for a live order: the fence stops only new upload grants and
+   promotions, and nothing calls it yet. Escalate at once.
+2. **Get the vendor cleanup scheduled.** Do not wait for finalization. See
+   [vendor cleanup](#vendor-cleanup).
+3. Only then investigate. Reading the order and its receipt needs a protected
+   inspection, which does not exist yet.
+
+### Before any FINAL
+
+A protected deletion operation does not exist yet. It must show all of this:
+
+- The order is `DELETING` or `DELETED`, its generation was raised, and no new
+  token is issued.
+- `DELETE_ORDER` is in the ledger with `witnessed: true`, and the primary shows it
+  finalized.
+- Cancellation was attempted for every AI and print job.
+- Positive evidence that every registered promotion and accepted storage copy has
+  drained.
+- The full wait has passed: maximum token lifetime plus maximum job runtime plus
+  maximum upload duration, or the recorded horizon if that is longer.
+- Both prefixes were swept twice, and objects, versions, multipart uploads and
+  temporary copies are verified empty.
+- Recurring orphan scans are running.
+- Independent proof is on file for every external digital copy.
+
+If any of this cannot be shown, leave the receipt `PROVISIONAL` and escalate.
+
+The code does not enforce the list. `finalizeSweepAndIssueReceipt` records the
+delete if needed, checks the slot count, the recorded horizon and both prefixes,
+and believes what it is told about the outside copies.
+`confirmExternalDeletion` needs only an existing receipt and two empty prefixes
+before it can write `FINAL`.
+
+The horizon is recorded when deletion starts, from the `maxGrantHorizonMs` of the
+fence that starts it (default 5 minutes). Every fence must use the same value as
+the code that issues upload grants. A shorter one can issue `FINAL` while an
 upload grant still works.
+
+### By symptom
+
+These are also requirements on that operation:
 
 - **Not confirmed:** check the ledger is healthy
   ([witness fork or gap](witness-fork-or-gap.md)), then call
-  `initiateDeletion(orderId)` again. It is safe either way and does not raise the
-  generation twice.
-- **Draining:** wait. Only when the worker is proven dead, call the store's
-  `releasePromotionSlot(orderId)`, once per leaked slot.
-- **Horizon:** wait until `T`, then run `finalizeSweepAndIssueReceipt` again.
+  `initiateDeletion(orderId)` again. It does not raise the generation twice. The
+  store's ledger write must reuse the same `op_id` and payload.
+  `recordRestriction` can return `witnessed: false` without an error, and that
+  does not count as confirmed. Keep the block meanwhile.
+- **Draining:** wait. A dead worker does not prove that its storage request
+  stopped. `releasePromotionSlot` lowers a shared count without naming a copy, so
+  never call it for that reason. Escalate a slot that stays held.
+- **Horizon:** wait until `T`. That alone does not satisfy the list above.
 - **Verification failed:** fix the bucket cause (permissions, versions,
-  multipart uploads) and run it again.
-- **`DELETED` with no receipt:** run `finalizeSweepAndIssueReceipt` again.
-- Whenever you run `finalizeSweepAndIssueReceipt`, pass the true state of all
-  three outside copies. It **overwrites** an existing receipt with what you pass.
+  multipart uploads), then verify again.
+- **`DELETED` with no receipt:** run `finalizeSweepAndIssueReceipt` again. If no
+  outside copy is `outstanding`, that writes `FINAL`, so the list above must hold
+  first.
+- Every run of `finalizeSweepAndIssueReceipt` must pass the true state of all
+  three outside copies. It **overwrites** an existing receipt with what it is
+  given.
 - **Orphans:** call `deleteAllUnderPrefix` on `finalPrefixFor(orderId)` and
   `stagingPrefixFor(orderId)`, find how the object got there, then confirm again.
-- **No dispatcher** (PR 6 code `missing_dispatcher`, confirm after merge): open
-  the ticket with the vendor by hand and leave `print_vendor` `outstanding`. On
-  `main` the result drops the ticket ID, so your dispatcher must save it.
+  Escalate at once if the receipt already says `FINAL`.
+- **`missing_dispatcher`:** have a person open the ticket with the vendor, keep
+  the ticket ID and leave `print_vendor` `outstanding`.
 - **`PROVISIONAL`:** chase each outstanding copy and get written proof.
   - Print vendor: `requestDeletion` only ever answers `outstanding`. Automatic
     expiry at the vendor is not proof.
   - Downloaded composite: delete within 7 days of shipment.
   - AI vendor: written confirmation.
 
-  Then call `confirmExternalDeletion(orderId, which)`, one call at a time.
-  Two at once can lose a confirmation.
+  Then call `confirmExternalDeletion(orderId, which)`, one call at a time. Two
+  at once can lose a confirmation. The call that clears the last outstanding copy
+  writes `FINAL`, so the list above must hold before it.
 
-**Confirm after merge: PR 6.** `print.cancel` and `print.vendor-deletion` jobs do
-the vendor side. **Nothing creates them on deletion.** Your deletion code must
-`enqueue` both types, with `{ orderId, generation, vendor, type }`, for every
-generation that may have been submitted. Use the **submitted** generation, not
-the newer one that deletion set. `false` means the job already exists: dead, done
-or still waiting. A cancel for an on-hold order can wait 21 days with no alert,
-so cancel it with the vendor by hand. A completed cancel can hold a refusal. For
-a dead job, see [print vendor outage](print-vendor-outage.md).
+### Vendor cleanup
+
+`print.cancel` and `print.vendor-deletion` jobs do the vendor side. A running
+print job adds them by itself when the private order store reports `cleanup`.
+That does not cover an order with no print job left to run.
+
+The missing link is the primary deletion transaction. It must durably schedule
+both jobs, with `{ orderId, generation, vendor, type }`, for every generation for
+which a submit was ever queued, including one with no saved vendor ID. Nothing
+does that yet, so escalate.
+
+- Use the **submitted** generation, not the newer one that deletion set.
+- `enqueue` returns `false` when the job already exists: dead, done or still
+  waiting.
+- A cancel for an on-hold or unknown-status order can wait 21 days with no alert,
+  so have a person ask the vendor to cancel it.
+- A completed cancel can hold a refusal. Escalate it.
+- Cardly cancellation and deletion are manual.
+- For a dead job, see [redrive](print-vendor-outage.md#queue-redrive).
+
+### The database rules
 
 **Confirm after merge: `rapt-private` PR 4.** It adds tables and rules only. A
 Postgres `DurableDeletionStore` must still be written. Once the fence uses it:
@@ -74,41 +137,51 @@ Postgres `DurableDeletionStore` must still be written. Once the fence uses it:
   such as `orders_promotions_drained`, `orders_horizon_elapsed` or
   `orders_internal_copies_deleted`. The sweep runs before the state changes, so a
   refusal can leave the media gone and the order still `DELETING`.
-- For `orders_internal_copies_deleted`: the fence does not mark copies. Check
-  that all three listings are empty for both prefixes, then, with the owner's
-  go-ahead, set `deleted_at` on the order's `internal` rows in
-  `registered_media_copies` (it cannot be undone) and finalize again.
-- Look for stuck work in orders with `deletion_state = 'DELETING'`, receipts with
-  status `PROVISIONAL`, and `DELETED` orders with no row in `deletion_receipts`.
+- For `orders_internal_copies_deleted`: the fence does not mark copies, so a
+  verified way to register and delete them is missing. Leave the order
+  `DELETING` and escalate.
+- The protected inspection must list orders with `deletion_state = 'DELETING'`,
+  receipts with status `PROVISIONAL`, and `DELETED` orders with no row in
+  `deletion_receipts`.
 
 ## Never safe
 
 - Running `finalizeSweepAndIssueReceipt` to "check" an order. On an `ACTIVE`
   order it starts deletion, which cannot be undone.
+- Issuing `FINAL`, by either call, before everything in
+  [before any FINAL](#before-any-final) holds.
 - Setting an order back to `ACTIVE`. `DELETE_ORDER` may already be in the ledger.
   A repurchase gets a new order ID.
 - Marking a copy `confirmed` or `not_applicable` without proof. `FINAL` tells the
   customer that every digital copy is gone.
 - Shortening or editing the horizon to get past the check.
-- Releasing a slot while the worker may be alive. Its copy can land after the
-  receipt.
+- Calling `releasePromotionSlot` by hand, even when the worker is dead. Its copy
+  can land after the receipt.
+- Setting `deleted_at` on `registered_media_copies` by hand. It cannot be undone
+  and proves nothing about the copy.
 - Setting `DELETING` by hand. With no horizon the order can never finish.
+- Restoring or extending artwork or media access for a deleting order.
+- Running any of this from an operator machine with live credentials.
 - Trusting a receipt because it passes the schema. On `main`,
   `DeletionReceiptSchema` here accepts `FINAL` with a copy still outstanding.
-  (Fixed in PR 5: confirm after merge.)
+  (Fixed in PR 5, confirm after merge: PR 5.)
 
 ## Confirm recovery
 
+- Everything in [before any FINAL](#before-any-final) held before the receipt
+  became `FINAL`. The ledger proof comes first: `reconstruct()` shows
+  `deletedOrders.has(orderId)` and `witnessedSeq === logASeq`, and the primary
+  shows the delete finalized. The set also holds entries the witness never got.
+  (Nothing connects the fence to the ledger yet.)
 - The order is `DELETED` and the receipt is `FINAL` with `finalizedAt`.
 - Every outside copy is `confirmed` or `not_applicable`, with proof on file. The
-  code stores none.
+  fence stores none.
 - `listPrefix`, `listVersions` and `listMultipartUploads` are empty for both
-  prefixes.
-- `reconstruct()` shows `deletedOrders.has(orderId)` and
-  `witnessedSeq === logASeq`. The set also holds entries the witness never got.
-  (Nothing connects the fence to the ledger yet.)
-- A day later, list objects, versions and multipart uploads under **both**
-  prefixes again. A late copy lands in the final prefix. Nothing does this for
-  you.
+  prefixes, and no temporary copy remains.
+- Vendor cancellation and deletion have a known outcome for every generation
+  ever queued, and every refusal is escalated.
+- Recurring orphan scans keep covering **both** prefixes. One later check is not
+  enough, because a late copy lands in the final prefix. No scanner exists yet,
+  so escalate.
 
 Spec: §4.
