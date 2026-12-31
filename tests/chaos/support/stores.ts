@@ -89,11 +89,42 @@ async function interleavePause(options: ChaosStoreOptions): Promise<void> {
 }
 
 /**
- * Conditional object store (R2/B2 semantics: If-None-Match: * and If-Match) with fault injection.
- * Each single operation is atomic, exactly like the real providers; races only exist between
- * operations.
+ * What a drill scenario may ask of a Log A store. The provider API plus fault injection and
+ * out-of-band inspection. Inspection is async so a decorator over real staging storage can
+ * implement the same shape.
  */
-export class ChaosObjectStore implements ConditionalObjectStore {
+export interface DrillStore extends ConditionalObjectStore {
+  readonly opCounts: Record<StoreOp, number>;
+  readonly preconditionFailures: number;
+  inject(rule: FaultRule): FaultHandle;
+  clearFaults(): void;
+  keys(prefix?: string): Promise<string[]>;
+  peek(key: string): Promise<StoredObject | null>;
+  destroy(key: string): Promise<boolean>;
+  destroyPrefix(prefix: string): Promise<number>;
+  tamper(key: string, body: string): Promise<void>;
+  snapshot(): Promise<Map<string, string>>;
+}
+
+/** What a drill scenario may ask of Witness B. */
+export interface DrillWitness extends WitnessStore {
+  unavailable: boolean;
+  readonly history: WitnessHead[];
+  readonly regressionsRejected: number;
+  failNextCommits(n: number): void;
+  failNextCommitsAfterApply(n: number): void;
+  failNextReads(n: number): void;
+  peekHead(): Promise<WitnessHead | null>;
+  forceHead(head: WitnessHead | null): Promise<void>;
+  clone(): Promise<DrillWitness>;
+}
+
+/**
+ * Conditional object store (R2 semantics: If-None-Match: * and If-Match) with fault injection.
+ * Each single operation is atomic; races only exist between operations. Witness B is modelled
+ * separately: raw B2 rejects conditional PUTs, so it does not share this contract.
+ */
+export class ChaosObjectStore implements DrillStore {
   private store = new Map<string, StoredObject>();
   private versionCounter = 0;
   private rules: ArmedRule[] = [];
@@ -208,34 +239,34 @@ export class ChaosObjectStore implements ConditionalObjectStore {
   // ---- Out-of-band chaos controls (not part of the provider API; never fault-injected) ----
 
   /** All keys under a prefix, sorted. */
-  keys(prefix = ""): string[] {
+  async keys(prefix = ""): Promise<string[]> {
     return [...this.store.keys()].filter((k) => k.startsWith(prefix)).sort();
   }
 
   /** Raw read that bypasses faults and counters. */
-  peek(key: string): StoredObject | null {
+  async peek(key: string): Promise<StoredObject | null> {
     return this.store.get(key) ?? null;
   }
 
   /** Destroy an object outright (bucket data loss / truncation). */
-  destroy(key: string): boolean {
+  async destroy(key: string): Promise<boolean> {
     return this.store.delete(key);
   }
 
   /** Destroy every object under a prefix. Returns the number destroyed. */
-  destroyPrefix(prefix: string): number {
-    const doomed = this.keys(prefix);
+  async destroyPrefix(prefix: string): Promise<number> {
+    const doomed = await this.keys(prefix);
     for (const k of doomed) this.store.delete(k);
     return doomed.length;
   }
 
   /** Overwrite an object's bytes without any precondition (bit rot / hostile write). */
-  tamper(key: string, body: string): void {
+  async tamper(key: string, body: string): Promise<void> {
     this.store.set(key, { body, etag: `etag-${++this.versionCounter}` });
   }
 
   /** Point-in-time copy of the bucket, e.g. an off-site replica or a backup. */
-  snapshot(): Map<string, string> {
+  async snapshot(): Promise<Map<string, string>> {
     const copy = new Map<string, string>();
     for (const [k, v] of this.store) copy.set(k, v.body);
     return copy;
@@ -255,7 +286,7 @@ export class ChaosObjectStore implements ConditionalObjectStore {
  * Witness B head store with outage and crash injection. Mirrors the reference in-memory
  * semantics: a head may never regress to a lower sequence.
  */
-export class ChaosWitnessStore implements WitnessStore {
+export class ChaosWitnessStore implements DrillWitness {
   private head: WitnessHead | null = null;
   /** Hard outage: every call throws until cleared. */
   unavailable = false;
@@ -315,19 +346,38 @@ export class ChaosWitnessStore implements WitnessStore {
   }
 
   /** Raw read that bypasses outages. */
-  peekHead(): WitnessHead | null {
+  async peekHead(): Promise<WitnessHead | null> {
     return this.head;
   }
 
   /** Force the head (a witness restored from its own replica, or a hostile rewrite). */
-  forceHead(head: WitnessHead | null): void {
+  async forceHead(head: WitnessHead | null): Promise<void> {
     this.head = head;
   }
 
   /** Copy the witness onto a fresh host. */
-  clone(): ChaosWitnessStore {
+  async clone(): Promise<ChaosWitnessStore> {
     const w = new ChaosWitnessStore();
     w.head = this.head ? { ...this.head } : null;
     return w;
   }
 }
+
+/**
+ * Where a drill scenario gets its stores. The default is in memory. A staging runner supplies
+ * its own factory over real R2/B2 under a per-case prefix, so scenarios need no rewrite.
+ */
+export interface StoreFactory {
+  readonly name: string;
+  logA(options?: ChaosStoreOptions): DrillStore;
+  witness(options?: ChaosStoreOptions): DrillWitness;
+  /** A fresh, fault-free store holding the given objects (restore onto a new host). */
+  restore(snapshot: Map<string, string>, options?: ChaosStoreOptions): DrillStore;
+}
+
+export const inMemoryStores: StoreFactory = {
+  name: "in-memory",
+  logA: (options) => new ChaosObjectStore(options),
+  witness: (options) => new ChaosWitnessStore(options),
+  restore: (snapshot, options) => ChaosObjectStore.fromSnapshot(snapshot, options),
+};

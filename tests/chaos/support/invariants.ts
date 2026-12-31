@@ -9,18 +9,21 @@ import { ReconstructedLedgerState, canonicalJson, sha256Hex } from "../../../src
 
 /** Minimal read surface, so the audit works on any store and bypasses fault injection. */
 export interface AuditableStore {
-  keys(prefix?: string): string[];
-  peek(key: string): { body: string } | null;
+  keys(prefix?: string): Promise<string[]>;
+  peek(key: string): Promise<{ body: string } | null>;
 }
 
-export function readLog(store: AuditableStore): LogAEntry[] {
-  return store.keys("log/seq-").map((k) => LogAEntrySchema.parse(JSON.parse(store.peek(k)!.body)));
+export async function readLog(store: AuditableStore): Promise<LogAEntry[]> {
+  const keys = await store.keys("log/seq-");
+  return Promise.all(keys.map(async (k) => LogAEntrySchema.parse(JSON.parse((await store.peek(k))!.body))));
 }
 
-export function readDecisions(store: AuditableStore): Map<string, { record: DecisionMutex; hash: string }> {
+export async function readDecisions(
+  store: AuditableStore,
+): Promise<Map<string, { record: DecisionMutex; hash: string }>> {
   const out = new Map<string, { record: DecisionMutex; hash: string }>();
-  for (const k of store.keys("decisions/")) {
-    const body = store.peek(k)!.body;
+  for (const k of await store.keys("decisions/")) {
+    const body = (await store.peek(k))!.body;
     const record = DecisionMutexSchema.parse(JSON.parse(body));
     out.set(record.op_id, { record, hash: sha256Hex(body) });
   }
@@ -42,7 +45,7 @@ export interface LedgerAudit {
   duplicateProposals: string[];
   /** Atomic decisions with no sequenced COMMIT/ABORT entry in Log A. */
   orphanedDecisions: string[];
-  /** Sequenced COMMIT/ABORT entries whose mutex is missing or disagrees. */
+  /** Sequenced COMMIT/ABORT entries with no decision_hash, or whose mutex is missing or disagrees. */
   mutexMismatches: string[];
   /** COMMIT/ABORT entries sequenced after the witness head (not yet dual-durable). */
   unwitnessedDecisions: string[];
@@ -54,9 +57,9 @@ export interface LedgerAudit {
  * Independent audit of the raw Log A bucket and Witness B head. It deliberately does not call
  * TwoPhaseLedger.reconstruct(), so it cross-checks the implementation rather than trusting it.
  */
-export function auditLedger(store: AuditableStore, witnessHead: WitnessHead | null): LedgerAudit {
-  const entries = readLog(store);
-  const decisions = readDecisions(store);
+export async function auditLedger(store: AuditableStore, witnessHead: WitnessHead | null): Promise<LedgerAudit> {
+  const entries = await readLog(store);
+  const decisions = await readDecisions(store);
   const chainViolations: string[] = [];
   const flag = (list: string[], item: string) => {
     list[list.length] = item;
@@ -97,7 +100,7 @@ export function auditLedger(store: AuditableStore, witnessHead: WitnessHead | nu
   for (const e of entries) {
     if (e.kind !== "COMMIT" && e.kind !== "ABORT") continue;
     const mutex = decisions.get(e.op_id);
-    if (!mutex || mutex.record.decision !== e.kind || (e.decision_hash && e.decision_hash !== mutex.hash)) {
+    if (!mutex || mutex.record.decision !== e.kind || e.decision_hash !== mutex.hash) {
       flag(mutexMismatches, e.op_id);
     }
     if (e.seq > witnessedSeq) flag(unwitnessedDecisions, e.op_id);

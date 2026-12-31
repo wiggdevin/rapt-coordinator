@@ -6,6 +6,22 @@ journeys concurrently over an in-memory object store that interleaves callers be
 reads and their conditional writes. At the end, and at sample points during the run, the
 harness checks the ledger against an independent model of what callers were told.
 
+**Every run here is simulated and in memory.** It tests ledger invariants under concurrency. It
+does not prove the launch load target, and no number it produces should be quoted as if it did.
+
+## What this run does not cover
+
+| Definition-of-done load criterion | What the harness does instead |
+|---|---|
+| 1,500 orders/hour peak arrival curve | An unpaced task pool. No timed arrivals, no completion windows. |
+| 100,000 scans/day | None. The 136 `reconstruct()` calls on the default seed are entitlement checks, not scan traffic: no edge, cache or CDN request. |
+| Edge playback p95 under 200 ms | Edge playback is never exercised. `LOAD_P95_BUDGET_MS` is an in-memory operation budget. |
+| No connection exhaustion | No database, connection pool or connection limit. |
+| No dropped webhooks | No Stripe or print-event webhooks are sent or reconciled. Only the fake vendor's requests, timeouts and idempotency. |
+| Queue drain | No queue, backlog, redelivery or drain measurement. |
+
+These need a separate timed staging workload.
+
 Everything is synthetic: ids are counters, credential hashes are `sha256` of a label, the
 print recipient is the shared fixture. There are no secrets and no personal data.
 
@@ -13,9 +29,9 @@ print recipient is the shared fixture. There are no secrets and no personal data
 
 | File | What it is |
 |---|---|
-| `harness.ts` | The engine. `runLoad(config)` returns a plain JSON `LoadReport`. No vitest imports. |
-| `load-1k.test.ts` | The 1,000-customer day, a multi-seed soak, a determinism check, and the opt-in burst. |
-| `findings.test.ts` | Defects in `src/` found by the harness, each a minimal `it.fails` reproduction. |
+| `harness.ts` | The engine. `runLoad(config, stores)` returns a plain JSON `LoadReport`; `stores` is a `StoreFactory`, in memory by default. No vitest imports. |
+| `load-1k.test.ts` | The 1,000-customer day, a multi-seed soak, a determinism check, error classification, takeover activation and the opt-in burst. |
+| `findings.test.ts` | Defects in `src/` found by the harness, each registered with `unresolved()`: today's behaviour is asserted by default, the required guarantee when `RAPT_LIVE_STAGING=1`. |
 | `metrics.ts` | Writes the numbers-only file the staging gate reads. |
 
 ## Run it
@@ -33,8 +49,8 @@ print recipient is the shared fixture. There are no secrets and no personal data
 | `LOAD_P95_BUDGET_MS` | `5000` | In-memory p95 budget, asserted per customer-facing op class. |
 | `LOAD_BURST` | unset | `1` enables the burst runs. This is a scale gate, not a skipped failure. |
 | `LOAD_BURST_CUSTOMERS` | `5000,10000` | Burst sizes, comma separated. |
-| `CHAOS_EVIDENCE_DIR` | unset | When set, reports are written there as `load-1k.json`, `load-soak.json`, `load-burst-<n>.json`. |
-
+| `CHAOS_EVIDENCE_DIR` | unset | When set, reports are written there as `load-1k.json`, `load-soak.json`, `load-burst-<n>.json`, `load-findings.json`. |
+| `RAPT_LIVE_STAGING` | unset | `1` makes each unresolved finding run as its guarantee, which fails until `src/` is fixed. |
 | `RAPT_LOAD_METRICS_FILE` | unset | When set, the 1,000-customer day writes the staging gate's numbers there. |
 
 ## Staging gate metrics
@@ -44,14 +60,16 @@ The keys and limits are defined by the "Harness contract" section of
 
 | Key | What is measured |
 |---|---|
-| `peak_orders_per_hour` | Customers completed divided by the run's wall-clock time, reconciles included. The synthetic day has no time-of-day curve, so this is a sustained in-memory rate, not an observed peak and not a provider capacity claim. |
+| `synthetic_orders_per_hour` | Simulated customers completed divided by the harness's wall-clock time, reconciles included. It is not a peak rate, an arrival rate or a capacity claim, and passing a limit with it does not prove the launch load target. |
 | `duplicate_vendor_orders` | Violations of `vendorExactlyOnce`: orders that did not end with exactly one vendor print order. |
 
-The harness uses only in-memory fakes, so `RAPT_LIVE_STAGING` and `RAPT_STORE_PREFIX` have
-nothing to act on: it makes no cloud writes.
+The tests use only in-memory fakes and make no cloud writes; `RAPT_STORE_PREFIX` has nothing
+to act on.
 
-A run is deterministic from its seed: the same seed and config give the same `fingerprint`.
-Only the millisecond columns vary between runs.
+A run is repeatable from its seed: the same seed and config give the same `fingerprint`. It
+covers the counts, contention, ledger totals and `ackDigest`, a digest of every acknowledged
+operation in the order callers were told. It leaves out wall-clock time and the random bytes of
+the AES-GCM payloads. Millisecond values vary between runs.
 
 ## What one customer does
 
@@ -66,7 +84,9 @@ Alongside: edition publications through `executeForwardPublication` with the scr
 fake, a third of them racing a `WITHDRAW_EDITION` of the same edition; some editions withdrawn
 later with customers already holding copies; Witness B faults at `witnessFaultRate`; the
 reconciler and Baseline Checkpoints on a schedule; a publication that dies holding the shell
-lease is recovered with `recoverOrEmergencyRollback`.
+lease is recovered with `recoverOrEmergencyRollback`. If that reports a commit the primary has
+not activated, the harness activates only from a sequenced, witnessed COMMIT, never from the
+proposal payload alone. Approvals are issued at the simulated time, for four hours.
 
 ## Invariants
 
@@ -79,10 +99,14 @@ lease is recovered with `recoverOrEmergencyRollback`.
 | `vendorExactlyOnce` | Exactly one vendor print order per client order id, despite retries and duplicate submits. | The fake vendor's own order book. |
 | `acknowledgedWritesPresent` | Every acknowledged grant is in the reconstructed state, every acknowledged decision is the one Log A sequenced, and every copy that should play does. | Model against `reconstruct()`. |
 | `ackConsistency` | All callers of one op id were told the same decision. | Caller acknowledgements. |
+| `restrictionsFinalized` | Every acknowledged restriction was witnessed and finalized on the primary, and nothing is still `PENDING_DURABLE`. | Acknowledged sequence numbers against the primary's finalized ones, before the primary is destroyed. |
 | `callerRecoverable` | No caller ended in a state it could not get out of through the public API. | Counted by the caller wrappers. |
 
 A grant is only acknowledged once its COMMIT is sequenced and covered by Witness B. A
-restriction is acknowledged once it is in Log A (unwitnessed entries may restrict).
+restriction follows architecture section 3: `PENDING_DURABLE`, then Log A, then Witness B, then
+finalize and acknowledge. It blocks playback from the first step, but the caller is told it
+succeeded only after the last. When `recordRestriction` returns unwitnessed, the harness retries
+the witness and calls `finalizeRestriction` itself.
 
 During the run, a copy only counts at a sample point if its expected state did not change
 while the ledger was being read. That keeps the mid-run checks free of false alarms without
@@ -93,6 +117,7 @@ reinstatement.
 
 | Section | Notes |
 |---|---|
+| `label`, `stores` | Says the run is simulated, and which store factory backed it. |
 | `latencyMs` | In-memory wall clock per op class, with the configured concurrency sharing one event loop. Useful for regressions, not as a provider latency. `grant` p99 and max include waiting behind the reconciler. |
 | `roundTrips` | Object-store, witness and vendor calls per operation, attributed exactly even under concurrency. This is the number that carries over to production. |
 | `projection` | **A projection, not a measurement**: p95 round trips times `roundTripMs` (20 ms by default), since `src` issues them one after another. |
@@ -114,9 +139,9 @@ its size. Measured on the default seed (1,000-customer day, and a 2,000-customer
 | Log A length | Restriction | Grant (propose + commit) | Entitlement check (`reconstruct`) | Reconciler run |
 |---|---|---|---|---|
 | 250 | 4 | 525 | 472 | |
-| 500 | 4 | 1,035 | 976 | 82,107 (at 586) |
-| 1,000 | 4 | 2,041 | 1,862 | 314,137 (at 1,150) |
-| 2,000 | 4 | 4,075 | 3,871 | 1,250,499 (at 2,299) |
+| 500 | 4 | 1,035 | 976 | 82,173 (at 588) |
+| 1,000 | 4 | 2,041 | 1,862 | 315,761 (at 1,156) |
+| 2,000 | 4 | 4,075 | 3,871 | 1,265,595 (at 2,315) |
 | 4,000 | 4 | 8,114 | 7,574 | 3,887,061 (at 4,078) |
 
 A grant is about two round trips per log entry (`findProposalForOp` runs in both phases and
@@ -138,14 +163,14 @@ Each has a reproduction in `findings.test.ts`.
 |---|---|---|
 | F1 | Two concurrent `proposeGrant` calls for one op id both append a PROPOSE; `reconstruct()` then fails closed forever. | `singleFlightPropose` (default on): duplicate submissions share one propose, as a caller with an idempotency table would. The commit phase still races for real. |
 | F2 | A reconciler that overlaps an in-flight `commitGrant`/`abortGrant` appends a second COMMIT/ABORT; `reconstruct()` then fails closed forever. | `reconcileMode: "quiesced"` (default): the reconciler only runs while no commit or abort is in flight. `src` has no cross-process way to guarantee this. |
-| F3 | With a deterministic payload cipher (the default when none is configured), `proposeGrant` cannot be retried after its append failed. | The harness uses `AesGcmPayloadCipher`, the production cipher. |
-| F4 | A takeover that loses the Witness B write for its `EPOCH_INCREMENT` leaves a lease no later takeover can clear. | Takeovers run with witness faults suppressed and all ledger writers paused. |
+| F3 | With a deterministic payload cipher (the default when none is configured), `proposeGrant` cannot be retried after its append failed. | The harness uses `AesGcmPayloadCipher`, the production cipher. `findings.test.ts` keeps the deterministic-cipher retry. |
+| F4 | A takeover that loses the Witness B write for its `EPOCH_INCREMENT` leaves a lease no later takeover can clear. | Takeovers run with witness faults suppressed and all ledger writers paused. `takeoverWitnessFaults: true` leaves faults on; `findings.test.ts` runs that workload. |
 
 Not defects, but a caller has to know them:
 
 | Behaviour | What the harness does |
 |---|---|
-| `PreconditionFailedError` covers both retryable sequence contention and semantic conflicts; only the message tells them apart. | `classifyLedgerError` reads the message. Only append contention is retried blindly. |
+| `PreconditionFailedError` covers both retryable sequence contention and semantic conflicts, with no typed distinction. | The store wrappers record which call raised the 412, and `classifyLedgerError` uses that, not the message. Only append contention is retried blindly. |
 | `proposeGrant` and `abortGrant` throw after their entry is durable if Witness B fails or is already ahead. | After any failure the caller looks for the proposal or the decision and continues from it. |
 | A failed `commitGrant` may have written the decision mutex. It cannot be retried. | The caller reads the mutex, waits for the sequenced entry, and runs the reconciler if it never appears. |
 | Witness B rejects a head lower than its own. Under concurrency that is routine. | Treated as "already covered". |

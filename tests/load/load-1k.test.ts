@@ -1,7 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { recordEvidence } from "../chaos/support/index.js";
-import { CUSTOMER_FACING_CLASSES, LoadConfig, LoadReport, formatSummary, runLoad } from "./harness.js";
-import { writeGateMetrics } from "./metrics.js";
+import {
+  ConditionalObjectStore,
+  PreconditionFailedError,
+  WitnessStore,
+} from "../../src/ledger/wal.js";
+import { StoreFactory, inMemoryStores, makeWorld, pointerPayload, recordEvidence } from "../chaos/support/index.js";
+import {
+  CUSTOMER_FACING_CLASSES,
+  LoadConfig,
+  LoadReport,
+  activateIfWitnessedCommit,
+  fingerprintOf,
+  formatSummary,
+  historyDigest,
+  runLoad,
+} from "./harness.js";
+import { gateMetrics, writeGateMetrics } from "./metrics.js";
 
 const CUSTOMERS = Number(process.env.LOAD_CUSTOMERS ?? 1000);
 const SEED = Number(process.env.LOAD_SEED ?? 20270214);
@@ -26,6 +40,8 @@ function expectInvariants(report: LoadReport): void {
   expect(report.ledger.restoredStateMatches).toBe(true);
   expect(report.counts.printOrders).toBe(report.config.customers);
   expect(report.counts.journeysCompleted).toBe(report.config.customers);
+  // A restriction Witness B missed is witnessed and finalized by the caller before it is acked.
+  expect(report.counts.restrictionsFinalizedByCaller).toBe(report.contention.unwitnessedRestrictions);
 }
 
 function expectP95Budget(report: LoadReport): void {
@@ -48,10 +64,25 @@ describe("load: synthetic customer day", () => {
 
       expectInvariants(report);
       expectP95Budget(report);
+      expect(report.label).toMatch(/^SIMULATED/);
+      expect(report.stores).toBe("in-memory");
+      expect(Object.keys(gateMetrics(report)).sort()).toEqual([
+        "customers",
+        "duplicate_vendor_orders",
+        "entitlement_check_p95_ms",
+        "grant_p95_ms",
+        "invariant_violations",
+        "lost_acknowledged_writes",
+        "print_submit_p95_ms",
+        "restriction_p95_ms",
+        "synthetic_orders_per_hour",
+        "withdrawal_resurrections",
+      ]);
 
       // The day must actually contain the traffic the invariants are about.
       if (CUSTOMERS >= 1000) {
         const c = report.counts;
+        expect(c.restrictionsFinalizedByCaller).toBeGreaterThan(0);
         expect(c.copyWithdrawals).toBeGreaterThan(0);
         expect(c.orderDeletions).toBeGreaterThan(0);
         expect(c.reinstateAborted).toBeGreaterThan(0);
@@ -127,8 +158,72 @@ describe("load: multi-seed concurrency soak", () => {
     const b = await runLoad(config);
     expect(a.fingerprint).toBe(b.fingerprint);
     expect(a.counts).toEqual(b.counts);
+    // The fingerprint covers what callers were told and in which order, not only the totals.
+    expect(a.ackCount).toBeGreaterThan(a.counts.customers!);
+    expect(a.ackDigest).toBe(b.ackDigest);
+    expect(a.fingerprint).toBe(fingerprintOf(a));
+    expect(fingerprintOf({ ...a, ackDigest: historyDigest(["x", "y"]) })).not.toBe(a.fingerprint);
+    expect(historyDigest(["x", "y"])).not.toBe(historyDigest(["y", "x"]));
     expectInvariants(a);
   }, 300_000);
+
+  it("tells retryable contention from semantic conflicts without reading provider messages", async () => {
+    const reworded = <T extends ConditionalObjectStore | WitnessStore>(target: T, methods: string[]): T => {
+      const calls = target as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      for (const name of methods) {
+        const original = calls[name]!.bind(target);
+        calls[name] = (...args) =>
+          original(...args).catch((err: unknown) => {
+            throw err instanceof PreconditionFailedError
+              ? new PreconditionFailedError("S3 precondition failed")
+              : err;
+          });
+      }
+      return target;
+    };
+    const writes = ["putIfAbsent", "putIfMatch", "deleteIfMatch"];
+    const providerStores: StoreFactory = {
+      name: "in-memory, provider-style 412 messages",
+      logA: (options) => reworded(inMemoryStores.logA(options), writes),
+      witness: (options) => reworded(inMemoryStores.witness(options), ["commitHead"]),
+      restore: (snapshot, options) => inMemoryStores.restore(snapshot, options),
+    };
+
+    const report = await runLoad({ ...soak, customers: 60, seed: 101, maxAppendRetries: 2 }, providerStores);
+
+    expect(report.stores).toBe(providerStores.name);
+    expect(report.contention.appendContentionExhausted).toBeGreaterThan(0);
+    expectInvariants(report);
+  }, 300_000);
+});
+
+describe("load: takeover activation", () => {
+  it("activates the primary only from a sequenced, witnessed COMMIT", async () => {
+    const world = makeWorld();
+    const activate = () => activateIfWitnessedCommit(world.ledger, world.witness, world.primary, "op-takeover");
+    const proposal = await world.ledger.proposeGrant({
+      epoch: 1,
+      op_id: "op-takeover",
+      op_type: "EDITION_POINTER_SET",
+      payload: pointerPayload("edition-takeover", { approval_id: "appr-takeover" }),
+    });
+    expect(await activate()).toBe(false); // a durable proposal payload only
+
+    await world.ledger.writeAtomicDecision({ op_id: "op-takeover", decision: "COMMIT", ref_seq: proposal.entry.seq });
+    expect(await activate()).toBe(false); // a decision with no sequenced entry
+    await world.logA.destroy("decisions/op-takeover.json");
+
+    world.witness.failNextCommits(1);
+    const commit = await world.ledger.commitGrant({ epoch: 1, op_id: "op-takeover", ref_seq: proposal.entry.seq });
+    expect(commit.witnessed).toBe(false);
+    expect(await activate()).toBe(false); // sequenced but not witnessed
+    expect(world.primary.pointers.size).toBe(0);
+    expect(world.primary.consumedApprovals.size).toBe(0);
+
+    await world.ledger.witnessEntry(commit.entry);
+    expect(await activate()).toBe(true);
+    expect([...world.primary.consumedApprovals]).toEqual(["appr-takeover"]);
+  });
 });
 
 // Opt-in scale gate, not a skipped failure: the 5x and 10x Valentine's-week bursts take far

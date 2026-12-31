@@ -1,11 +1,12 @@
+import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ApprovalEnvelope, GrantingOpType, PrintJob } from "../../../src/contract/jan-v1-contract.js";
 import { SerializedShellCoordinator } from "../../../src/coordinator/vercel.js";
-import { TwoPhaseLedger, sha256Hex } from "../../../src/ledger/wal.js";
+import { AesGcmPayloadCipher, PayloadCipher, TwoPhaseLedger, sha256Hex } from "../../../src/ledger/wal.js";
 import { PRODIGI_SKU_US_BLANK_ENVELOPE } from "../../../src/print/prodigi.js";
 import { FakePrimaryDb } from "./primary.js";
-import { ChaosObjectStore, ChaosStoreOptions, ChaosWitnessStore } from "./stores.js";
+import { ChaosStoreOptions, DrillStore, DrillWitness, StoreFactory, inMemoryStores } from "./stores.js";
 import { ScriptedVercel } from "./vercel.js";
 
 /** Manually advanced clock, so stale-job and expiry drills never sleep. */
@@ -31,8 +32,10 @@ export const PROJECT_ID = "prj_chaos_fixture";
 
 export interface ChaosWorld {
   clock: ManualClock;
-  logA: ChaosObjectStore;
-  witness: ChaosWitnessStore;
+  logA: DrillStore;
+  witness: DrillWitness;
+  /** The explicit payload cipher every ledger handle in this world shares (the "recovery kit"). */
+  cipher: PayloadCipher;
   primary: FakePrimaryDb;
   ledger: TwoPhaseLedger;
   vercel: ScriptedVercel;
@@ -48,31 +51,55 @@ export interface ChaosWorld {
  * coordinator. The release and takeover tokens are registered; the agent token is not.
  */
 export function makeWorld(
-  options: { store?: ChaosStoreOptions; withPrimaryHook?: boolean; maxAppendRetries?: number } = {},
+  options: {
+    store?: ChaosStoreOptions;
+    stores?: StoreFactory;
+    cipher?: PayloadCipher;
+    withPrimaryHook?: boolean;
+    maxAppendRetries?: number;
+  } = {},
 ): ChaosWorld {
   const clock = new ManualClock();
-  const logA = new ChaosObjectStore(options.store);
-  const witness = new ChaosWitnessStore(options.store);
+  const stores = options.stores ?? inMemoryStores;
+  const logA = stores.logA(options.store);
+  const witness = stores.witness(options.store);
+  const cipher = options.cipher ?? new AesGcmPayloadCipher(randomBytes(32));
   const primary = new FakePrimaryDb();
   const vercel = new ScriptedVercel().addToken(TOKENS.release, "release").addToken(TOKENS.takeover, "takeover");
   const newLedger = () =>
     new TwoPhaseLedger(logA, witness, {
       now: clock.now,
+      cipher,
       primaryHook: options.withPrimaryHook === false ? undefined : primary,
       maxAppendRetries: options.maxAppendRetries,
     });
   const ledger = newLedger();
   const newCoordinator = () => new SerializedShellCoordinator(PROJECT_ID, vercel, logA, ledger, clock.now);
-  return { clock, logA, witness, primary, ledger, vercel, coordinator: newCoordinator(), newLedger, newCoordinator };
+  return { clock, logA, witness, cipher, primary, ledger, vercel, coordinator: newCoordinator(), newLedger, newCoordinator };
 }
 
 let approvalCounter = 0;
 
-/** A structurally valid owner approval envelope. All identifiers are synthetic. */
-export function makeApproval(overrides: Partial<ApprovalEnvelope> = {}): ApprovalEnvelope {
+const APPROVAL_LIFETIME_MS = 4 * 60 * 60 * 1000;
+const DEFAULT_ISSUED_AT = "2027-01-05T12:00:00.000Z";
+
+export type ApprovalOverrides = Partial<ApprovalEnvelope> & { issued_at?: string };
+
+/**
+ * A structurally valid owner approval envelope with synthetic identifiers. It carries
+ * `issued_at` with a lifetime of at most four hours, as contract 1.0.0 requires; the 0.1.0
+ * schema on this branch ignores that field. Overriding only `expires_at` or only `issued_at`
+ * keeps the other consistent. Pass `issued_at` from the world clock when a test advances it.
+ */
+export function makeApproval(overrides: ApprovalOverrides = {}): ApprovalEnvelope {
   approvalCounter += 1;
   const editionId = overrides.edition_id ?? "edition-fixture-1";
-  return {
+  const issuedAt =
+    overrides.issued_at ??
+    (overrides.expires_at
+      ? new Date(Date.parse(overrides.expires_at) - APPROVAL_LIFETIME_MS).toISOString()
+      : DEFAULT_ISSUED_AT);
+  const approval = {
     approval_id: `appr-${approvalCounter}`,
     edition_id: editionId,
     release_epoch: 1,
@@ -87,10 +114,12 @@ export function makeApproval(overrides: Partial<ApprovalEnvelope> = {}): Approva
     approver_id: "approver-fixture",
     pre_signed_rollback_targets: ["dpl-A"],
     nonce: `nonce-${approvalCounter}`,
-    expires_at: "2027-12-31T00:00:00.000Z",
+    issued_at: issuedAt,
+    expires_at: new Date(Date.parse(issuedAt) + APPROVAL_LIFETIME_MS).toISOString(),
     signature: "fixture-signature",
     ...overrides,
   };
+  return approval;
 }
 
 /** A structurally valid print job with a synthetic recipient (no real person or address). */

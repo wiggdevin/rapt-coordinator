@@ -4,10 +4,13 @@ import type { LoadReport, OpClass } from "./harness.js";
 /**
  * The numbers-only file the staging gate reads ("Harness contract" in docs/ops/STAGING-DRILLS.md,
  * limits in docs/ops/load-thresholds.json). The gate rejects any missing or extra key.
+ *
+ * Every number comes from a simulated, in-memory run. None of them shows that the launch load
+ * target is met.
  */
 export interface GateMetrics {
   customers: number;
-  peak_orders_per_hour: number;
+  synthetic_orders_per_hour: number;
   grant_p95_ms: number;
   restriction_p95_ms: number;
   print_submit_p95_ms: number;
@@ -30,9 +33,9 @@ export function gateMetrics(report: LoadReport): GateMetrics {
   if (report.runtimeMs <= 0) throw new Error("load metrics: run has no measured duration");
   return {
     customers,
-    // The synthetic day has no time-of-day curve, so this is the average order rate the run
-    // actually sustained end to end, reconciles included. A real peak is at least this high.
-    peak_orders_per_hour: Math.floor((customers * 3_600_000) / report.runtimeMs),
+    // Simulated journeys divided by the harness's own runtime. There is no arrival curve and no
+    // real order, so this is neither a peak rate nor a capacity claim.
+    synthetic_orders_per_hour: Math.floor((customers * 3_600_000) / report.runtimeMs),
     grant_p95_ms: p95(report, "grant"),
     restriction_p95_ms: p95(report, "restriction"),
     print_submit_p95_ms: p95(report, "print_submit"),

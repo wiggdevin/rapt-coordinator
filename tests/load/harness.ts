@@ -5,6 +5,9 @@
  * src/ with a pool of concurrent simulated workers over a seeded, interleaving in-memory object
  * store, then verifies the ledger invariants against an independent expected model.
  *
+ * Every run is SIMULATED (in memory unless a caller supplies other stores). It checks ledger
+ * invariants under concurrency. It does not prove that the launch load target is met.
+ *
  * No vitest imports: the engine is reusable from a test, a script or a staging job.
  * Everything here is synthetic. There are no secrets and no personal data: ids are counters and
  * credential hashes are sha256 of a synthetic label.
@@ -18,6 +21,7 @@ import {
   AesGcmPayloadCipher,
   ConditionalObjectStore,
   PreconditionFailedError,
+  PrimaryDurableHook,
   ReconstructedLedgerState,
   StoredObject,
   TwoPhaseLedger,
@@ -27,21 +31,11 @@ import {
 } from "../../src/ledger/wal.js";
 import { PrintOrderResult } from "../../src/print/adapter.js";
 import { ProdigiFulfillmentAdapter } from "../../src/print/prodigi.js";
-import {
-  ChaosObjectStore,
-  ChaosWorld,
-  LedgerAudit,
-  PROJECT_ID,
-  TOKENS,
-  auditLedger,
-  makeApproval,
-  makePrintJob,
-  makeWorld,
-  pointerPayload,
-  resolvePlay,
-  seededRandom,
-  stateDigest,
-} from "../chaos/support/index.js";
+// Imported file by file: support/index.js also loads vitest, which this engine must not need.
+import { ChaosWorld, PROJECT_ID, TOKENS, makeApproval, makePrintJob, makeWorld, pointerPayload } from "../chaos/support/fixtures.js";
+import { LedgerAudit, auditLedger, resolvePlay, stateDigest } from "../chaos/support/invariants.js";
+import { FakePrimaryDb } from "../chaos/support/primary.js";
+import { StoreFactory, inMemoryStores, seededRandom } from "../chaos/support/stores.js";
 
 // ---------------------------------------------------------------------------------------------
 // Configuration and report types
@@ -108,6 +102,13 @@ export interface LoadConfig {
    * an idempotency table would (see README, finding F1). false: they race inside the ledger.
    */
   singleFlightPropose: boolean;
+  /**
+   * false (default): a takeover runs with Witness B healthy and faults suppressed (see README,
+   * finding F4). true: faults stay on during takeovers, and the run forces one: the first
+   * publication dies holding the lease and the first takeover loses its EPOCH_INCREMENT witness
+   * write. The forced faults are only deterministic with concurrency 1.
+   */
+  takeoverWitnessFaults: boolean;
 }
 
 export const DEFAULT_LOAD_CONFIG: LoadConfig = {
@@ -138,6 +139,7 @@ export const DEFAULT_LOAD_CONFIG: LoadConfig = {
   roundTripMs: 20,
   reconcileMode: "quiesced",
   singleFlightPropose: true,
+  takeoverWitnessFaults: false,
 };
 
 export type OpClass =
@@ -196,16 +198,29 @@ export type InvariantName =
   | "vendorExactlyOnce"
   | "acknowledgedWritesPresent"
   | "ackConsistency"
+  | "restrictionsFinalized"
   | "callerRecoverable";
+
+export const SIMULATED_LABEL =
+  "SIMULATED synthetic run; not evidence that the launch load target is met";
 
 export interface LoadReport {
   harness: "rapt-load";
+  label: string;
+  /** Which StoreFactory backed the run. "in-memory" unless a caller supplied another. */
+  stores: string;
   ok: boolean;
   seed: number;
   config: LoadConfig;
   runtimeMs: number;
-  /** Deterministic digest of the run's counts. Same seed and config must give the same value. */
+  /**
+   * Deterministic digest of the run's counts and acknowledged-operation history. Same seed and
+   * config must give the same value.
+   */
   fingerprint: string;
+  /** Digest of every acknowledged operation, in the order callers were told. */
+  ackDigest: string;
+  ackCount: number;
   counts: Record<string, number>;
   ledger: {
     entries: number;
@@ -247,29 +262,101 @@ export type LedgerErrorKind =
   | "decision_conflict"
   | "payload_conflict"
   | "witness_regression"
-  | "stale_epoch"
-  | "propose_mismatch"
+  // A check inside src failed before any store call: stale epoch, duplicate or mismatched PROPOSE.
+  | "ledger_precondition"
   | "other_precondition"
   | "other";
 
+
+/** Which provider call raised a 412. Recorded by the store wrappers, never read from text. */
+interface FailureContext {
+  store: "logA" | "witness";
+  op: "putIfAbsent" | "putIfMatch" | "deleteIfMatch" | "commitHead";
+  key: string;
+}
+
+const failureContexts = new WeakMap<object, FailureContext>();
+
+async function recordingFailure<T>(context: FailureContext, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (err) {
+    if (err instanceof PreconditionFailedError) failureContexts.set(err, context);
+    throw err;
+  }
+}
+
 /**
  * src throws PreconditionFailedError for both retryable sequence contention and for semantic
- * conflicts, with no typed distinction, so a caller has to read the message. Only
+ * conflicts. The store call that raised it tells them apart, whatever the provider's message
+ * says. A 412 that no store call raised is one of the ledger's own precondition checks. Only
  * "append_contention" is safe to retry blindly.
  */
 export function classifyLedgerError(err: unknown): LedgerErrorKind {
   if (!(err instanceof PreconditionFailedError)) return "other";
-  const m = err.message;
-  if (m.startsWith("Object already exists: log/seq-") || m.startsWith("Exceeded max concurrent Log A append")) {
-    return "append_contention";
-  }
-  if (m.startsWith("Duplicate PROPOSE")) return "duplicate_propose";
-  if (m.startsWith("Object already exists: decisions/")) return "decision_conflict";
-  if (m.startsWith("Object already exists: payloads/")) return "payload_conflict";
-  if (m.startsWith("Witness B sequence regression")) return "witness_regression";
-  if (m.startsWith("Stale epoch")) return "stale_epoch";
-  if (m.startsWith("PROPOSE mismatch") || m.startsWith("PROPOSE exists")) return "propose_mismatch";
+  const context = failureContexts.get(err);
+  if (!context) return "ledger_precondition";
+  if (context.store === "witness") return "witness_regression";
+  if (context.op !== "putIfAbsent") return "other_precondition";
+  if (context.key.startsWith("log/seq-")) return "append_contention";
+  if (context.key.startsWith("decisions/")) return "decision_conflict";
+  if (context.key.startsWith("payloads/")) return "payload_conflict";
   return "other_precondition";
+}
+
+/**
+ * The sequenced COMMIT of an op, only if Witness B covers it, it agrees with the decision mutex
+ * and the chain under the witness head verifies. Anything less returns null.
+ */
+export async function witnessedCommit(
+  ledger: TwoPhaseLedger,
+  witness: WitnessStore,
+  opId: string,
+): Promise<LogAEntry | null> {
+  const entry = await ledger.findSequencedDecisionForOp(opId);
+  if (!entry || entry.kind !== "COMMIT") return null;
+  const decision = await ledger.getDecision(opId);
+  if (decision?.record.decision !== "COMMIT" || entry.decision_hash !== decision.hash) return null;
+  const head = await witness.getHead();
+  if (!head || head.seq < entry.seq) return null;
+  await ledger.reconstruct(); // throws unless the chain up to the witness head is intact
+  return entry;
+}
+
+/**
+ * Finish a committed publication on the primary. A durable proposal payload is not enough: with
+ * no witnessed COMMIT this does nothing and returns false.
+ */
+export async function activateIfWitnessedCommit(
+  ledger: TwoPhaseLedger,
+  witness: WitnessStore,
+  primary: Pick<FakePrimaryDb, "activatePointerAndConsumeApproval">,
+  opId: string,
+): Promise<boolean> {
+  if (!(await witnessedCommit(ledger, witness, opId))) return false;
+  const payload = await ledger.getProposalPayload(opId);
+  if (!payload || typeof payload.approval_id !== "string") return false;
+  await primary.activatePointerAndConsumeApproval({
+    editionId: String(payload.edition_id),
+    bundleSha256: String(payload.bundle_sha256),
+    minShellVersion: String(payload.min_shell_version),
+    publicationRev: Number(payload.publication_rev),
+    releaseEpoch: Number(payload.release_epoch),
+    approvalId: payload.approval_id,
+  });
+  return true;
+}
+
+/** Digest of an ordered operation history. */
+export function historyDigest(operations: readonly string[]): string {
+  return sha256Hex(canonicalJson(operations));
+}
+
+/** The run fingerprint. Leaves out wall-clock time and the random bytes of AES payloads. */
+export function fingerprintOf(run: Pick<LoadReport, "counts" | "contention" | "ledger" | "ackDigest">): string {
+  return sha256Hex(
+    canonicalJson({ counts: run.counts, contention: run.contention, ledger: run.ledger, ackDigest: run.ackDigest }),
+  );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -323,19 +410,25 @@ class CountingStore implements ConditionalObjectStore {
 
   async putIfAbsent(key: string, body: string): Promise<StoredObject> {
     this.meter.bump();
-    const stored = await this.inner.putIfAbsent(key, body);
+    const stored = await recordingFailure({ store: "logA", op: "putIfAbsent", key }, () =>
+      this.inner.putIfAbsent(key, body),
+    );
     if (key.startsWith("log/seq-")) this.meter.logLength += 1;
     return stored;
   }
 
   putIfMatch(key: string, body: string, expectedEtag: string): Promise<StoredObject> {
     this.meter.bump();
-    return this.inner.putIfMatch(key, body, expectedEtag);
+    return recordingFailure({ store: "logA", op: "putIfMatch", key }, () =>
+      this.inner.putIfMatch(key, body, expectedEtag),
+    );
   }
 
   deleteIfMatch(key: string, expectedEtag: string): Promise<void> {
     this.meter.bump();
-    return this.inner.deleteIfMatch(key, expectedEtag);
+    return recordingFailure({ store: "logA", op: "deleteIfMatch", key }, () =>
+      this.inner.deleteIfMatch(key, expectedEtag),
+    );
   }
 }
 
@@ -352,7 +445,7 @@ class CountingWitness implements WitnessStore {
 
   commitHead(head: WitnessHead): Promise<WitnessHead> {
     this.meter.bump();
-    return this.inner.commitHead(head);
+    return recordingFailure({ store: "witness", op: "commitHead", key: "head" }, () => this.inner.commitHead(head));
   }
 }
 
@@ -579,7 +672,8 @@ class LoadRun {
   private readonly meter = new TripMeter();
   private readonly ledger: TwoPhaseLedger;
   private readonly coordinator: SerializedShellCoordinator;
-  private readonly cipher: AesGcmPayloadCipher;
+  private readonly witness: WitnessStore;
+  private readonly primaryHook: PrimaryDurableHook;
   private readonly vendor: FakePrintVendor;
   private readonly adapter: ProdigiFulfillmentAdapter;
 
@@ -603,6 +697,12 @@ class LoadRun {
   private readonly ackedBatches = new Set<string>();
   private readonly acks = new Map<string, "COMMIT" | "ABORT">();
   private readonly proposeFlights = new Map<string, Promise<LogAEntry>>();
+  /** Every acknowledged operation, in the order callers were told. */
+  private readonly history: string[] = [];
+  /** `<op type>:<seq>` of every restriction the primary finalized. */
+  private readonly finalized = new Set<string>();
+  private readonly ackedRestrictions: Array<{ opId: string; opType: RestrictingOpType; seq: number }> = [];
+  private loseEpochWitness: boolean;
 
   private readonly samples = new Map<OpClass, OpSample>();
   private readonly violations = new Set<string>();
@@ -614,6 +714,7 @@ class LoadRun {
     vendorExactlyOnce: { checked: 0, violations: 0 },
     acknowledgedWritesPresent: { checked: 0, violations: 0 },
     ackConsistency: { checked: 0, violations: 0 },
+    restrictionsFinalized: { checked: 0, violations: 0 },
     callerRecoverable: { checked: 0, violations: 0 },
   };
 
@@ -626,6 +727,7 @@ class LoadRun {
     grantsAborted: 0,
     grantDuplicateSubmits: 0,
     restrictionsAcked: 0,
+    restrictionsFinalizedByCaller: 0,
     restrictionDuplicateSubmits: 0,
     copyWithdrawals: 0,
     orderDeletions: 0,
@@ -642,6 +744,7 @@ class LoadRun {
     publicationsEmergencyRolledBack: 0,
     publicationsSkipped: 0,
     takeoverBlockedPendingPrimary: 0,
+    takeoverActivations: 0,
     reconcileRuns: 0,
     reconcileDrivenCommits: 0,
     reconcileDrivenAborts: 0,
@@ -669,24 +772,42 @@ class LoadRun {
     unrecoverable: 0,
   };
 
-  constructor(config: LoadConfig) {
+  constructor(
+    config: LoadConfig,
+    private readonly stores: StoreFactory,
+  ) {
     this.cfg = config;
+    this.loseEpochWitness = config.takeoverWitnessFaults;
     this.world = makeWorld({
+      stores,
       store: { interleave: { random: seededRandom(config.seed + 1), maxYields: config.maxInterleaveYields } },
+      // A fixture key derived from a public label. It protects nothing; it only makes the harness
+      // use the production payload cipher (random IV per blob) rather than the plaintext test one.
+      cipher: new AesGcmPayloadCipher(createHash("sha256").update("rapt-load-harness-fixture").digest()),
       maxAppendRetries: config.maxAppendRetries,
     });
     this.jitterRandom = seededRandom(config.seed + 2);
     this.faultRandom = seededRandom(config.seed + 3);
-    // A fixture key derived from a public label. It protects nothing; it only makes the harness
-    // use the production payload cipher (random IV per blob) rather than the plaintext test one.
-    this.cipher = new AesGcmPayloadCipher(createHash("sha256").update("rapt-load-harness-fixture").digest());
     const store = new CountingStore(this.world.logA, this.meter);
-    const witness = new CountingWitness(this.world.witness, this.meter);
-    this.ledger = new TwoPhaseLedger(store, witness, {
+    this.witness = new CountingWitness(this.world.witness, this.meter);
+    this.primaryHook = {
+      markPendingDurable: async (opType, payload) => {
+        if (opType === "EPOCH_INCREMENT" && this.loseEpochWitness) {
+          this.loseEpochWitness = false;
+          this.world.witness.failNextCommits(1);
+        }
+        await this.world.primary.markPendingDurable(opType, payload);
+      },
+      finalizeRestriction: async (opType, payload, seq) => {
+        await this.world.primary.finalizeRestriction(opType, payload, seq);
+        this.finalized.add(`${opType}:${seq}`);
+      },
+    };
+    this.ledger = new TwoPhaseLedger(store, this.witness, {
       now: this.world.clock.now,
-      primaryHook: this.world.primary,
+      primaryHook: this.primaryHook,
       maxAppendRetries: config.maxAppendRetries,
-      cipher: this.cipher,
+      cipher: this.world.cipher,
     });
     this.coordinator = new SerializedShellCoordinator(
       PROJECT_ID,
@@ -787,10 +908,15 @@ class LoadRun {
           this.ledger.recordRestriction({ epoch: this.epoch, op_id: opId, op_type: opType, payload }),
         );
         if (!res.witnessed) {
+          // PENDING_DURABLE -> Log A -> Witness B -> finalize, and only then acknowledge.
           this.contention.unwitnessedRestrictions! += 1;
           await this.ensureWitnessed(res.entry);
+          await this.primaryHook.finalizeRestriction(opType, payload, res.entry.seq);
+          this.counts.restrictionsFinalizedByCaller! += 1;
         }
         this.counts.restrictionsAcked! += 1;
+        this.ackedRestrictions.push({ opId, opType, seq: res.entry.seq });
+        this.history.push(`restriction:${opType}:${opId}:${res.entry.seq}`);
         return;
       } catch (err) {
         // recordRestriction only throws before the entry exists, so a contention retry is clean.
@@ -848,6 +974,7 @@ class LoadRun {
 
   private ack(opId: string, decision: "COMMIT" | "ABORT"): "COMMIT" | "ABORT" {
     this.checked("ackConsistency");
+    this.history.push(`decision:${opId}:${decision}`);
     const prior = this.acks.get(opId);
     if (prior && prior !== decision) {
       this.violation("ackConsistency", `op ${opId} acknowledged as both ${prior} and ${decision}`);
@@ -910,7 +1037,7 @@ class LoadRun {
         // Never retry blindly: the mutex may already be written. Read it and follow it.
         const resolved = await this.resolveDecision(opId, kind === "append_contention");
         if (resolved) return this.ack(opId, resolved);
-        if (kind === "propose_mismatch") throw this.unrecoverable(`${want} ${opId}: ${errorText(err)}`);
+        if (kind === "ledger_precondition") throw this.unrecoverable(`${want} ${opId}: ${errorText(err)}`);
         this.contention.callerRetries! += 1;
         await this.backoff(attempt);
       }
@@ -1062,7 +1189,9 @@ class LoadRun {
 
   /** Invariant check against live traffic. Only items that stayed unchanged during the read count. */
   private async samplePoint(): Promise<void> {
-    this.checkAuditStructure(auditLedger(this.world.logA, this.world.witness.peekHead()));
+    // Head first: the log read afterwards can only be at or ahead of it.
+    const head = await this.world.witness.peekHead();
+    this.checkAuditStructure(await auditLedger(this.world.logA, head));
     const stamps = this.copies.map((c) => (c ? this.stamp(c) : ""));
     const batches = [...this.ackedBatches];
     let state: ReconstructedLedgerState;
@@ -1133,6 +1262,7 @@ class LoadRun {
       }
     });
     this.counts.printOrders! += 1;
+    this.history.push(`print:${copy.orderId}:${(this.vendor.ordersByReference.get(copy.orderId) ?? []).join(",")}`);
   }
 
   private liveEditionIds(): string[] {
@@ -1279,9 +1409,12 @@ class LoadRun {
   private async takeover(k: number, ed: EditionModel): Promise<void> {
     await this.quiesce.exclusive(() =>
       this.commitGate.exclusive(async () => {
-        this.suppressFaults += 1;
-        this.world.witness.failNextCommits(0);
-        this.world.witness.failNextCommitsAfterApply(0);
+        const healthyWitness = !this.cfg.takeoverWitnessFaults;
+        if (healthyWitness) {
+          this.suppressFaults += 1;
+          this.world.witness.failNextCommits(0);
+          this.world.witness.failNextCommitsAfterApply(0);
+        }
         let lastError = "";
         try {
           for (let attempt = 0; attempt < 4; attempt++) {
@@ -1309,27 +1442,26 @@ class LoadRun {
                 this.counts.publicationsEmergencyRolledBack! += 1;
                 return;
               }
-              // COMMIT is durable but the primary never activated: finish activation, go again.
+              // A COMMIT decision exists but the primary never activated. Activation needs the
+              // sequenced, witnessed COMMIT; witness a lagging one first, then go again.
               this.counts.takeoverBlockedPendingPrimary! += 1;
-              const payload = await this.ledger.getProposalPayload(res.opId);
-              if (payload && typeof payload.approval_id === "string") {
-                await this.world.primary.activatePointerAndConsumeApproval({
-                  editionId: String(payload.edition_id),
-                  bundleSha256: String(payload.bundle_sha256),
-                  minShellVersion: String(payload.min_shell_version),
-                  publicationRev: Number(payload.publication_rev),
-                  releaseEpoch: Number(payload.release_epoch),
-                  approvalId: payload.approval_id,
-                });
+              const sequenced = await this.ledger.findSequencedDecisionForOp(res.opId);
+              if (sequenced) await this.ensureWitnessed(sequenced);
+              if (await activateIfWitnessedCommit(this.ledger, this.witness, this.world.primary, res.opId)) {
+                this.counts.takeoverActivations! += 1;
+              } else {
+                lastError = `no witnessed COMMIT for ${res.opId}; primary left inactive`;
               }
             } catch (err) {
               lastError = errorText(err);
+              // A failed takeover may still have appended its epoch bump: read the epoch back.
+              this.epoch = Math.max(this.epoch, (await this.ledger.reconstruct()).epoch);
             }
           }
           this.shellStuck = true;
           this.violation("callerRecoverable", `shell lease for ${ed.editionId} could not be recovered: ${lastError}`);
         } finally {
-          this.suppressFaults -= 1;
+          if (healthyWitness) this.suppressFaults -= 1;
         }
       }),
     );
@@ -1351,7 +1483,11 @@ class LoadRun {
         version: 0,
       };
       this.editions.set(editionId, ed);
+      // The synthetic day moves the clock across 24 hours, so approvals are issued at "now".
+      const issuedAt = this.world.clock.now().getTime();
       const approval = makeApproval({
+        issued_at: new Date(issuedAt).toISOString(),
+        expires_at: new Date(issuedAt + 4 * 60 * 60 * 1000).toISOString(),
         approval_id: `appr-load-${k}`,
         edition_id: editionId,
         release_epoch: this.epoch,
@@ -1368,6 +1504,7 @@ class LoadRun {
         : Promise.resolve(null);
       try {
         this.maybeArmWitnessFault();
+        if (this.cfg.takeoverWitnessFaults && k === 0) this.world.witness.failNextCommits(1);
         await this.measure("publication", () =>
           this.decisionGated(() =>
             this.coordinator.executeForwardPublication({
@@ -1395,6 +1532,7 @@ class LoadRun {
       }
       const raceError = await racing;
       if (raceError) this.violation("callerRecoverable", `racing WITHDRAW_EDITION failed: ${errorText(raceError)}`);
+      this.history.push(`publication:${editionId}:${ed.status}`);
       if (await this.coordinator.readLease()) await this.takeover(k, ed);
     };
     // One release manager: publications never overlap each other.
@@ -1549,8 +1687,8 @@ class LoadRun {
       this.violation("orphanedDecisions", `final reconcile failed: ${errorText(err)}`);
     }
 
-    const head = this.world.witness.peekHead();
-    const audit = auditLedger(this.world.logA, head);
+    const head = await this.world.witness.peekHead();
+    const audit = await auditLedger(this.world.logA, head);
     this.checkAuditStructure(audit);
 
     this.checked("orphanedDecisions");
@@ -1568,8 +1706,8 @@ class LoadRun {
 
     // Acknowledged decisions must be exactly what Log A sequenced.
     const sequenced = new Map<string, string>();
-    for (const key of this.world.logA.keys("log/seq-")) {
-      const e = JSON.parse(this.world.logA.peek(key)!.body) as { kind: string; op_id: string };
+    for (const key of await this.world.logA.keys("log/seq-")) {
+      const e = JSON.parse((await this.world.logA.peek(key))!.body) as { kind: string; op_id: string };
       if (e.kind === "COMMIT" || e.kind === "ABORT") sequenced.set(e.op_id, e.kind);
     }
     for (const [opId, decision] of this.acks) {
@@ -1580,6 +1718,22 @@ class LoadRun {
           `op ${opId} acknowledged ${decision} but Log A has ${sequenced.get(opId) ?? "nothing"}`,
         );
       }
+    }
+
+    // Every acknowledged restriction must have been witnessed and finalized on the primary, and
+    // nothing may still be PENDING_DURABLE: destroying the primary below would hide it.
+    for (const r of this.ackedRestrictions) {
+      this.checked("restrictionsFinalized");
+      if (!this.finalized.has(`${r.opType}:${r.seq}`)) {
+        this.violation("restrictionsFinalized", `${r.opId} (seq ${r.seq}) was acknowledged but never finalized`);
+      }
+      if (r.seq > (head?.seq ?? 0)) {
+        this.violation("restrictionsFinalized", `${r.opId} (seq ${r.seq}) was acknowledged but is not witnessed`);
+      }
+    }
+    this.checked("restrictionsFinalized");
+    for (const key of this.world.primary.pendingDurable) {
+      this.violation("restrictionsFinalized", `${key} still PENDING_DURABLE before the primary was destroyed`);
     }
 
     let restoredStateMatches = false;
@@ -1605,10 +1759,10 @@ class LoadRun {
 
       // Recovery host: a copy of the bucket and the witness, a fresh ledger, a destroyed primary.
       try {
-        const recoveryStore = ChaosObjectStore.fromSnapshot(this.world.logA.snapshot());
-        const recoveryLedger = new TwoPhaseLedger(recoveryStore, this.world.witness.clone(), {
+        const recoveryStore = this.stores.restore(await this.world.logA.snapshot());
+        const recoveryLedger = new TwoPhaseLedger(recoveryStore, await this.world.witness.clone(), {
           now: this.world.clock.now,
-          cipher: this.cipher,
+          cipher: this.world.cipher,
         });
         const restored = await recoveryLedger.reconstruct();
         restoredStateMatches = stateDigest(restored) === stateDigest(state);
@@ -1816,18 +1970,23 @@ class LoadRun {
       restrictions: audit.restrictions,
       decisions: audit.decisions,
       finalEpoch: this.epoch,
-      witnessSeq: this.world.witness.peekHead()?.seq ?? 0,
+      witnessSeq: (await this.world.witness.peekHead())?.seq ?? 0,
       restoredStateMatches,
     };
 
     const all = [...this.violations];
+    const ackDigest = historyDigest(this.history);
     return {
       harness: "rapt-load",
+      label: SIMULATED_LABEL,
+      stores: this.stores.name,
       ok: all.length === 0,
       seed: this.cfg.seed,
       config: { ...this.cfg },
       runtimeMs,
-      fingerprint: sha256Hex(canonicalJson({ counts: this.counts, contention, ledger })),
+      fingerprint: fingerprintOf({ counts: this.counts, contention, ledger, ackDigest }),
+      ackDigest,
+      ackCount: this.history.length,
       counts: { ...this.counts },
       ledger,
       contention,
@@ -1851,9 +2010,12 @@ class LoadRun {
 }
 
 /** Run one synthetic day and return its report. Never throws for an invariant violation. */
-export async function runLoad(config: Partial<LoadConfig> = {}): Promise<LoadReport> {
+export async function runLoad(
+  config: Partial<LoadConfig> = {},
+  stores: StoreFactory = inMemoryStores,
+): Promise<LoadReport> {
   const merged: LoadConfig = { ...DEFAULT_LOAD_CONFIG, ...config };
-  return new LoadRun(merged).run();
+  return new LoadRun(merged, stores).run();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1872,6 +2034,7 @@ export function formatSummary(report: LoadReport): string {
     `load: ${report.config.customers} customers, concurrency ${report.config.concurrency}, seed ${report.seed}, ` +
       `${report.runtimeMs} ms, ${report.ok ? "ALL INVARIANTS HOLD" : `${report.violationCount} VIOLATION(S)`}`,
   );
+  lines.push(`${report.label} (stores: ${report.stores})`);
   lines.push(
     `ledger: ${report.ledger.entries} entries (${report.ledger.proposals} PROPOSE, ${report.ledger.commits} COMMIT, ` +
       `${report.ledger.aborts} ABORT, ${report.ledger.restrictions} RESTRICT), epoch ${report.ledger.finalEpoch}`,
