@@ -260,6 +260,13 @@ export class SerializedShellCoordinator {
     return this.journal.read();
   }
 
+  private async assertCurrentLease(etag: string): Promise<void> {
+    // Ownership can still change between this read and the pointer write or provider POST.
+    if ((await this.readLease())?.etag !== etag) {
+      throw new SettlementFreezeError("Lease changed before rollback");
+    }
+  }
+
   async waitForPositiveSettlement(params: {
     intent: ShellMutationIntent;
     token: string;
@@ -661,6 +668,7 @@ export class SerializedShellCoordinator {
           settlement: { outcome: priorSettlement.outcome, productionDeploymentId: priorSettlement.productionDeploymentId },
         }) : existing;
       if (params.primaryDbRecovered && params.primary) {
+        await this.assertCurrentLease(terminal.etag);
         await params.primary.revertEditionPointersBeforeShellRollback(intent.expected_epoch);
       }
       await this.journal.release(terminal);
@@ -748,11 +756,8 @@ export class SerializedShellCoordinator {
       unchanged ? { ...nextLease, intent } : nextLease, claim.etag);
 
     // Step 7: Rollback order = pointers first (when primary is up), then shell!
+    await this.assertCurrentLease(updatedStored.etag);
     if (params.primaryDbRecovered && params.primary) {
-      // This narrows the race. Ownership can still change between this read and the primary write.
-      if ((await this.readLease())?.etag !== updatedStored.etag) {
-        throw new SettlementFreezeError("Lease changed before pointer reversion");
-      }
       await params.primary.revertEditionPointersBeforeShellRollback(newEpoch);
     }
 

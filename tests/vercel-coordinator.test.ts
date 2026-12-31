@@ -124,6 +124,28 @@ class FakeVercelApiClient implements VercelApiClient {
 }
 
 describe("Vercel alias settlement", () => {
+  it("polls 60 times at 500 ms intervals by default", async () => {
+    const { provider, coord, intent } = await heldMutation("PROMOTE");
+    provider.neverSettle = true;
+    vi.useFakeTimers();
+    try {
+      const start = Date.now();
+      const times: number[] = [];
+      const read = provider.getSettlementInfo.bind(provider);
+      provider.getSettlementInfo = async (...args) => {
+        times.push(Date.now() - start);
+        return read(...args);
+      };
+      const result = expect(coord.waitForPositiveSettlement({ intent, token: "tok-new" }))
+        .rejects.toBeInstanceOf(SettlementFreezeError);
+      await vi.runAllTimersAsync();
+      await result;
+      expect(times).toEqual(Array.from({ length: 60 }, (_, i) => i * 500));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["promote", "rollback"] as const)("accepts an empty 201 for %s and checks the alias independently", async action => {
     const api = new HttpVercelApiClient("https://provider.invalid");
     const from = "dpl-A", to = "dpl-B";
@@ -271,7 +293,9 @@ describe("Vercel alias settlement", () => {
     expect(provider.rollbackCalls).toEqual([]);
   });
 
-  it.each(["failed", "succeeded"] as const)("stops a stale holder before pointer reversion after %s", async outcome => {
+  it.each([
+    ["failed", true], ["succeeded", true], ["succeeded", false],
+  ] as const)("stops a stale holder after %s with primary recovered %s", async (outcome, recovered) => {
     const { provider, recover, logA, primary } = await heldMutation("PROMOTE");
     provider.lastAliasRequest!.jobStatus = outcome;
     if (outcome === "failed") provider.productionDeploymentId = "dpl-A";
@@ -285,7 +309,7 @@ describe("Vercel alias settlement", () => {
       }
       return stored;
     };
-    await expect(recover(primary)).rejects.toBeInstanceOf(SettlementFreezeError);
+    await expect(recover(primary, recovered)).rejects.toBeInstanceOf(SettlementFreezeError);
     expect(revert).not.toHaveBeenCalled();
     expect(provider.rollbackCalls).toEqual([]);
   });
@@ -1357,6 +1381,11 @@ describe("conditional shell dispatch journal", () => {
     const settled = await journal.advance(accepted, "SETTLED", success("after"));
     expect(() => journal.rollback(settled, intent, { kind: "publication", approval_hash: sha256Hex("approval") }))
       .toThrow(PreconditionFailedError);
+    expect(() => journal.rollback(settled, intent, { kind: "reversion", source_op_id: "op" }))
+      .toThrow(PreconditionFailedError);
+    expect(() => journal.rollback(settled, { ...intent, action: "ROLLBACK" },
+      { kind: "publication", approval_hash: sha256Hex("approval") }))
+      .toThrow(PreconditionFailedError);
     const rollback = await journal.rollback(settled, {
       ...intent, action: "ROLLBACK", target_deployment_id: "before", prev_deployment_id: "after", expected_epoch: 2,
     }, { kind: "takeover", source_op_id: "op", shell_version: "1.0.0", epoch_op_id: "epoch" }, owner);
@@ -1438,6 +1467,40 @@ it.each([undefined, "DISPATCHING", "ACCEPTED"])("finishes a rollback without a s
   expect(pointers).toHaveBeenCalledExactlyOnceWith(2);
   expect((await ledger.reconstruct()).logASeq).toBe(before.logASeq);
   expect(await coord.readLease()).toBeNull();
+});
+
+it("stops a late holder when a successor finishes the settled rollback and releases", async () => {
+  const { coord, ledger, provider, primary, logA, intent } = await heldMutation("ROLLBACK", 2);
+  const epoch = await ledger.recordRestriction({
+    epoch: 2, op_id: "epoch", op_type: "EPOCH_INCREMENT", payload: { new_epoch: 2, reason: "rollback" },
+  });
+  const held = (await coord.readLease())!;
+  await writeLease(logA, SHELL_LEASE_KEY, { ...held.lease, dispatch: {
+    project_id: "fixture", context: { kind: "takeover", source_op_id: "source", epoch_op_id: "epoch", shell_version: "1.0.0" },
+    phase: "ACCEPTED", epoch_seq: epoch.entry.seq, refusals: [],
+  } }, held.etag);
+
+  const winner = new SerializedShellCoordinator("fixture", provider, logA, ledger);
+  const winnerPrimary = { ...primary, revertEditionPointersBeforeShellRollback: vi.fn() };
+  const revert = vi.spyOn(primary, "revertEditionPointersBeforeShellRollback");
+  const write = logA.putIfMatch.bind(logA);
+  logA.putIfMatch = async (key, body, etag) => {
+    const stored = await write(key, body, etag);
+    if (key === SHELL_LEASE_KEY && JSON.parse(body).dispatch?.phase === "SETTLED") {
+      // Suspend the first holder after its write until the next publication owns the lease.
+      logA.putIfMatch = write;
+      await winner.recoverOrEmergencyRollback(successor("dpl-B", winnerPrimary));
+      await winner.acquireLease({ holderId: "next", tokenId: "next", intent: {
+        ...intent, action: "PROMOTE", op_id: "next", intent_id: "next", prev_deployment_id: "dpl-B", target_deployment_id: "dpl-C",
+      } });
+    }
+    return stored;
+  };
+  await expect(coord.recoverOrEmergencyRollback(successor("dpl-B", primary))).rejects.toBeInstanceOf(SettlementFreezeError);
+  expect(winnerPrimary.revertEditionPointersBeforeShellRollback).toHaveBeenCalledExactlyOnceWith(2);
+  expect(revert).not.toHaveBeenCalled();
+  expect(provider.rollbackCalls).toEqual([]);
+  expect((await coord.readLease())?.lease.holder_id).toBe("next");
 });
 
 it.each(["outcome", "target", "height", "epoch"])("checks rollback %s before finishing", async fault => {
