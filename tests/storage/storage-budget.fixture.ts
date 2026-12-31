@@ -1,9 +1,9 @@
 // A signed ledger of a given size on the fake stores, with every storage request
 // attributed to the operation that sent it.
 //
-// The history holds one open proposal at every size. Each unresolved proposal
-// costs a cold load two more requests, so these budgets assume that abandoned
-// proposals do not pile up as the ledger grows.
+// The history holds one open proposal at every size. Each further unresolved
+// proposal costs a cold load one or two more requests, so these budgets assume
+// that abandoned proposals do not pile up as the ledger grows.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { generateKeyPairSync } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -168,6 +168,7 @@ export async function seededLedger(size: number) {
       for (const [key, value] of saved.writeIds) fake.writeIds.set(key, value);
       fake.versions.length = 0;
       for (const version of saved.versions) fake.versions.push(version);
+      vi.useRealTimers();
       calls.length = 0;
       started.length = 0;
       net.silentWitness = false;
