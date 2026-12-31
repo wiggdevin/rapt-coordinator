@@ -30,9 +30,9 @@
     "expected_passed": 11
   },
   "tests/load/load-1k.test.ts": {
-    "expected_passed": 3
+    "expected_passed": 5
   },
   "tests/load/findings.test.ts": {
-    "expected_passed": 4
+    "expected_passed": 6
   }
 }
