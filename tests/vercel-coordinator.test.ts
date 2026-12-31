@@ -2044,3 +2044,78 @@ describe("standalone emergency rollback", () => {
     expect(JSON.parse((await f.logA.get(SHELL_LEASE_KEY))!.body)).not.toHaveProperty("pointers_pending_epoch");
   });
 });
+
+describe("rollback with the primary hook installed", () => {
+  async function hooked(kind: "takeover" | "standalone") {
+    const f = kind === "takeover" ? await heldMutation("PROMOTE") : publication();
+    const primary = new FakePrimaryDb();
+    primary.alive = false;
+    const mark = vi.spyOn(primary, "markPendingDurable");
+    const finalize = vi.spyOn(primary, "finalizeRestriction");
+    const ledger = new TwoPhaseLedger(f.logA, f.witnessB, { cipher: new PlaintextTestCipher(), primaryHook: primary });
+    const coord = new SerializedShellCoordinator("fixture", f.provider, f.logA, ledger, () => new Date(), {
+      verifyEmergencyAuthorization: async () => true,
+    });
+    const run = (online = false) => kind === "takeover"
+      ? coord.recoverOrEmergencyRollback({ ...successor("dpl-A", primary), primaryDbRecovered: online })
+      : coord.standaloneEmergencyRollback({
+        holderId: "operator", tokenId: "operator-id", token: "tok-new", primary,
+        rollbackTargetDeploymentId: "dpl-C", rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: online,
+        activeEditionMinShellVersions: [], pollIntervalMs: 0,
+        authorization: {
+          project_id: "fixture", source_deployment_id: "dpl-A", target_deployment_id: "dpl-C",
+          target_shell_version: "1.0.0", expected_epoch: 0, primary_available: online,
+          lease_generation: 1, nonce: "once", signature: "fixture-only",
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+        },
+      });
+    return { ...f, ledger, coord, primary, mark, finalize, run };
+  }
+
+  describe.each(["takeover", "standalone"] as const)("%s", kind => {
+    it("confirms Log A and Witness B before dispatch and reconciles the pointers on return", async () => {
+      const f = await hooked(kind);
+      const epoch = kind === "takeover" ? 2 : 1;
+      const send = f.provider.rollback.bind(f.provider);
+      vi.spyOn(f.provider, "rollback").mockImplementationOnce(async (...args) => {
+        const state = await f.ledger.reconstruct();
+        expect(state.epoch).toBe(epoch);
+        expect(state.witnessedSeq).toBe(state.logASeq);
+        return send(...args);
+      });
+      await expect(f.run()).resolves.toMatchObject({ status: "rolled_back", newEpoch: epoch, pointersPending: true });
+      expect(f.mark).not.toHaveBeenCalled();
+      expect(f.finalize).not.toHaveBeenCalled();
+      expect(f.provider.rollbackCalls).toHaveLength(1);
+      expect(await f.coord.readLease()).toBeNull();
+      f.primary.alive = true;
+      await expect(f.coord.recoverOrEmergencyRollback(successor("dpl-A", f.primary))).rejects.toThrow(/No active/);
+      expect(f.primary.revertCalls).toEqual([epoch]);
+    });
+
+    it("fails closed online if the configured primary is unavailable", async () => {
+      const f = await hooked(kind);
+      await expect(f.run(true)).rejects.toThrow(/mark restriction pending/);
+      expect(f.mark).toHaveBeenCalledOnce();
+      expect(f.provider.rollbackCalls).toEqual([]);
+    });
+
+    it.each(["log", "witness"])("does not dispatch without %s confirmation", async failure => {
+      const f = await hooked(kind);
+      const write = f.logA.putIfAbsent.bind(f.logA);
+      vi.spyOn(f.logA, "putIfAbsent").mockImplementation(async (key, body) => {
+        if (key.startsWith("log/seq-") && JSON.parse(body).op_type === "EPOCH_INCREMENT") {
+          if (failure === "log") throw new Error("Log A unavailable");
+          f.fake.failWrites = true;
+        }
+        return write(key, body);
+      });
+      await expect(f.run()).rejects.toThrow(failure === "log" ? /Log A unavailable/ : /NOT confirmed/);
+      expect(f.provider.rollbackCalls).toEqual([]);
+      expect(f.mark).not.toHaveBeenCalled();
+      expect(f.finalize).not.toHaveBeenCalled();
+      if (kind === "takeover") expect((await f.coord.readLease())?.lease.intent.action).toBe("PROMOTE");
+      else expect(await f.coord.readLease()).toBeNull();
+    });
+  });
+});
