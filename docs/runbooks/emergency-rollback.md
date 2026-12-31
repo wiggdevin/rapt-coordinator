@@ -209,8 +209,11 @@ console, CLI or API.
 
 ## Confirm recovery
 
-- Vercel production is the target. The last alias request is a `rollback` to it,
-  newer than the stored baseline, with status `succeeded`.
+- Vercel production is the target. The last alias request is newer than the
+  stored baseline and shows a `succeeded` rollback to that target. If a failed
+  or skipped promotion left the requested previous deployment live, no rollback
+  POST was needed. In that case, confirm the matching `promote` request has
+  status `failed` or `skipped` and production still points to its source.
 - The takeover returned `rolled_back`, `readLease()` is `null`, and a fresh
   `reconstruct()` succeeds with `epoch` at least `newEpoch` and no orphaned or
   pending decisions. For a signed ledger, a full `audit()` also passes.
