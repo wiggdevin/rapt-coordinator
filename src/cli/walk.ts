@@ -31,25 +31,37 @@ export function notReplayed(stores: LedgerStores) {
 
 /**
  * A write can land during a run, and two listings are not one snapshot. When the
- * second look differs from the first, checks once more. If it still moves, the
- * result is not to be relied on.
+ * second look differs from the first, checks once more. A second look that read
+ * everything replaces the first. One that did not cannot take back what the first
+ * one found. If the records still move, the result is not to be relied on.
  */
 export async function steady<T extends { changed: boolean }>(
   stores: LedgerStores, out: Collector, check: (attempt: Collector) => Promise<T>,
 ): Promise<T> {
-  let attempt = new Collector();
+  const first = new Collector();
+  let kept = first;
   try {
-    let result = await check(attempt);
-    if (result.changed) {
-      await stores.sleep(SETTLE_MS);
-      attempt = new Collector();
-      result = await check(attempt);
-      if (result.changed) attempt.unknown("changed_during_check");
+    const result = await check(first);
+    if (!result.changed) return result;
+    await stores.sleep(SETTLE_MS);
+    const second = new Collector();
+    let again: T | undefined;
+    try {
+      again = await check(second);
+    } catch (error) {
+      record(second, error);
     }
+    if (again && !second.unknowns.length) {
+      if (again.changed) second.unknown("changed_during_check");
+      kept = second;
+      return again;
+    }
+    second.unknown("changed_during_check");
+    first.add(second);
     return result;
   } finally {
     // Also when the check stops early: what it found stands.
-    out.merge(attempt);
+    out.merge(kept);
   }
 }
 
@@ -353,6 +365,11 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
       // With an entry lost or unusable, this may be its decision. That entry is already reported.
       } else if (intact) out.finding("orphaned_decision", seq);
       else continue;
+      // Reconcile refuses a COMMIT whose proposal the witness does not hold.
+      const held = later === undefined ? witness : later;
+      if (candidate.record.decision === "COMMIT" && proposal && held && seq! > held.length) {
+        out.finding("decision_unwitnessed_proposal", seq);
+      }
       orphans.push(candidate);
     }
   }

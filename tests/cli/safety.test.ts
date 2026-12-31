@@ -207,11 +207,12 @@ describe("the live target", () => {
     expect(report.unchecked).toContain("everything else");
   });
 
-  it("is a mismatch, not a healthy run, under a prefix that holds nothing", async () => {
+  it.each(COMMANDS)("is unknown, not a finding, under a prefix that holds nothing: %s", async (command) => {
     const w = await healthy();
-    const report = await call(w, "lease show",
+    const report = await call(w, command,
       workflow(w, { RAPT_STORE_PREFIX: "elsewhere/", RAPT_OPS_PREFIX_IS_ROOT: "" }));
-    expect(report.findings.rows).toEqual([{ code: "target_anchor_mismatch" }]);
+    expect(report).toMatchObject({ status: "unknown", exit_code: 2, data: {} });
+    expect(unknownCodes(report)).toEqual(["no_ledger", "target_unverified"]);
   });
 
   it("is unknown when the anchor cannot be read", async () => {
@@ -273,6 +274,17 @@ describe("the local target", () => {
     expect(local.seen).toEqual([]);
   });
 
+  it.each([
+    { NODE_USE_ENV_PROXY: "1" }, { NODE_OPTIONS: "--max-old-space-size=64 --use-env-proxy" },
+  ])("refuses to run where Node would use a proxy: %o", async (setting) => {
+    const w = await healthy();
+    const local = localServer(w);
+    const report = await run(["ledger", "head"], { ...local.env, ...setting }, { ...runtime, fetch: local.fetch });
+    expect(report.exit_code).toBe(64);
+    expect(report.summary.join("\n")).toContain("local mode sends nothing through a proxy");
+    expect(local.seen).toEqual([]);
+  });
+
   it("needs the payload key only for --replay", async () => {
     const w = await healthy();
     const local = localServer(w);
@@ -296,6 +308,13 @@ describe("arguments", () => {
     expect(JSON.stringify(report)).not.toContain("CUSTOMER");
     expect(report.summary.join("\n")).toContain("rapt-ops ledger head");
     expect(w.fake.requests).toHaveLength(0);
+  });
+
+  it("never prints back a range that holds nothing", async () => {
+    const w = await healthy();
+    const report = await call(w, "ledger verify --from 4155550123 --to 4155550199");
+    expect(report).toMatchObject({ status: "unknown", data: { range: null, checked: 0 } });
+    expect(JSON.stringify(report)).not.toMatch(/4155550123|4155550199/);
   });
 
   it("never prints back what --expect was given", async () => {

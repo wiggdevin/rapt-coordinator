@@ -75,6 +75,14 @@ async function checkTarget(context: Context, anchor: Anchor | null, out: Collect
   let body: string | null;
   try {
     const stored = await context.logA.get(entryKey(anchor.seq));
+    // Nothing at all in either store is an unverified target, not proof of damage.
+    if (!stored && !(await context.logA.list("log/seq-")).length &&
+        (await context.witnessB.getHistory?.())?.length === 0) {
+      out.unknown("no_ledger");
+      out.unknown("target_unverified");
+      out.say("Both stores are empty under these settings, so nothing was checked.");
+      return false;
+    }
     body = stored?.body ?? null;
   } catch (error) {
     if (!isEncodingError(error)) {

@@ -49,6 +49,10 @@ export async function checkExpect(ctx: Context, { seq, hash }: Expectation, witn
   return false;
 }
 
+/** Said where a pass could be taken for more than it is. */
+export const NOT_REPLAYED =
+  "Payloads and baselines were not checked: a pass does not show the runtime can rebuild from this ledger.";
+
 export async function replay(ctx: Context, out: Collector) {
   const reconstruct = () =>
     new TwoPhaseLedger(ctx.logA, ctx.witnessB, { cipher: ctx.cipher, now: ctx.now }).reconstruct();
@@ -163,13 +167,16 @@ export async function verify(ctx: Context, options: Options, out: Collector) {
   const low = from ?? 1;
   const high = Math.min(to ?? walk.length, walk.length);
   const checked = [...walk.entries.keys()].filter((seq) => seq >= low && seq <= high).length;
-  out.data.range = { from: low, to: high };
+  // An empty range would print back the arguments and nothing else.
+  const range = low <= high ? { from: low, to: high } : null;
+  out.data.range = range;
   out.data.length = walk.length;
   out.data.witnessed = walk.witness?.length ?? null;
   out.data.checked = checked;
-  out.say(`checked ${checked} entries, seq ${low} to ${high}; log ${walk.length}, ` +
+  out.say(`checked ${checked} entries${range ? `, seq ${low} to ${high}` : ""}; log ${walk.length}, ` +
     `witness ${walk.witness?.length ?? "not read"}`);
   if (options.replay) await replay(ctx, out);
+  else out.say(NOT_REPLAYED);
 }
 
 function decidedOperations(walk: Walk) {
@@ -249,11 +256,12 @@ export async function checkpoint(ctx: Context, _options: Options, out: Collector
   // The runtime starts from the newest bundle. Its name pins an entry, so no key is needed to check it.
   let invalid = 0;
   let inconsistent = 0;
+  let uncompared = 0;
   let latestBundle: number | null = null;
   for (const name of names ?? []) {
     const match = BUNDLE_KEY.exec(name);
     const seq = Number(match?.[1]);
-    if (!match || !Number.isSafeInteger(seq)) {
+    if (!match || !Number.isSafeInteger(seq) || seq < 1) {
       invalid++;
       continue;
     }
@@ -270,7 +278,7 @@ export async function checkpoint(ctx: Context, _options: Options, out: Collector
         inconsistent++;
         out.finding("checkpoint_bundle_mismatch", seq);
       }
-    }
+    } else uncompared++;
   }
   if (invalid) out.finding("checkpoint_bundle_invalid", undefined, invalid);
 
@@ -280,7 +288,10 @@ export async function checkpoint(ctx: Context, _options: Options, out: Collector
     committed: committed.length,
     open: baselines.filter((entry) => !decisions.has(entry.op_id)).length,
   };
-  out.data.bundles = names && { total: names.length, latest_seq: latestBundle, inconsistent, invalid };
+  // With a bundle whose entry was not read, "none inconsistent" is not known.
+  out.data.bundles = names && {
+    total: names.length, latest_seq: latestBundle, inconsistent: uncompared ? null : inconsistent, invalid,
+  };
   // What a baseline covers is inside its encrypted payload.
   out.unchecked.add("what each baseline covers, and what the cache bundles contain");
   out.say(!known ? "latest baseline: not checked, not everything could be read" : latest

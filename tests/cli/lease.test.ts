@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { Stores } from "../../src/cli/index.js";
 import { entryKey } from "../../src/ledger/protocol.js";
-import { decisionKey, type ConditionalObjectStore, type WitnessStore } from "../../src/ledger/wal.js";
+import {
+  decisionKey, StorageUnavailableError, type ConditionalObjectStore, type WitnessStore,
+} from "../../src/ledger/wal.js";
 import {
   codes, healthy, lease, minutesAgo, pointer, RECONCILE, SHELL, unknownCodes, type World,
 } from "./helpers.js";
@@ -89,7 +91,7 @@ describe("freeze explain", () => {
     expect(report.exit_code).toBe(1);
     expect(report.data).toMatchObject({
       verdict: "check_console",
-      look_for: { type: "promote", made_after: minutesAgo(10), previous_request_exists: true },
+      look_for: { type: "promote", started_at: minutesAgo(10), previous_request_exists: true },
       operation: {
         proposal_seq: null, decision: null, decision_seq: null, decision_object: null, commit_recorded: false,
         checked: true,
@@ -125,9 +127,24 @@ describe("freeze explain", () => {
 });
 
 describe("a COMMIT blocks rollback and release", () => {
+  const failing = (w: World, unreadable: string): ConditionalObjectStore => {
+    const { logA } = w.open();
+    return {
+      get: async (key) => {
+        if (key === unreadable) throw new StorageUnavailableError("S3 unavailable");
+        return logA.get(key);
+      },
+      list: (prefix) => logA.list(prefix),
+      putIfAbsent: (key, body) => logA.putIfAbsent(key, body),
+      putIfMatch: (key, body, etag) => logA.putIfMatch(key, body, etag),
+      deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
+    };
+  };
+
+  /** "null": no verdict was given. */
   const blocked = async (w: World, verdict: string, stores: Partial<Stores> = {}) => {
     const report = await w.run("freeze explain", {}, stores);
-    expect(report.data.verdict).toBe(verdict);
+    expect(String(report.data.verdict)).toBe(verdict);
     expect(report.data.next).toBeUndefined();
     expect(report.data.look_for).toBeUndefined();
     expect(report.summary.join("\n")).toMatch(/Do not roll back or release/);
@@ -219,6 +236,58 @@ describe("a COMMIT blocks rollback and release", () => {
     expect(report.data.verdict).toBe("unclear");
     expect(UNBLOCKED).not.toContain(report.data.verdict);
     expect(report.summary.join("\n")).toContain("A COMMIT is recorded for this operation.");
+  });
+
+  it.each([
+    ["no lease", null], ["a released lease", JSON.stringify({ state: "released", generation: 4, nonce: "n" })],
+  ])("with %s at all", async (_name, marker) => {
+    const w = await open();
+    await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
+    if (marker) w.set(SHELL, marker);
+    const report = await blocked(w, "commit_pending_witness");
+    expect(report.data.waiting).toMatchObject({ commits: 1 });
+  });
+
+  it("when the lease cannot be read", async () => {
+    const w = await open();
+    await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
+    await blocked(w, "commit_pending_witness", { logA: failing(w, SHELL) });
+  });
+
+  it("when the walk could not say which entry it belongs to", async () => {
+    const w = await open();
+    await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
+    const report = await blocked(w, "null", { logA: failing(w, entryKey(2)) });
+    expect(report.data.waiting).toBeUndefined();
+    expect(report.summary.join("\n")).toContain("A COMMIT may be waiting");
+  });
+
+  it("and a count it could not make is null, not zero", async () => {
+    const w = await open();
+    await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
+    w.outage(true);
+    await w.ledger.recordRestriction({
+      epoch: 1, op_id: "withdraw-2", op_type: "WITHDRAW_COPY", payload: { copy_id: "copy-2" },
+    });
+    w.outage(false);
+    const report = await w.run("freeze explain", {}, { logA: failing(w, entryKey(2)) });
+    expect(report.data.waiting).toEqual({ orphaned_decisions: null, unwitnessed: null, commits: null });
+  });
+
+  it("over a proposal the witness does not hold, which reconcile refuses", async () => {
+    const w = await open();
+    await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
+    const { witnessB } = w.open();
+    const without = (await witnessB.getHistory()).slice(0, 3);
+    const behind: WitnessStore = {
+      getHead: () => witnessB.getHead(),
+      commitHead: (head) => witnessB.commitHead(head),
+      getHistory: async () => without,
+    };
+    const report = await w.run("freeze explain", {}, { witnessB: behind });
+    expect(codes(report)).toContain("decision_unwitnessed_proposal");
+    expect(report.data.verdict).toBe("ledger_fail_closed");
+    expect(report.summary.join("\n")).toMatch(/Do not roll back or release/);
   });
 
   it("an ABORT does not", async () => {

@@ -3,7 +3,7 @@ import type { DecisionValue, LogAEntry } from "../contract/jan-v1-contract.js";
 import { VERCEL_STALE_JOB_MS } from "../coordinator/vercel.js";
 import { entryKey } from "../ledger/protocol.js";
 import { record } from "./classify.js";
-import { checkExpect, replay, type Context, type Options } from "./ledger.js";
+import { checkExpect, NOT_REPLAYED, replay, type Context, type Options } from "./ledger.js";
 import { readLocks, reportLocks, type ShellLock } from "./locks.js";
 import { Reads } from "./reads.js";
 import type { Collector } from "./report.js";
@@ -26,8 +26,8 @@ const SAYS = {
   ledger_fail_closed: "Go to witness-fork-or-gap.md. Do not reconcile, take over, roll back or release.",
   unclear: "The lease or a decision changed during the run, or the records disagree. " +
     "Do not roll back or release. Run again, then escalate.",
-  commit_pending_witness: "A COMMIT is waiting to be sequenced or witnessed. Do not roll back or release the lease. " +
-    "Go to stuck-shell-lease.md.",
+  commit_pending_witness: "A COMMIT is waiting to be sequenced or witnessed. Do not roll back or release a lease " +
+    "until it is reconciled. See \"Before you reconcile\" in witness-fork-or-gap.md.",
   commit_requires_primary_confirmation: "The COMMIT is witnessed. Do not roll back or release the lease until the " +
     "primary pointer and the approval are confirmed. Go to stuck-shell-lease.md.",
   malformed_lease: "Do not edit the lease. Escalate.",
@@ -66,6 +66,13 @@ const REVERSION_ROWS = [
     "Then stuck-shell-lease.md, manual release.",
   "No such rollback: take the matching promote row.",
 ];
+
+/** A COMMIT decision object with no decision entry among those that were read. */
+function unsequencedCommit(walk: Walk) {
+  const sequenced = new Set([...walk.entries.values()].filter(isDecision).map((entry) => entry.op_id));
+  return [...walk.decisions.values()].some(({ record: { decision, op_id } }) =>
+    decision === "COMMIT" && !sequenced.has(op_id));
+}
 
 /** What one operation's records say about its decision. Nothing is set aside because of its time. */
 async function decisionGate(ctx: Context, out: Collector, walk: Walk | undefined, opId: string) {
@@ -110,15 +117,17 @@ function describeRequest(shell: Extract<ShellLock, { state: "held" }>, aborted: 
   const { intent } = shell.lease;
   const since = timestamp(intent.started_at);
   const type = intent.action === "PROMOTE" ? "promote" : "rollback";
-  out.data.look_for = { type, made_after: since, previous_request_exists: Boolean(intent.prev_last_alias_request) };
+  out.data.look_for = { type, started_at: since, previous_request_exists: Boolean(intent.prev_last_alias_request) };
   if (aborted) {
-    out.data.look_first = { type: "rollback", made_after: since };
+    out.data.look_first = { type: "rollback", started_at: since };
     out.say("An ABORT is recorded, so the publisher may have sent its own rollback. Look for that first.");
-    out.say(`look first for: a rollback from the target back to the previous deployment, made after ${since}`);
+    out.say("look first for: a rollback from the target back to the previous deployment");
   }
-  out.say(`look for: a ${type} from the previous to the target deployment, made after ${since}`);
+  out.say(`look for: a ${type} from the previous to the target deployment; the lease's intent started at ${since}`);
   out.say("Compare the deployment IDs with the lease privately. This output never carries them.");
-  if (intent.prev_last_alias_request) out.say("The lease records an earlier alias request. A match is a newer one.");
+  if (intent.prev_last_alias_request) {
+    out.say("The lease records an earlier alias request. A match is newer than that one: compare its time privately.");
+  }
 }
 
 export async function freezeExplain(ctx: Context, options: Options, out: Collector) {
@@ -134,6 +143,8 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
     if (options.replay) await replay(ctx, out);
   } catch (error) {
     record(out, error);
+    out.unchecked.add("the ledger: the walk stopped early");
+    out.say("The ledger walk did not finish.");
   }
   const matched = options.expect
     ? await checkExpect(ctx, options.expect, walk?.witness?.length ?? null, out) : false;
@@ -163,7 +174,8 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
   // A COMMIT of any operation that is still on its way is reconciled before anything is rolled back.
   const commits = !walk ? 0 : walk.orphans.filter(({ record: { decision } }) => decision === "COMMIT").length +
     walk.unwitnessed.filter(({ kind }) => kind === "COMMIT").length;
-  const onItsWay = shell.state === "held" && commits > 0;
+  // With the walk incomplete, a COMMIT with no entry among those read may or may not be waiting.
+  const unmatched = walk && !walk.complete ? unsequencedCommit(walk) : false;
 
   if (shell.state === "held") {
     const [own, original] = gates as [Gate, Gate | undefined];
@@ -182,7 +194,7 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
   let verdict: Verdict | null;
   if (damaged) verdict = "ledger_fail_closed";
   else if (changed || conflict) verdict = "unclear";
-  else if (onItsWay) verdict = "commit_pending_witness";
+  else if (commits > 0) verdict = "commit_pending_witness";
   else if (committed) {
     const open = gates.filter((gate) => gate.commit_recorded && !gate.commit_witnessed);
     // "Pending" is only said when everywhere the entry and its witness could be was read.
@@ -198,8 +210,12 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
   out.data.verdict = verdict;
   if (verdict === "unclear") out.unknown("records_changed_or_disagree");
   out.say(verdict ? `verdict ${verdict}: ${SAYS[verdict]}` : "no verdict: not everything could be read");
-  if (committed && !verdict?.startsWith("commit_")) {
-    out.say("A COMMIT is recorded for this operation. Do not roll back or release the lease.");
+  // Said whatever the verdict and the lease are.
+  if (!verdict?.startsWith("commit_")) {
+    if (committed) out.say("A COMMIT is recorded for this operation. Do not roll back or release the lease.");
+    else if (commits > 0 || unmatched) {
+      out.say("A COMMIT may be waiting to be sequenced or witnessed. Do not roll back or release a lease.");
+    }
   }
   if (shell.state === "held") {
     out.say("This tool cannot see whether the primary database activated the pointer, or what Vercel did.");
@@ -220,6 +236,7 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
     for (const row of next) out.say(row);
   }
 
+  if (verdict === "no_lease" && !out.data.replay) out.say(NOT_REPLAYED);
   if (shell.state === "held" && (!out.data.replay || !matched)) {
     const how = ctx.replayAvailable ? "run again with --replay and --expect"
       : "run again with --expect. Replay is off here, so payloads and baselines stay unchecked";
@@ -233,7 +250,8 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
     out.data.waiting = {
       orphaned_decisions: walk.complete ? walk.orphans.length : null,
       unwitnessed: walk.unwitnessedKnown ? walk.unwitnessed.length : null,
-      commits,
+      // A count from an incomplete list could read as "none".
+      commits: walk.complete && walk.unwitnessedKnown ? commits : null,
     };
     out.say('Before reconciling, see "Before you reconcile" in witness-fork-or-gap.md.');
   }

@@ -70,6 +70,18 @@ export class Collector {
     this.lines.push(line);
   }
 
+  /** Adds what a second attempt found and this one did not. Data stays as it was. */
+  add(other: Collector) {
+    const fresh = (have: Issue[], extra: Issue[]) => {
+      const seen = new Set(have.map((entry) => JSON.stringify(entry)));
+      have.push(...extra.filter((entry) => !seen.has(JSON.stringify(entry))));
+    };
+    fresh(this.findings, other.findings);
+    fresh(this.unknowns, other.unknowns);
+    for (const line of other.unchecked) this.unchecked.add(line);
+    this.lines.push(...other.lines.filter((line) => !this.lines.includes(line)));
+  }
+
   /** Takes over what one attempt at a check collected. */
   merge(other: Collector) {
     this.findings.push(...other.findings);

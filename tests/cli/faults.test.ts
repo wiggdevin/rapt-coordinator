@@ -582,7 +582,7 @@ describe("how far behind the witness is", () => {
       },
     };
     const report = await w.run("freeze explain", {}, { witnessB: failing });
-    expect(report.data.waiting).toEqual({ orphaned_decisions: 1, unwitnessed: null, commits: 0 });
+    expect(report.data.waiting).toEqual({ orphaned_decisions: 1, unwitnessed: null, commits: null });
   });
 });
 

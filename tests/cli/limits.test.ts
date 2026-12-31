@@ -118,13 +118,13 @@ describe("the read budget", () => {
 });
 
 /** A witness that shows one record more or less each time it is read. */
-function flickering(w: World): WitnessStore {
+function flickering(w: World, shortest = 1): WitnessStore {
   const { witnessB } = w.open();
   let reads = 0;
   return {
     getHead: () => witnessB.getHead(),
     commitHead: (head) => witnessB.commitHead(head),
-    getHistory: async () => (await witnessB.getHistory()).slice(0, 1 + (reads++ % 2)),
+    getHistory: async () => (await witnessB.getHistory()).slice(0, shortest + (reads++ % 2)),
   };
 }
 
@@ -143,6 +143,62 @@ describe("records that keep changing during a run", () => {
     const report = await w.run("freeze explain", {}, { witnessB: flickering(w) });
     expect(report.data.verdict).toBe("unclear");
     expect(report.data.next).toBeUndefined();
+  });
+});
+
+describe("a second look that fails", () => {
+  /** The witness grows during the first pass, and the log cannot be listed for the second. */
+  function failingSecond(w: World, listingsInFirstPass = 1, shortest = 1) {
+    const { logA } = w.open();
+    let listings = 0;
+    const store: ConditionalObjectStore = {
+      get: (key) => logA.get(key),
+      list: async (prefix) => {
+        if (prefix === "log/seq-" && ++listings > listingsInFirstPass) throw new StorageUnavailableError("S3 unavailable");
+        return logA.list(prefix);
+      },
+      putIfAbsent: (key, body) => logA.putIfAbsent(key, body),
+      putIfMatch: (key, body, etag) => logA.putIfMatch(key, body, etag),
+      deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
+    };
+    return { logA: store, witnessB: flickering(w, shortest) };
+  }
+
+  it.each(["ledger verify", "ledger pending", "freeze explain"] as const)(
+    "does not take back what %s had found", async (command) => {
+      const w = await healthy();
+      w.set(w.read(entryKey(1)).payload_blob_key, "{}");
+      const report = await w.run(command, {}, failingSecond(w));
+      expect(codes(report)).toContain("payload_corrupt");
+      expect(unknownCodes(report)).toEqual(expect.arrayContaining(["storage_unavailable", "changed_during_check"]));
+      expect(report.exit_code).toBe(1);
+    });
+
+  it("still blocks on a COMMIT the first look saw", async () => {
+    const w = await healthy();
+    await w.ledger.proposeGrant(pointer(2));
+    await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
+    // An orphaned decision makes the first pass list the log twice.
+    const report = await w.run("freeze explain", {}, failingSecond(w, 2, 3));
+    expect(report.data.verdict).toBe("unclear");
+    expect(report.summary.join("\n")).toMatch(/Do not roll back or release/);
+  });
+
+  it("is said when freeze explain cannot walk at all", async () => {
+    const w = await healthy();
+    const { logA } = w.open();
+    const unlisted: ConditionalObjectStore = {
+      get: (key) => logA.get(key),
+      list: async () => {
+        throw new StorageUnavailableError("S3 unavailable");
+      },
+      putIfAbsent: (key, body) => logA.putIfAbsent(key, body),
+      putIfMatch: (key, body, etag) => logA.putIfMatch(key, body, etag),
+      deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
+    };
+    const report = await w.run("freeze explain", {}, { logA: unlisted });
+    expect(report.data.verdict).toBeNull();
+    expect(report.unchecked).toContain("the ledger: the walk stopped early");
   });
 });
 
@@ -178,6 +234,33 @@ describe("what was not verified", () => {
     const changed = await w.run("ledger head");
     expect(codes(changed)).toContain("witness_mismatch");
     expect(changed.data.record).toBeNull();
+  });
+
+  it("is never a bundle that was not compared", async () => {
+    const w = await healthy();
+    w.set(`checkpoints/${String(2).padStart(16, "0")}-${"0".repeat(64)}.json`, "{}");
+    expect((await w.run("ledger checkpoint")).data.bundles).toMatchObject({ total: 1, inconsistent: 1 });
+    const { logA } = w.open();
+    const unreadable: ConditionalObjectStore = {
+      get: async (key) => {
+        if (key === entryKey(2)) throw new StorageUnavailableError("S3 unavailable");
+        return logA.get(key);
+      },
+      list: (prefix) => logA.list(prefix),
+      putIfAbsent: (key, body) => logA.putIfAbsent(key, body),
+      putIfMatch: (key, body, etag) => logA.putIfMatch(key, body, etag),
+      deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
+    };
+    const report = await w.run("ledger checkpoint", {}, { logA: unreadable });
+    expect(report.data.bundles).toMatchObject({ total: 1, inconsistent: null });
+  });
+
+  it("is said on a pass that did not replay", async () => {
+    const w = await healthy();
+    for (const command of ["ledger verify", "freeze explain"] as const) {
+      expect((await w.run(command)).summary.join("\n")).toContain("a pass does not show the runtime can rebuild");
+      expect((await w.run(command, { replay: true })).summary.join("\n")).not.toContain("a pass does not show");
+    }
   });
 
   it("includes what a checkpoint covers and what its bundle holds", async () => {

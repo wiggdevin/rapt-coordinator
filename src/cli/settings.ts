@@ -101,6 +101,11 @@ function localTarget(env: Env, replay: boolean, runtime: StorageRuntime, limits:
   for (const name of LIVE_SETTINGS) {
     if (env[name]?.trim()) throw new UsageError(`Unset ${name}: local mode takes no live setting`);
   }
+  // Node can send fetch through a proxy, which would take loopback requests off this machine.
+  if (env.NODE_USE_ENV_PROXY?.trim() || env.NODE_OPTIONS?.includes("--use-env-proxy") ||
+      process.execArgv.includes("--use-env-proxy")) {
+    throw new UsageError("Unset NODE_USE_ENV_PROXY and --use-env-proxy: local mode sends nothing through a proxy");
+  }
   let url: URL;
   try {
     url = new URL(required(env, "RAPT_OPS_LOCAL_ENDPOINT"));
