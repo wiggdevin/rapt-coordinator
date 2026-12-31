@@ -2,15 +2,15 @@ import {
   ApprovalEnvelope,
   ApprovalEnvelopeSchema,
   ExternalShellLease,
-  ExternalShellLeaseSchema,
   ShellMutationIntent,
   VercelAliasRequest,
   VercelAliasRequestSchema,
 } from "../contract/jan-v1-contract.js";
-import { writeLease, releaseLease, releasedGeneration } from "../ledger/lease.js";
+import { ShellJournal, SHELL_LEASE_KEY, type Held } from "./dispatch.js";
+import { writeLease, releaseLease } from "../ledger/lease.js";
 import { ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
 
-export const SHELL_LEASE_KEY = "locks/shell-mutation.json";
+export { SHELL_LEASE_KEY };
 export const VERCEL_STALE_JOB_MS = 3 * 60 * 1000;
 
 export class SettlementFreezeError extends Error {
@@ -206,13 +206,17 @@ export interface PrimaryPublicationAdapter {
  * Serialized Vercel Shell Promotion & Emergency Takeover Coordinator (Target Architecture v2.7).
  */
 export class SerializedShellCoordinator {
+  private readonly journal: ShellJournal;
+
   constructor(
     private readonly projectId: string,
     private readonly vercel: VercelApiClient,
     private readonly leaseStore: ConditionalObjectStore,
     private readonly ledger: TwoPhaseLedger,
     private readonly now: () => Date = () => new Date(),
-  ) {}
+  ) {
+    this.journal = new ShellJournal(leaseStore, projectId, now);
+  }
 
   async acquireLease(params: {
     holderId: string;
@@ -220,29 +224,12 @@ export class SerializedShellCoordinator {
     intent: ShellMutationIntent;
     ttlMs?: number;
   }): Promise<{ lease: ExternalShellLease; etag: string }> {
-    const prior = await this.leaseStore.get(SHELL_LEASE_KEY);
-    const generation = prior ? releasedGeneration(prior.body) : 0;
-    if (generation === null) throw new PreconditionFailedError("Shell lease held");
-    const acquired = this.now();
-    const lease: ExternalShellLease = ExternalShellLeaseSchema.parse({
-      lease_generation: generation + 1,
-      holder_id: params.holderId,
-      token_id: params.tokenId,
-      acquired_at: acquired.toISOString(),
-      expires_at: new Date(acquired.getTime() + (params.ttlMs ?? 5 * 60 * 1000)).toISOString(),
-      intent: params.intent,
-    });
-    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, lease, prior?.etag);
-    return { lease, etag: stored.etag };
+    // A caller-managed lease provides no proof about whether a POST was sent.
+    return this.journal.acquire(this.journal.vacancy(await this.journal.snapshot()), params, params.intent);
   }
 
-  async readLease(): Promise<{ lease: ExternalShellLease; etag: string } | null> {
-    const stored = await this.leaseStore.get(SHELL_LEASE_KEY);
-    if (!stored || releasedGeneration(stored.body) !== null) return null;
-    return {
-      lease: ExternalShellLeaseSchema.parse(JSON.parse(stored.body)),
-      etag: stored.etag,
-    };
+  async readLease(): Promise<Held | null> {
+    return this.journal.read();
   }
 
   async waitForPositiveSettlement(params: {

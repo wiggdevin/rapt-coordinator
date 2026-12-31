@@ -1,3 +1,4 @@
+import { ShellJournal } from "../src/coordinator/dispatch.js";
 import { PlaintextTestCipher } from "./storage/plaintext.js";
 import { createStoresFromEnv } from "../src/config/index.js";
 import { releaseLease } from "../src/ledger/lease.js";
@@ -874,4 +875,73 @@ it("skips a late ABORT between the mutex and sequence reads", async () => {
   const repeated = vi.spyOn(ledger, "abortGrant");
   expect((await recover()).status).toBe("rolled_back");
   expect(repeated).not.toHaveBeenCalled();
+});
+
+describe("conditional shell dispatch journal", () => {
+  async function fixture() {
+    const store = new InMemoryObjectStore();
+    const journal = new ShellJournal(store, "project", () => new Date());
+    const intent = {
+      intent_id: "intent", op_id: "op", action: "PROMOTE" as const,
+      publication_rev: 1, expected_epoch: 1, started_at: new Date().toISOString(),
+      prev_deployment_id: "before", target_deployment_id: "after", prev_last_alias_request: null,
+    };
+    const owner = { holderId: "owner", tokenId: "label" };
+    const start = () => journal.acquire(journal.vacancy(null), owner, intent, {
+      kind: "publication", approval_hash: sha256Hex("approval"),
+    });
+    return { store, journal, start, owner, intent };
+  }
+
+  it("recovers lost acknowledgements by exact readback on every lease write", async () => {
+    const { store, journal, start, owner, intent } = await fixture();
+    const create = store.putIfAbsent.bind(store);
+    const update = store.putIfMatch.bind(store);
+    store.putIfAbsent = async (...args) => { await create(...args); throw new StorageUnavailableError(); };
+    store.putIfMatch = async (...args) => { await update(...args); throw new StorageUnavailableError(); };
+    const initial = await start();
+    const sending = await journal.advance(initial, "DISPATCHING");
+    const refused = await journal.advance(sending, "REJECTED", { refusals: [409] });
+    const claimed = await journal.claim(refused, { ...owner, holderId: "operator" });
+    expect(claimed.lease.lease_generation).toBe(2);
+    await expect(journal.advance(refused, "DISPATCHING")).rejects.toBeInstanceOf(PreconditionFailedError);
+    const accepted = await journal.advance(await journal.advance(claimed, "DISPATCHING"), "ACCEPTED");
+    const settled = await journal.advance(accepted, "SETTLED", {
+      settlement: { outcome: "succeeded", productionDeploymentId: "after" },
+    });
+    const rollback = await journal.rollback(settled, {
+      ...intent, action: "ROLLBACK", target_deployment_id: "before", prev_deployment_id: "after", expected_epoch: 2,
+    }, { kind: "takeover", source_op_id: "op", shell_version: "1.0.0", epoch_op_id: "epoch" }, owner);
+    expect(() => journal.advance(rollback, "DISPATCHING")).toThrow(PreconditionFailedError);
+    const pending = await journal.advance(rollback, "EPOCH_PENDING");
+    const witnessed = await journal.advance(pending, "EPOCH_WITNESSED", { epoch_seq: 2 });
+    const dispatched = await journal.advance(witnessed, "DISPATCHING");
+    const terminal = await journal.advance(dispatched, "SETTLED", {
+      settlement: { outcome: "succeeded", productionDeploymentId: "before" },
+    });
+    await journal.release(terminal);
+    expect(await journal.read()).toBeNull();
+  });
+
+  it("retains uncertain leases and refuses cancellation after dispatch", async () => {
+    const { start, journal } = await fixture();
+    const sending = await journal.advance(await start(), "DISPATCHING");
+    expect(() => journal.advance(sending, "CANCELLING")).toThrow(PreconditionFailedError);
+    expect(() => journal.release(sending)).toThrow(PreconditionFailedError);
+    expect(await journal.read()).toEqual(sending);
+  });
+
+  it("does not treat another writer's successor as proof of a lost write", async () => {
+    const { start, journal, store, owner } = await fixture();
+    const held = await start();
+    const update = store.putIfMatch.bind(store);
+    store.putIfMatch = async (...args) => {
+      await update(...args);
+      store.putIfMatch = update;
+      await journal.claim((await journal.read())!, owner);
+      throw new StorageUnavailableError();
+    };
+    await expect(journal.advance(held, "CANCELLING")).rejects.toBeInstanceOf(StorageUnavailableError);
+    expect((await journal.read())?.lease.lease_generation).toBe(2);
+  });
 });

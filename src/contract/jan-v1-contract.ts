@@ -160,6 +160,31 @@ export const ShellMutationIntentSchema = z.object({
 });
 export type ShellMutationIntent = z.infer<typeof ShellMutationIntentSchema>;
 
+const rollbackEpoch = {
+  epoch_op_id: NonEmptyString,
+  shell_version: NonEmptyString,
+  source_op_id: NonEmptyString,
+};
+const DispatchSchema = z.object({
+  project_id: NonEmptyString,
+  context: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("publication"), approval_hash: Sha256Hex }).strict(),
+    z.object({ kind: z.literal("reversion"), source_op_id: NonEmptyString }).strict(),
+    z.object({ kind: z.literal("takeover"), ...rollbackEpoch }).strict(),
+    z.object({
+      kind: z.literal("emergency"), ...rollbackEpoch, authorization_hash: Sha256Hex, expires_at: Timestamp,
+    }).strict(),
+  ]),
+  phase: z.enum(["PREPARED", "EPOCH_PENDING", "EPOCH_WITNESSED", "DISPATCHING",
+    "REJECTED", "ACCEPTED", "SETTLED", "CANCELLING"]),
+  epoch_seq: z.number().int().safe().positive().optional(),
+  refusals: z.array(z.union([z.literal(409), z.literal(401), z.literal(403)])),
+  settlement: z.object({
+    outcome: z.enum(["succeeded", "failed", "skipped"]),
+    productionDeploymentId: NonEmptyString.nullable(),
+  }).strict().optional(),
+}).strict();
+
 export const ExternalShellLeaseSchema = z.object({
   lease_generation: z.number().int().safe().positive(),
   holder_id: NonEmptyString,
@@ -167,7 +192,20 @@ export const ExternalShellLeaseSchema = z.object({
   acquired_at: Timestamp,
   expires_at: Timestamp,
   intent: ShellMutationIntentSchema,
-}).refine(lease => Date.parse(lease.expires_at) > Date.parse(lease.acquired_at), "Invalid lease interval");
+  // Missing on legacy leases. Only a correlated settlement can resolve those.
+  dispatch: DispatchSchema.optional(),
+}).refine(({ dispatch: d, intent }) => {
+  if (!d) return true;
+  const publication = d.context.kind === "publication";
+  if (publication !== (intent.action === "PROMOTE")) return false;
+  if (d.phase === "CANCELLING" && !publication) return false;
+  if ((d.phase === "EPOCH_PENDING" || d.phase === "EPOCH_WITNESSED") && !("epoch_op_id" in d.context)) return false;
+  const witnessed = "epoch_op_id" in d.context && d.phase !== "PREPARED" && d.phase !== "EPOCH_PENDING";
+  if (witnessed !== !!d.epoch_seq) return false;
+  if (d.phase === "REJECTED" && !d.refusals.length) return false;
+  if ((d.phase === "SETTLED") !== !!d.settlement) return false;
+  return d.settlement?.outcome !== "succeeded" || d.settlement.productionDeploymentId === intent.target_deployment_id;
+}, "Inconsistent dispatch evidence").refine(lease => Date.parse(lease.expires_at) > Date.parse(lease.acquired_at), "Invalid lease interval");
 export type ExternalShellLease = z.infer<typeof ExternalShellLeaseSchema>;
 
 export const ApprovalEnvelopeSchema = z.object({
