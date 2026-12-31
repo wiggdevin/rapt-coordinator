@@ -19,7 +19,7 @@ export type CacheEvent = { kind: "read" | "write" | "oversize" | "payload-key" |
 export class LedgerCache {
   readonly #objects = new Map<string, StoredObject>();
   #primed = false;
-  #anchor?: { seq: number; hash: string; size: number };
+  #anchor?: { seq: number; hash: string; size: number; objects: Map<string, StoredObject> };
 
   verifyAnchor(entries: LogAEntry[], history: WitnessHead[]) {
     if (!this.#anchor) return true;
@@ -38,10 +38,8 @@ export class LedgerCache {
     try { void Promise.resolve(this.onEvent?.(event)).catch(() => {}); } catch {}
   }
 
-  readonly #imported = new WeakSet<StoredObject>();
-
-  fromBundle(obj: StoredObject) {
-    return !!this.#anchor && this.#imported.has(obj);
+  fromBundle(key: string, obj: StoredObject) {
+    return this.#anchor?.objects.get(key) === obj;
   }
 
   accept() {
@@ -60,7 +58,7 @@ export class LedgerCache {
   }
 
   remember(key: string, object: StoredObject) {
-    this.#objects.set(key, { ...object });
+    if (this.#objects.get(key) !== object) this.#objects.set(key, { ...object });
   }
 
   async inventory(prefix: string, startAfter?: string): Promise<Item[]> {
@@ -69,11 +67,11 @@ export class LedgerCache {
   }
 
   async read({ key, etag }: Item) {
-    const cached = this.#objects.get(key);
+    const cached = this.#objects.get(key) ?? this.#anchor?.objects.get(key);
     if (etag && cached?.etag === etag) return cached;
     const object = await this.store.get(key);
     if (!object || (etag && object.etag !== etag)) throw new LedgerIntegrityError("Listed object missing or changed");
-    this.remember(key, object);
+    // The caller decides when the body has passed its checks.
     return object;
   }
 
@@ -119,11 +117,7 @@ export class LedgerCache {
       size = Buffer.byteLength(obj.body);
       const data = cipher.decrypt(obj.body, { op_id: hash, op_type: "CACHE", epoch: sequence });
       const bundle = bundleSchema.parse(JSON.parse(data));
-      this.#anchor = { seq: sequence, hash, size };
-      for (const [k, v] of bundle.objects) {
-        this.#objects.set(k, v);
-        this.#imported.add(v);
-      }
+      this.#anchor = { seq: sequence, hash, size, objects: new Map(bundle.objects) };
       this.witness.primeVersions(bundle.versions);
     } catch {
       if (!this.discard()) this.report({ kind: "read", sequence, size });

@@ -82,6 +82,7 @@ export interface WitnessStore {
   getHistory?(signal?: AbortSignal): Promise<WitnessHead[]>;
   exportVersions?(): Array<[string, string]>;
   resetVersions?(): void;
+  rejectVersion?(record: WitnessHead): void;
   primeVersions?(versions: Array<[string, string]>): void;
   getHead(signal?: AbortSignal): Promise<WitnessHead | null>;
   commitHead(head: WitnessHead, verified?: WitnessHead[]): Promise<WitnessHead>;
@@ -477,7 +478,7 @@ export class TwoPhaseLedger {
         }
       }
       if (!record) throw new RecoveryFailClosedError("Witness B gap");
-      checkWitness(entry, record);
+      checkWitness(entry, record, this.witnessB);
       return record;
     }
     // A delayed writer may have been overtaken. Verify each missing predecessor.
@@ -548,7 +549,7 @@ export class TwoPhaseLedger {
   private readDecision(key: string, obj: StoredObject) {
     const decision = this.decisions.read(key, obj.body);
     if (!decision) {
-      if (this.reader.cache.fromBundle(obj)) throw new LedgerIntegrityError("Invalid cached decision");
+      if (this.reader.cache.fromBundle(key, obj)) throw new LedgerIntegrityError("Invalid cached decision");
       this.reportDecision(key, 0, Buffer.byteLength(obj.body));
     }
     return decision;
@@ -1161,6 +1162,7 @@ export class TwoPhaseLedger {
       if (++checked % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve));
       const decision = this.readDecision(dk, obj);
       if (decision) decisionMap.set(decision.record.op_id, decision);
+      else decisions.delete(dk);
     }
     const records = window ? [...window.base.open, ...entries] : entries;
     const required = new Set(records.flatMap(e => e.payload_blob_key && e.seq !== window?.proposal?.seq ? [e.payload_blob_key] : []));
@@ -1192,6 +1194,8 @@ export class TwoPhaseLedger {
             baselines.set(e.op_id, base.snapshot);
           } else baselines.set(e.op_id, parseBaseline(payload, e.seq, witnessedSeq));
         }
+        const key = e.payload_blob_key;
+        if (key && blobs.has(key)) cache.remember(key, blobs.get(key)!);
         proposals.set(e.op_id, { entry: e, payload });
       } else if (e.kind === "COMMIT" || e.kind === "ABORT") {
         if (sequencedDecisions.has(e.op_id) || window?.base.operations.decided.has(e.op_id)) {
@@ -1360,6 +1364,7 @@ export class TwoPhaseLedger {
       }
     }
 
+    for (const [key, obj] of decisions) cache.remember(key, obj);
     return { state, entries, history, decisionMap, boundary, proposals, superseded };
   }
 }

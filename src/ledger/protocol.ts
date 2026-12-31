@@ -1,7 +1,7 @@
 import type { LogAEntry, WitnessHead } from "../contract/jan-v1-contract.js";
 import { z } from "zod";
 import { LogAEntrySchema, RestrictingOpTypeSchema, type RestrictingOpType } from "../contract/jan-v1-contract.js";
-import { canonicalJson, sha256Hex, type ConditionalObjectStore, type WitnessStore } from "./wal.js";
+import { canonicalJson, sha256Hex, type ConditionalObjectStore, type StoredObject, type WitnessStore } from "./wal.js";
 import { LedgerCache, type CacheEvent } from "./cache.js";
 import { LedgerIntegrityError, WitnessRegressionError, WitnessReadError, RecoveryFailClosedError, StorageUnavailableError } from "./errors.js";
 import { mapReads } from "./parallel.js";
@@ -15,9 +15,10 @@ export function toWitness(entry: LogAEntry): WitnessHead {
   return { seq: entry.seq, epoch: entry.epoch, head_hash: entry.entry_hash, updated_at: entry.ts };
 }
 
-export function checkWitness(entry: LogAEntry | undefined, record: WitnessHead) {
+export function checkWitness(entry: LogAEntry | undefined, record: WitnessHead, source?: WitnessStore) {
   if (!entry || entry.seq !== record.seq || entry.epoch !== record.epoch ||
       entry.entry_hash !== record.head_hash || entry.ts !== record.updated_at) {
+    source?.rejectVersion?.(record);
     throw new LedgerIntegrityError(`Witness B head_hash mismatch at seq ${record.seq}`);
   }
 }
@@ -144,8 +145,20 @@ export class LogReader {
     if (previous.seq < first) return; // A newer signed boundary supersedes this record.
     const observed = history[previous.seq - first];
     if (observed?.seq !== previous.seq || observed.head_hash !== previous.head_hash) {
+      if (observed) this.witness.rejectVersion?.(observed);
       throw new WitnessRegressionError("Witness B regressed behind verified head");
     }
+  }
+
+  private async readEntries(items: { key: string; etag?: string }[]) {
+    const objects: StoredObject[] = [];
+    const entries = await mapReads(items, async (item, i) => {
+      const object = await this.cache.read(item);
+      objects[i] = object;
+      return decode(object.body);
+    });
+    const accept = () => items.forEach(({ key }, i) => this.cache.remember(key, objects[i]!));
+    return { entries, accept };
   }
 
   // Inclusive overlap proves that neither store lost the verified boundary.
@@ -155,7 +168,7 @@ export class LogReader {
     const history = await observe(budget, signal => this.witness.getHistoryFrom!(boundary.seq, signal));
     this.checkProgress(previous, history);
     if (!history.length) throw new LedgerIntegrityError("Witness B checkpoint missing");
-    checkWitness(boundary, history[0]!);
+    checkWitness(boundary, history[0]!, this.witness);
     return this.readSuffix(boundary, history);
   }
 
@@ -163,7 +176,7 @@ export class LogReader {
   async readSuffix(boundary: LogAEntry, history?: WitnessHead[]): Promise<Prefix> {
     const items = await this.log.listObjects!("log/seq-", boundary.seq > 1 ? entryKey(boundary.seq - 1) : undefined);
     if (items[0]?.key !== entryKey(boundary.seq)) throw new LedgerIntegrityError("Log A checkpoint missing");
-    const records = await mapReads(items, async item => decode((await this.cache.read(item)).body));
+    const { entries: records, accept } = await this.readEntries(items);
     let prev = boundary;
     for (const [i, entry] of records.entries()) {
       if (entry.seq !== boundary.seq + i || items[i]!.key !== entryKey(entry.seq) ||
@@ -171,9 +184,12 @@ export class LogReader {
           entry.epoch < prev.epoch) throw new LedgerIntegrityError("Invalid Log A checkpoint suffix");
       prev = entry;
     }
+    if (history) {
+      for (const [i, head] of history.entries()) checkWitness(records[i], head, this.witness);
+      this.witnessed(history.at(-1)!);
+    }
+    accept();
     if (!history) return { boundary, entries: records.slice(1), history: [], unavailable: true };
-    for (const [i, head] of history.entries()) checkWitness(records[i], head);
-    this.witnessed(history.at(-1)!);
     return { boundary, entries: records.slice(1), history };
   }
 
@@ -214,7 +230,7 @@ export class LogReader {
     const tail = startAfter ? listing : listing.slice(skip);
     if (prior.length && !tail.length) throw new LedgerIntegrityError("Log A tail truncated");
     const entries = prior.slice(0, skip);
-    const decoded = await mapReads(tail, async (item) => decode((await this.cache.read(item)).body));
+    const { entries: decoded, accept } = await this.readEntries(tail);
     for (const [i, entry] of decoded.entries()) {
       const prev = entries.at(-1);
       if (entry.seq !== entries.length + 1 || tail[i]!.key !== entryKey(entry.seq)) {
@@ -232,13 +248,14 @@ export class LogReader {
       throw new LedgerIntegrityError("Log A truncated behind Witness B");
     }
     if (unavailable) {
-      if (head) checkWitness(entries[head.seq - 1], head);
+      if (head) checkWitness(entries[head.seq - 1], head, this.witness);
     } else if (this.witness.getHistory) {
-      for (const record of history) checkWitness(entries[record.seq - 1], record);
+      for (const record of history) checkWitness(entries[record.seq - 1], record, this.witness);
     } else if (head) {
-      checkWitness(entries[head.seq - 1], head);
+      checkWitness(entries[head.seq - 1], head, this.witness);
       history.push(...entries.slice(0, head.seq).map(toWitness));
     }
+    accept();
     if (!unavailable) this.truncated = false;
     if (head) this.witnessed(head);
     // A full read may discover that an unwitnessed COMMIT was lost. Drop

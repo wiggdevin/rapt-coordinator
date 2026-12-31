@@ -26,6 +26,7 @@ function fork(): never {
 export abstract class VersionedWitnessStore implements WitnessStore {
   private readonly proofs = new WeakSet<WitnessHead[]>();
   protected abstract readVersions(onlySeq?: number, first?: number, signal?: AbortSignal): Promise<WitnessVersion[]>;
+  protected verifiedVersions?(versions: WitnessVersion[]): void;
   protected abstract append(seq: number, body: string): Promise<string>;
 
   private async verify({ written, onlySeq = written?.seq, first = 1, signal }: {
@@ -63,6 +64,7 @@ export abstract class VersionedWitnessStore implements WitnessStore {
       }
       history.push(record);
     }
+    this.verifiedVersions?.(versions);
     return history;
   }
 
