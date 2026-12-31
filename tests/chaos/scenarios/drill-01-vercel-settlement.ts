@@ -344,23 +344,12 @@ export function defineDrill01(stores: StoreFactory): void {
     }
 
     for (const outcome of ["failed", "skipped"] as const) {
-      unresolved({
-        guarantee: `a '${outcome}' promote job with production on an unexpected deployment freezes and retains the lease`,
-        today: `a '${outcome}' promote job with production on dpl-unrelated is reported as a plain rejection and the lease is released`,
-        holds: async () => {
-          const { world, err } = await publishIntoAmbiguity(outcome);
-          expect(err).toBeInstanceOf(SettlementFreezeError);
-          expect(await leaseOf(world)).toMatchObject({ lease_generation: 1, holder_id: RELEASE_HOLDER });
-          evidence.settlement_freezes += 1;
-          note([`job-${outcome}`]);
-        },
-        observed: async () => {
-          const { world, err } = await publishIntoAmbiguity(outcome);
-          expect(err).toBeInstanceOf(PublicationRejectedError);
-          expect((err as Error).message).toBe(`Vercel promote terminated with outcome=${outcome}`);
-          expect(await leaseOf(world)).toBeNull();
-          note([`job-${outcome}`]);
-        },
+      it(`a '${outcome}' promote job with production on an unexpected deployment freezes and retains the lease`, async () => {
+        const { world, err } = await publishIntoAmbiguity(outcome);
+        expect(err).toBeInstanceOf(SettlementFreezeError);
+        expect(await leaseOf(world)).toMatchObject({ lease_generation: 1, holder_id: RELEASE_HOLDER });
+        evidence.settlement_freezes += 1;
+        note([`job-${outcome}`]);
       });
     }
   });
@@ -1230,7 +1219,8 @@ export function defineDrill01(stores: StoreFactory): void {
       note(["stale-job"]);
     });
 
-    it("rollback timeout where the provider applied it anyway: a second takeover settles it and releases the lease", async () => {
+    /** The rollback POST times out, but the provider applied it. A second holder takes over. */
+    async function rollbackAppliedThenTimedOut() {
       const world = newWorld();
       await strandAfterShellSettle(world);
       world.vercel.timeoutNext("rollback", 1, true);
@@ -1241,15 +1231,33 @@ export function defineDrill01(stores: StoreFactory): void {
 
       const second = await takeover(world, { holderId: "holder-takeover-2" });
 
-      expect(second.status).toBe("rolled_back");
-      expect(second).toMatchObject({ productionDeploymentId: "dpl-A", newEpoch: 3 });
+      expect(second).toMatchObject({ status: "rolled_back", productionDeploymentId: "dpl-A" });
       expect(world.vercel.productionDeploymentId).toBe("dpl-A");
       expect((await leaseOf(world))).toBeNull();
       const a = await expectCleanLedger(world);
       expect(a.commits).toBe(0);
-      expect((await world.ledger.reconstruct()).epoch).toBe(3);
-      evidence.takeovers_rolled_back += 1;
-      note(["timeout-applied", "201"]);
+      return { world, second, rollbacks: callsOf(world.vercel, "rollback").map((c) => c.result) };
+    }
+
+    unresolved({
+      guarantee: "a second takeover finishes a rollback the provider confirms, keeping the witnessed epoch and sending nothing again",
+      today: "after a timed-out rollback that the provider applied, a second takeover advances the epoch again and resends the rollback",
+      holds: async () => {
+        const { world, second, rollbacks } = await rollbackAppliedThenTimedOut();
+        expect(second).toMatchObject({ newEpoch: 2 });
+        expect((await world.ledger.reconstruct()).epoch).toBe(2);
+        expect(rollbacks).toEqual(["timeout-applied"]);
+        evidence.takeovers_rolled_back += 1;
+        note(["timeout-applied"]);
+      },
+      observed: async () => {
+        const { world, second, rollbacks } = await rollbackAppliedThenTimedOut();
+        expect(second).toMatchObject({ newEpoch: 3 });
+        expect((await world.ledger.reconstruct()).epoch).toBe(3);
+        expect(rollbacks).toEqual(["timeout-applied", "201"]);
+        evidence.takeovers_rolled_back += 1;
+        note(["timeout-applied", "201"]);
+      },
     });
 
     it("in-publication reversion: rollback 409 backoff succeeds, lease released, shell back on the previous deployment", async () => {

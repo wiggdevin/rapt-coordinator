@@ -22,10 +22,10 @@ exist yet, and these runs contact no provider.
 
 | Drill | Scenario | Tests | Unresolved |
 |---|---|---|---|
-| 1 | Vercel settlement and crash: promote, rollback, `?rollbackInfo=true`, timeout, 409, stale job, revoked token | 85 | 3 |
+| 1 | Vercel settlement and crash: promote, rollback, `?rollbackInfo=true`, timeout, 409, stale job, revoked token | 85 | 2 |
 | 2 | WAL, takeover and pre-PROPOSE crash, with a crash sweep over store writes | 41 | 5 |
 | 3 | Concurrent WithdrawEdition at every publication state | 35 | 0 |
-| 4 | Ops-offline litmus: standalone emergency rollback and incompatible shell refusal | 28 | 4 |
+| 4 | Ops-offline litmus: standalone emergency rollback and incompatible shell refusal | 28 | 2 |
 | 5 | Primary DB destruction and baseline reconstruction | 16 | 0 |
 | 6 | Aborted reinstatement under an advancing witness | 29 | 0 |
 | 7 | Truncated Log A behind Witness B stays fail-closed | 37 | 0 |
@@ -61,10 +61,9 @@ A green normal run therefore does **not** mean the guarantees hold.
 |---|---|---|
 | Stuck lease | A provider intent with no durable proof of dispatch or rejection cannot be resolved. | 1, 2, 4 |
 | Stuck lease | A takeover that loses the Witness B write for its `EPOCH_INCREMENT` cannot be retried (finding F4). | load |
-| Freeze missing | A failed or skipped job that leaves an unexpected deployment live releases the lease. | 1 |
+| Resend | After a timed-out rollback that the provider applied, a second takeover advances the epoch again and sends it again. | 1 |
 | No entry point | No standalone emergency rollback when no lease is held. | 4 |
 | Primary down | A ledger wired to the primary hook cannot complete a primary-down rollback. | 2 |
-| Compatibility gate | `compareSemver` mishandles hyphenated prereleases and build metadata. | 4 |
 
 ## What these drills do not prove
 

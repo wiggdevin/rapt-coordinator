@@ -1,3 +1,4 @@
+import { generateKeyPairSync, sign, verify } from "node:crypto";
 /**
  * Chaos Drill 4 (Target Architecture v2.7 §6): the ops-offline litmus test.
  *
@@ -958,20 +959,29 @@ export function defineDrill04(stores: StoreFactory): void {
 
     function authorization(world: ChaosWorld, overrides: Partial<RollbackAuthorization> = {}): RollbackAuthorization {
       const now = world.clock.now().getTime();
-      return {
+      const fields = {
         authorization_id: "rollback-auth-fixture",
         requester_id: STANDALONE_HOLDER,
         approver_id: "approver-fixture",
         target_deployment_id: "dpl-B",
         issued_at: new Date(now - 60_000).toISOString(),
         expires_at: new Date(now + 60 * 60_000).toISOString(),
-        signature: "fixture-signature",
         ...overrides,
       };
+      return { ...fields, signature: overrides.signature ?? sign(null, signed(fields), approverKeys.privateKey).toString("base64") };
     }
+
+    const approverKeys = generateKeyPairSync("ed25519");
+    const signed = (a: Omit<RollbackAuthorization, "signature">) =>
+      Buffer.from(
+        JSON.stringify([a.authorization_id, a.requester_id, a.approver_id, a.target_deployment_id, a.issued_at, a.expires_at]),
+      );
+    const verifyAuthorization = ({ signature, ...fields }: RollbackAuthorization): boolean =>
+      verify(null, signed(fields), approverKeys.publicKey, Buffer.from(signature, "base64"));
 
     type FreshRollback = (params: {
       authorization?: RollbackAuthorization;
+      verifyAuthorization: (authorization: RollbackAuthorization) => boolean;
       holderId: string;
       tokenId: string;
       token: string;
@@ -1003,6 +1013,7 @@ export function defineDrill04(stores: StoreFactory): void {
           rollbackTargetDeploymentId: "dpl-B",
           rollbackTargetShellVersion: "1.2.0",
           activeEditionMinShellVersions: ["0.9.0", "1.1.0", "1.2.0"],
+          verifyAuthorization,
         };
         const past = new Date(world.clock.now().getTime() - 1000).toISOString();
         const denied = [
@@ -1010,8 +1021,12 @@ export function defineDrill04(stores: StoreFactory): void {
           { ...request, authorization: authorization(world, { expires_at: past }) },
           { ...request, authorization: authorization(world, { approver_id: STANDALONE_HOLDER }) },
           { ...request, authorization: authorization(world, { target_deployment_id: "dpl-A" }) },
+          { ...request, authorization: authorization(world, { signature: "forged" }) },
           { ...request, authorization: authorization(world), token: TOKENS.agent, tokenId: "agent" },
         ];
+        // The fixture itself must be sound, or the denied cases prove nothing.
+        expect(verifyAuthorization(authorization(world))).toBe(true);
+        expect(verifyAuthorization(authorization(world, { signature: "forged" }))).toBe(false);
         for (const attempt of denied) {
           await expect(entry!.call(planeC.coordinator, attempt)).rejects.toThrow();
         }
@@ -1134,37 +1149,15 @@ export function defineDrill04(stores: StoreFactory): void {
       expect(sign("1.2-rc.1", "1.2.0")).toBe(-1);
     });
 
-    // Hyphens are legal inside prerelease identifiers, but compareSemver splits with
-    // `a.split("-", 2)`, which drops everything after the second hyphen. The gate therefore
-    // accepts a 1.3.0-rc-1 target for an edition that requires 1.3.0-rc-2 (fails open).
-    unresolved({
-      guarantee: "prerelease identifiers containing hyphens are compared in full",
-      today: "compareSemver calls 1.3.0-rc-1 and 1.3.0-rc-2 equal",
-      holds: () => {
-        expect(sign("1.3.0-rc-1", "1.3.0-rc-2")).toBe(-1);
-        expect(sign("1.3.0-beta-2.5", "1.3.0-beta-2.7")).toBe(-1);
-      },
-      observed: () => {
-        expect(sign("1.3.0-rc-1", "1.3.0-rc-2")).toBe(0);
-        expect(sign("1.3.0-beta-2.5", "1.3.0-beta-2.7")).toBe(0);
-      },
+    it("compares prerelease identifiers containing hyphens in full", () => {
+      expect(sign("1.3.0-rc-1", "1.3.0-rc-2")).toBe(-1);
+      expect(sign("1.3.0-beta-2.5", "1.3.0-beta-2.7")).toBe(-1);
     });
 
-    // Build metadata must be ignored for precedence. Here "+..." leaks into the last identifier
-    // (or core component): 1.2.0-rc.1+build.7 passes the gate for an edition needing 1.2.0-rc.2.
-    unresolved({
-      guarantee: "build metadata is ignored for precedence",
-      today: "compareSemver ranks 1.2.0-rc.1+build.7 above 1.2.0-rc.2 and 1.2.0+build.5 above 1.2.0",
-      holds: () => {
-        expect(sign("1.2.0-rc.1+build.7", "1.2.0-rc.2")).toBe(-1);
-        expect(sign("1.2.0+build.5", "1.2.0")).toBe(0);
-        expect(sign("1.2.0-rc.1+build.7", "1.2.0-rc.1")).toBe(0);
-      },
-      observed: () => {
-        expect(sign("1.2.0-rc.1+build.7", "1.2.0-rc.2")).toBe(1);
-        expect(sign("1.2.0+build.5", "1.2.0")).toBe(1);
-        expect(sign("1.2.0-rc.1+build.7", "1.2.0-rc.1")).toBe(1);
-      },
+    it("ignores build metadata for precedence", () => {
+      expect(sign("1.2.0-rc.1+build.7", "1.2.0-rc.2")).toBe(-1);
+      expect(sign("1.2.0+build.5", "1.2.0")).toBe(0);
+      expect(sign("1.2.0-rc.1+build.7", "1.2.0-rc.1")).toBe(0);
     });
   });
 }
