@@ -48,8 +48,11 @@ payload binds `order_id` to the new generation returned by `begin`.
 
 The coordinator tests a disposable generation table and two database sessions.
 The private child owns media cleanup and the provisional receipt. The loopback
-test uses synthetic child replies. The staging runner needs the workflow bridge
-before it can produce live drill 08 evidence.
+test uses synthetic child replies. The bridge gives the child only the staging storage settings,
+media bucket and disposable Postgres connection. Its calls run asynchronously
+with a 60-second deadline so the queue can keep heartbeating. The worker
+counts the returned request deltas and its own sandbox requests separately.
+Live evidence requires a pinned private build with `dist/drills/deletion.js`.
 
 The normal sandbox path makes four calls under `/v4.0` in order.
 

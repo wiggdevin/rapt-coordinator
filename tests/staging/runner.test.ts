@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
@@ -110,14 +110,16 @@ async function run(overrides = {}, entry = "run") {
     GITHUB_REF: "refs/heads/main", RUNNER_TEMP: cwd, GITHUB_OUTPUT: join(cwd, "out"),
     VERCEL_PROJECT_ID: "prj_fixture", VERCEL_PRODUCTION_PROJECT_ID: "prj_other",
     VERCEL_TEAM_ID: "team_fixture", VERCEL_TOKEN: "synthetic",
+    R2_BUCKET_MEDIA: "media-staging-abcdef", PRINT_ASSET_ALLOWED_HOSTS: "example.invalid/print/",
+    PRODIGI_API_KEY: "synthetic",
     FAKE_PORT: String((server.address() as AddressInfo).port), ...overrides,
   };
   for (const key of ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY"] as const) {
     env[key] = "synthetic";
   }
   return promisify(execFile)(process.execPath, [
-    "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging", entry + ".js"),
-  ], { env, timeout: fail === "slow" ? 240_000 : 45_000 });
+    "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging", (entry === "bridge" ? "run" : entry) + ".js"),
+  ], { env, cwd: entry === "bridge" ? cwd : undefined, timeout: fail === "slow" ? 240_000 : 45_000 });
 }
 
 function verifyCleanup() {
@@ -273,6 +275,7 @@ it("refuses proof when cleanup cannot remove versions", async () => {
 it.each([
   { RUNNER_TEMP: "" }, { GITHUB_OUTPUT: " " },
   { WITNESS_B_BUCKET: "" }, { SUITE: "chaos" },
+  { PRINT_ASSET_ALLOWED_HOSTS: "" }, { PRODIGI_API_KEY: "" },
   { VERCEL_PROJECT_ID: "prj_other" }, { VERCEL_TEAM_ID: "" },
   { RAPT_ENVIRONMENT: "production" }, { RAPT_STORE_PREFIX: "drills/123-1/" },
   { R2_BUCKET_WAL: "log-staging" }, { RAPT_LIVE_STAGING: "" },
@@ -328,6 +331,40 @@ if (pgPort) {
       else expect(printCalls).toContain("POST /v4.0/orders/fixture/actions/cancel");
       verifyCleanup();
     }, 30_000);
+
+  it("runs seven drills with the private deletion child and counts each delta once", async () => {
+    symlinkSync(resolve("docs"), join(cwd, "docs"), "dir");
+    mkdirSync(join(cwd, "rapt-private/dist/drills"), { recursive: true });
+    writeFileSync(join(cwd, "rapt-private/dist/drills/deletion.js"), `
+      const fs = require("node:fs");
+      const { op, ledger, vendor, vendorOrderId, generation, orderId } = JSON.parse(fs.readFileSync(0, "utf8"));
+      if (orderId !== "drill8-123-2" || generation !== 1 || process.env.PRODIGI_API_KEY || !process.env.PGHOST) process.exit(1);
+      if (op === "delete" && (vendor !== "prodigi" || vendorOrderId !== "fixture" || ledger.seq !== 1 || !ledger.headHash)) process.exit(1);
+      fs.appendFileSync("operations", op + " ");
+      const result = op === "prepare" ? {
+        artworkUrl: "https://example.invalid/print/test", artworkSha256: "a".repeat(64),
+        artworkExpiresAt: new Date(Date.now() + 172800000).toISOString(),
+      } : op === "begin" ? { generation: 2 } : op === "cleanup" ? {} : {
+        ticketId: "fixture", expectedCompletionDays: 30, objects_and_versions_absent: true,
+        receipt_provisional_while_vendor_outstanding: true,
+      };
+      console.log(JSON.stringify({ requests: { logA: op === "begin" ? 0 : 2, postgres: 3 }, result }));
+    `);
+    const { stdout, stderr } = await run({ ...postgres, GITHUB_ACTIONS: "true" }, "bridge");
+    expect(stderr).toBe("");
+    expect(readFileSync(join(cwd, "rapt-private/operations"), "utf8")).toBe("prepare begin delete cleanup ");
+    const { requests } = JSON.parse(stdout);
+    expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 6);
+    expect(requests.print).toBe(printCalls.length);
+    const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+    const result = providerEvidence(cwd, {
+      GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+      PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: readFileSync(join(cwd, "out"), "utf8").trim().slice(7),
+    }, () => {});
+    expect(result.accepted.map((name: string) => name.slice(6, 8))).toEqual(["01", "02", "03", "05", "06", "07", "08"]);
+    expect(result.issues).toHaveLength(3);
+    verifyCleanup();
+  }, 45_000);
 
   it("proves withdrawal and restoration with local Postgres", async () => {
     const { stdout } = await run(postgres);

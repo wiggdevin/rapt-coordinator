@@ -5,12 +5,12 @@ import { z } from "zod";
 // runner environment nor child diagnostics may cross the process boundary.
 const storage = ["RAPT_ENVIRONMENT", "RAPT_STORE_PREFIX", "CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"];
 const scripts = {
-  deletion: { provider: "print", settings: [...storage, "R2_BUCKET_MEDIA", "PRODIGI_API_KEY", "PRODIGI_BASE_URL"] },
-  edge: { provider: "edge", settings: [...storage, "R2_BUCKET_EDGE", "EDGE_MANIFEST_SIGNING_KEY"] },
+  deletion: { settings: [...storage, "R2_BUCKET_MEDIA", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER"] },
+  edge: { settings: [...storage, "R2_BUCKET_EDGE", "EDGE_MANIFEST_SIGNING_KEY"] },
 } as const;
 
-export async function privateDrill(task: keyof typeof scripts, input: object, counters: Partial<Record<"print" | "edge", number>>): Promise<unknown> {
-  const { provider, settings } = scripts[task];
+async function invoke(task: keyof typeof scripts, input: object): Promise<unknown> {
+  const { settings } = scripts[task];
   const env: NodeJS.ProcessEnv = {};
   for (const key of settings) {
     const value = process.env[key];
@@ -19,18 +19,36 @@ export async function privateDrill(task: keyof typeof scripts, input: object, co
   }
   if (env.RAPT_ENVIRONMENT !== "staging" || process.env.SUITE !== "all") throw new Error("Private drill disabled");
   try {
-    const stdout = await runChild(task, env, JSON.stringify(input));
-    const reply = z.object({
-      requests: z.number().int().positive().safe(),
-      result: z.record(z.unknown()),
-    }).strict().parse(JSON.parse(stdout));
-    const total = (counters[provider] ?? 0) + reply.requests;
-    if (!Number.isSafeInteger(total)) throw new Error();
-    counters[provider] = total;
-    return reply.result;
+    return JSON.parse(await runChild(task, env, JSON.stringify(input)));
   } catch {
     throw new Error("Private drill failed");
   }
+}
+
+// The worker owns both deltas. The print sandbox is contacted only by
+// the worker, so the deletion child receives no print credential.
+export async function callDeletion(input: {
+  op: "prepare" | "begin" | "delete" | "cleanup"; orderId: string; generation: number;
+}) {
+  if (input.generation !== 1) throw new Error("Private drill failed");
+  const count = z.number().int().nonnegative().safe();
+  const reply = await invoke("deletion", input);
+  const parsed = z.object({
+    requests: z.object({ logA: count, postgres: count }).strict(), result: z.record(z.unknown()),
+  }).strict().safeParse(reply);
+  if (!parsed.success) throw new Error("Private drill failed");
+  return reply;
+}
+
+export async function privateDrill(task: "edge", input: object, counters: { edge?: number }): Promise<unknown> {
+  const reply = z.object({
+    requests: z.number().int().positive().safe(), result: z.record(z.unknown()),
+  }).strict().safeParse(await invoke(task, input));
+  if (!reply.success) throw new Error("Private drill failed");
+  const total = (counters.edge ?? 0) + reply.data.requests;
+  if (!Number.isSafeInteger(total)) throw new Error("Private drill failed");
+  counters.edge = total;
+  return reply.data.result;
 }
 
 // The deadline covers the pipes as well as the direct process. A descendant

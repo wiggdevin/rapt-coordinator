@@ -11,7 +11,7 @@ const storage = [
 const vercel = ["VERCEL_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_PRODUCTION_PROJECT_ID"];
 const settings = [
   ...storage, ...vercel, "VERCEL_TEAM_ID", "EDGE_MANIFEST_SIGNING_KEY", "R2_BUCKET_EDGE", "R2_BUCKET_MEDIA",
-  "PRODIGI_API_KEY", "DATABASE_URL", "DATABASE_DIRECT_URL", "PRINT_CALLBACK_TOKEN_SECRET", "PRINT_CALLBACK_BASE_URL",
+  "PRINT_ASSET_ALLOWED_HOSTS", "PRODIGI_API_KEY", "DATABASE_URL", "DATABASE_DIRECT_URL", "PRINT_CALLBACK_TOKEN_SECRET", "PRINT_CALLBACK_BASE_URL",
 ];
 
 function reject(name) {
@@ -112,9 +112,15 @@ try {
     case "preflight": preflight(); break;
     case "scan-providers": scan(env.SUITE === "all"); break;
     case "preflight-providers":
-      for (const name of [...vercel, "VERCEL_TEAM_ID"]) if (!env[name]?.trim()) reject(name);
+      for (const name of [...vercel, "VERCEL_TEAM_ID", "PRODIGI_API_KEY", "PRINT_ASSET_ALLOWED_HOSTS", "R2_BUCKET_MEDIA"]) if (!env[name]?.trim()) reject(name);
       if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PROJECT_ID)) reject("VERCEL_PROJECT_ID");
       if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PRODUCTION_PROJECT_ID)) reject("VERCEL_PRODUCTION_PROJECT_ID");
+      if (env.R2_BUCKET_MEDIA === env.R2_BUCKET_WAL) reject("R2_BUCKET_MEDIA");
+      if (env.PRINT_ASSET_ALLOWED_HOSTS?.trim() && env.PRINT_ASSET_ALLOWED_HOSTS.split(",").some(entry => {
+        const rule = entry.trim();
+        return !/^[a-z0-9.-]+\/[a-zA-Z0-9._~/-]+$/.test(rule) || /(?:^|\/)\.{1,2}(?:\/|$)/.test(rule) ||
+          !rule.slice(rule.indexOf("/") + 1).replaceAll("/", "");
+      })) reject("PRINT_ASSET_ALLOWED_HOSTS");
       preflight();
       break;
     case "scan": scan(); break;

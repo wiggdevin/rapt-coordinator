@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("678bd08447fa615543b62e3f037988b125f8400b6509b114900965f1e6dad8ec");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("eed3a6f8352aa247dd131a64f28c340ea4b94b45850234aabdfd6dcd742e7364");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -95,11 +95,11 @@ it.each([
   expect(() => checkConfiguration(names, pkg, workflow.replace(original, changed))).toThrow();
 });
 
-it("confines four shell secrets to the guarded provider step", () => {
+it("confines shell, media and print settings to the guarded provider step", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
   const secrets = Object.keys(storage);
-  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(22);
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(25);
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
@@ -112,6 +112,10 @@ it("confines four shell secrets to the guarded provider step", () => {
   const provider = workflow.split("id: providers")[1]!.split("id: live")[0]!;
   for (const key of [...secrets, "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
     expect(provider).toContain(key + ": ${{ secrets." + key + " }}");
+  }
+  for (const key of ["PRINT_ASSET_ALLOWED_HOSTS", "PRODIGI_API_KEY", "R2_BUCKET_MEDIA"]) {
+    expect(provider).toContain(key + ": ${{ secrets." + key + " }}");
+    expect(workflow.replace(provider, "")).not.toContain(key);
   }
   expect(provider).toContain("node docs/ops/staging-guard.mjs scan-providers");
   expect(workflow.split("id: scan")[1]).toContain("env: *storage");
@@ -313,4 +317,25 @@ it("screens raw provider proofs before the uncredentialed gate reads them", () =
   const env = { SUITE: "all", VERCEL_TEAM_ID: "team_synthetic" };
   writeFileSync(join(dir, "drill-01-vercel-settlement.json"), JSON.stringify(env));
   expect(run("scan-providers", env, false)).toBe("VERCEL_TEAM_ID");
+});
+
+it("requires sandbox settings and scans them before provider proofs leave the step", () => {
+  const env = {
+    ...live, SUITE: "all", VERCEL_TEAM_ID: "team_fixture", VERCEL_PROJECT_ID: "prj_fixture",
+    VERCEL_TOKEN: "synthetic-vercel", VERCEL_PRODUCTION_PROJECT_ID: "prj_other",
+    PRINT_ASSET_ALLOWED_HOSTS: "example.invalid/print/", PRODIGI_API_KEY: "sandbox-fixture",
+    R2_BUCKET_MEDIA: "media-staging-abcdef",
+  };
+  run("preflight-providers", env, true);
+  const dir = join(cwd, "provider-proofs");
+  mkdirSync(dir);
+  for (const key of ["PRINT_ASSET_ALLOWED_HOSTS", "PRODIGI_API_KEY", "R2_BUCKET_MEDIA"] as const) {
+    expect(run("preflight-providers", { ...env, [key]: "" }, false)).toBe(key);
+    writeFileSync(join(dir, "drill-08-proof.json"), JSON.stringify({ value: env[key] }));
+    expect(run("scan-providers", env, false)).toBe(key);
+  }
+  for (const rule of ["example.invalid", "example.invalid/", "*.invalid/print", "example.invalid/../"]) {
+    expect(run("preflight-providers", { ...env, PRINT_ASSET_ALLOWED_HOSTS: rule }, false)).toBe("PRINT_ASSET_ALLOWED_HOSTS");
+  }
+  run("preflight-providers", { ...env, R2_BUCKET_MEDIA: env.R2_BUCKET_WAL }, false);
 });
