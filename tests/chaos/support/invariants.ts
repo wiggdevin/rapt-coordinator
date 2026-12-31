@@ -18,13 +18,24 @@ export async function readLog(store: AuditableStore): Promise<LogAEntry[]> {
   return Promise.all(keys.map(async (k) => LogAEntrySchema.parse(JSON.parse((await store.peek(k))!.body))));
 }
 
+/** The decision inside a stored decision object, next to its epoch and signature. */
+export function decisionRecord(body: string): DecisionMutex {
+  return DecisionMutexSchema.parse((JSON.parse(body) as { record?: unknown }).record);
+}
+
+/** The same object with its decision edited and the signature left as it was: a forgery. */
+export function editDecision(body: string, patch: Partial<DecisionMutex>): string {
+  const stored = JSON.parse(body) as { record: DecisionMutex };
+  return canonicalJson({ ...stored, record: { ...stored.record, ...patch } });
+}
+
 export async function readDecisions(
   store: AuditableStore,
 ): Promise<Map<string, { record: DecisionMutex; hash: string }>> {
   const out = new Map<string, { record: DecisionMutex; hash: string }>();
   for (const k of await store.keys("decisions/")) {
     const body = (await store.peek(k))!.body;
-    const record = DecisionMutexSchema.parse(JSON.parse(body));
+    const record = decisionRecord(body);
     out.set(record.op_id, { record, hash: sha256Hex(body) });
   }
   return out;

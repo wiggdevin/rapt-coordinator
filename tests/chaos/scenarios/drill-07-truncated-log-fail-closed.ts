@@ -11,6 +11,7 @@
  * side still holds: a Log A tail AHEAD of the witness reconstructs, restricts from it apply and
  * unwitnessed COMMITs grant nothing.
  */
+import { DecisionProof } from "../../../src/ledger/decision.js";
 import { describe, expect, it } from "vitest";
 import type { LogAEntry } from "../../../src/contract/jan-v1-contract.js";
 import {
@@ -32,6 +33,8 @@ import {
   drillEvidence,
   unresolved,
   resolvePlay,
+  decisionRecord,
+  editDecision,
 } from "../support/index.js";
 import type { CardScan, ChaosWorld, PlayReason, DrillStore, DrillWitness, StoreFactory } from "../support/index.js";
 
@@ -63,13 +66,33 @@ export function defineDrill07(stores: StoreFactory): void {
     for (const e of decided) {
       const raw = (await store.peek(decisionKey(e.op_id)))!.body;
       expect(e.decision_hash, `${e.kind} ${e.op_id} decision_hash`).toBe(sha256Hex(raw));
-      expect(JSON.parse(raw)).toMatchObject({ op_id: e.op_id, decision: e.kind });
+      expect(decisionRecord(raw)).toMatchObject({ op_id: e.op_id, decision: e.kind });
       const proposal = entries.find((p) => p.kind === "PROPOSE" && p.op_id === e.op_id);
       if (proposal) expect(e.ref_seq).toBe(proposal.seq);
     }
   }
 
   // ---- Local helpers (not in the shared support layer) ----
+
+  /**
+   * A correctly signed decision that the ledger itself would refuse to write: what a
+   * compromised signer could store. Returns its hash. These ledgers use the process-local key.
+   */
+  async function forgeDecision(
+    host: Host,
+    opId: string,
+    decision: "COMMIT" | "ABORT",
+    ref: { ref_seq?: number; ref_intent_id?: string },
+  ): Promise<string> {
+    const proposalHash = ref.ref_seq ? (await readLog(host.logA))[ref.ref_seq - 1]!.entry_hash : undefined;
+    const body = new DecisionProof().seal({
+      record: { op_id: opId, decision, ...ref, decided_at: "2027-02-01T00:00:00.000Z" },
+      epoch: 1,
+      proposalHash,
+    });
+    await host.logA.putIfAbsent(decisionKey(opId), body);
+    return sha256Hex(body);
+  }
 
   /** Log A object key for a sequence number (mirrors the private key layout in wal.ts). */
   function logKey(seq: number): string {
@@ -533,9 +556,9 @@ export function defineDrill07(stores: StoreFactory): void {
         await expectFailClosed(deleted.ledger, /Atomic decision mutex mismatch/);
 
         const tampered = await fork(w);
-        const body = JSON.parse((await tampered.logA.peek(decisionKey(opId)))!.body) as Record<string, unknown>;
+        const body = (await tampered.logA.peek(decisionKey(opId)))!.body;
         // Same decision, different bytes: the sequenced decision_hash no longer matches.
-        await tampered.logA.tamper(decisionKey(opId), canonicalJson({ ...body, decided_at: "2027-02-01T00:00:00.000Z" }));
+        await tampered.logA.tamper(decisionKey(opId), editDecision(body, { decided_at: "2027-02-01T00:00:00.000Z" }));
         await expectFailClosed(tampered.ledger, /Atomic decision mutex mismatch/);
         count("decision_mutex_cases_checked", 2);
       }
@@ -546,11 +569,11 @@ export function defineDrill07(stores: StoreFactory): void {
       const host = await fork(w);
       const prop = await proposalOf(host.logA, "op-pub-a");
       await host.logA.destroy(decisionKey("op-pub-a"));
-      // With the mutex gone the If-None-Match guard no longer protects the op.
+      // With the mutex gone, the sequenced COMMIT alone still refuses a second decision.
       await expect(host.ledger.abortGrant({ epoch: 1, op_id: "op-pub-a", ref_seq: prop.seq })).rejects.toThrow(
-        "Conflicting operation retry",
+        "Already committed",
       );
-      // The sequenced COMMIT now disagrees with the mutex; no second decision was sequenced.
+      // The sequenced COMMIT has no mutex; no second decision was sequenced.
       await expectFailClosed(host.ledger, /Atomic decision mutex mismatch for op-pub-a/);
       expect((await auditLedger(host.logA, await host.witness.peekHead())).duplicateDecisions).toEqual([]);
     });
@@ -558,9 +581,9 @@ export function defineDrill07(stores: StoreFactory): void {
     it("forged decision flipping a sequenced ABORT to COMMIT", async () => {
       const w = await buildBase();
       const host = await fork(w);
-      const original = JSON.parse((await host.logA.peek(decisionKey("op-re-b")))!.body) as Record<string, unknown>;
-      expect(original.decision).toBe("ABORT");
-      await host.logA.tamper(decisionKey("op-re-b"), canonicalJson({ ...original, decision: "COMMIT" }));
+      const original = (await host.logA.peek(decisionKey("op-re-b")))!.body;
+      expect(decisionRecord(original).decision).toBe("ABORT");
+      await host.logA.tamper(decisionKey("op-re-b"), editDecision(original, { decision: "COMMIT" }));
       await expectFailClosed(host.ledger, /Atomic decision mutex mismatch for op-re-b/);
 
       const commitsBefore = (await auditLedger(host.logA, await host.witness.peekHead())).commits;
@@ -579,8 +602,8 @@ export function defineDrill07(stores: StoreFactory): void {
     it("forged decision flipping a sequenced COMMIT to ABORT also fails closed (no silent state change)", async () => {
       const w = await buildBase();
       const host = await fork(w);
-      const original = JSON.parse((await host.logA.peek(decisionKey("op-pub-a")))!.body) as Record<string, unknown>;
-      await host.logA.tamper(decisionKey("op-pub-a"), canonicalJson({ ...original, decision: "ABORT" }));
+      const original = (await host.logA.peek(decisionKey("op-pub-a")))!.body;
+      await host.logA.tamper(decisionKey("op-pub-a"), editDecision(original, { decision: "ABORT" }));
       await expectFailClosed(host.ledger, /Atomic decision mutex mismatch for op-pub-a/);
     });
 
@@ -615,16 +638,16 @@ export function defineDrill07(stores: StoreFactory): void {
       const w = await buildBase();
 
       const host = await fork(w);
-      const ghost = await host.ledger.writeAtomicDecision({ op_id: "op-ghost", decision: "COMMIT", ref_seq: 1 });
-      await appendRaw(host.logA, { epoch: 1, kind: "COMMIT", op_id: "op-ghost", ref_seq: 1, decision_hash: ghost.hash });
-      await expectFailClosed(host.ledger, /COMMIT op-ghost invalid proposal association/);
+      const ghost = await forgeDecision(host, "op-ghost", "COMMIT", { ref_seq: 1 });
+      await appendRaw(host.logA, { epoch: 1, kind: "COMMIT", op_id: "op-ghost", ref_seq: 1, decision_hash: ghost });
+      await expectFailClosed(host.ledger, /Atomic decision mutex mismatch for op-ghost/);
 
       const host2 = await fork(w);
       const pending = await proposalOf(host2.logA, "op-pending-c");
-      const dec = await host2.ledger.writeAtomicDecision({ op_id: "op-pending-c", decision: "COMMIT", ref_seq: 1 });
-      await appendRaw(host2.logA, { epoch: 1, kind: "COMMIT", op_id: "op-pending-c", ref_seq: 1, decision_hash: dec.hash });
+      const dec = await forgeDecision(host2, "op-pending-c", "COMMIT", { ref_seq: 1 });
+      await appendRaw(host2.logA, { epoch: 1, kind: "COMMIT", op_id: "op-pending-c", ref_seq: 1, decision_hash: dec });
       expect(pending.seq).not.toBe(1);
-      await expectFailClosed(host2.ledger, /COMMIT op-pending-c invalid proposal association/);
+      await expectFailClosed(host2.ledger, /Atomic decision mutex mismatch for op-pending-c/);
     });
 
     // The entry and its decision_hash are right; only what the mutex itself points at is wrong.
@@ -639,8 +662,8 @@ export function defineDrill07(stores: StoreFactory): void {
         const ref = intent ? { ref_intent_id: "intent-a" } : { ref_seq: (await proposalOf(host.logA, opId)).seq };
         const wrong = intent ? { ref_intent_id: "intent-b" } : { ref_seq: 1 };
         expect(ref).not.toEqual(wrong);
-        const mutex = await host.ledger.writeAtomicDecision({ op_id: opId, decision: kind, ...wrong });
-        const forged = await appendRaw(host.logA, { epoch: 1, kind, op_id: opId, ...ref, decision_hash: mutex.hash });
+        const mutex = await forgeDecision(host, opId, kind, wrong);
+        const forged = await appendRaw(host.logA, { epoch: 1, kind, op_id: opId, ...ref, decision_hash: mutex });
         await forceWitnessTo(host.witness, forged);
         await expectFailClosed(host.ledger, /Atomic decision mutex mismatch/);
         expect((await auditLedger(host.logA, await host.witness.peekHead())).mutexMismatches).toEqual([opId]);
@@ -751,8 +774,8 @@ export function defineDrill07(stores: StoreFactory): void {
     async function hashlessCommit(): Promise<Host> {
       const host = await fork(await buildBase());
       const commit = (await readLog(host.logA)).find((e) => e.kind === "COMMIT" && e.op_id === "op-pub-a")!;
-      const mutex = JSON.parse((await host.logA.peek(decisionKey("op-pub-a")))!.body) as Record<string, unknown>;
-      await host.logA.tamper(decisionKey("op-pub-a"), canonicalJson({ ...mutex, decided_at: "2027-02-01T00:00:00.000Z" }));
+      const mutex = (await host.logA.peek(decisionKey("op-pub-a")))!.body;
+      await host.logA.tamper(decisionKey("op-pub-a"), editDecision(mutex, { decided_at: "2027-02-01T00:00:00.000Z" }));
       const head = await relinkFrom(host.logA, commit.seq, (e) =>
         e.seq === commit.seq ? { ...e, decision_hash: undefined } : e,
       );

@@ -41,6 +41,7 @@ import {
   resolvePlay,
   seededRandom,
   stateDigest,
+  decisionRecord,
 } from "../support/index.js";
 import type { DrillStore, DrillWitness, StoreFactory } from "../support/index.js";
 import { InMemoryObjectStore, InMemoryWitnessStore, type CheckpointKeys } from "../../../src/ledger/wal.js";
@@ -93,7 +94,7 @@ export function defineDrill05(stores: StoreFactory): void {
     for (const e of decided) {
       const raw = (await store.peek(decisionKey(e.op_id)))!.body;
       expect(e.decision_hash, `${e.kind} ${e.op_id} decision_hash`).toBe(sha256Hex(raw));
-      expect(JSON.parse(raw)).toMatchObject({ op_id: e.op_id, decision: e.kind });
+      expect(decisionRecord(raw)).toMatchObject({ op_id: e.op_id, decision: e.kind });
       const proposal = entries.find((p) => p.kind === "PROPOSE" && p.op_id === e.op_id);
       if (proposal) expect(e.ref_seq).toBe(proposal.seq);
     }

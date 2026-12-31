@@ -51,6 +51,7 @@ import {
   seededRandom,
   stateDigest,
   unresolved,
+  decisionRecord,
 } from "../support/index.js";
 import { keepCapabilities, peekHeldLease } from "../support/stores.js";
 
@@ -315,7 +316,7 @@ export function defineDrill03(stores: StoreFactory): void {
     const no = (reason: string) => ({ ok: false, reason });
     const mutex = await world.logA.peek(decisionKey(OP));
     if (!mutex) return no("no decision mutex");
-    if ((JSON.parse(mutex.body) as { decision?: string }).decision !== "COMMIT") return no("decision is not COMMIT");
+    if (decisionRecord(mutex.body).decision !== "COMMIT") return no("decision is not COMMIT");
     const log = await readLog(world.logA);
     const commits = log.filter((e) => e.kind === "COMMIT" && e.op_id === OP);
     if (commits.length !== 1) return no(`${commits.length} sequenced COMMIT entries`);

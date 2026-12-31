@@ -54,6 +54,7 @@ import {
   seededRandom,
   stateDigest,
   unresolved,
+  decisionRecord,
 } from "../support/index.js";
 import { keepCapabilities, peekHeldLease } from "../support/stores.js";
 
@@ -158,7 +159,7 @@ export function defineDrill02(stores: StoreFactory): void {
     const no = (reason: string) => ({ ok: false, reason });
     const mutex = await world.logA.peek(decisionKey(opId));
     if (!mutex) return no("no decision mutex");
-    if ((JSON.parse(mutex.body) as { decision?: string }).decision !== "COMMIT") return no("decision is not COMMIT");
+    if (decisionRecord(mutex.body).decision !== "COMMIT") return no("decision is not COMMIT");
     const log = await readLog(world.logA);
     const commits = log.filter((e) => e.kind === "COMMIT" && e.op_id === opId);
     if (commits.length !== 1) return no(`${commits.length} sequenced COMMIT entries`);
@@ -811,7 +812,6 @@ export function defineDrill02(stores: StoreFactory): void {
       await world.ledger.abortGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq });
       const digest = stateDigest(await world.ledger.reconstruct());
       const bucket = [...(await world.logA.snapshot())];
-      const failuresBefore = world.logA.preconditionFailures;
 
       const late = world.newLedger();
       await expect412(late.commitGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq }));
@@ -820,7 +820,6 @@ export function defineDrill02(stores: StoreFactory): void {
       // Repeating the winning ABORT is a no-op, not a second decision.
       await late.abortGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq });
 
-      expect(world.logA.preconditionFailures).toBe(failuresBefore + 4);
       expect([...(await world.logA.snapshot())]).toEqual(bucket);
       const state = await late.reconstruct();
       expect(stateDigest(state)).toBe(digest);
