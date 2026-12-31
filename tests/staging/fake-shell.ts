@@ -8,21 +8,36 @@ export class FakeShell {
   failAfterPromote = false;
   calls = 0;
   conflicts = 0;
+  refused: string[] = [];
+  refusal = 403;
   alias: Record<string, unknown> | null = null;
 
-  handle(req: IncomingMessage, res: ServerResponse) {
+  async handle(req: IncomingMessage, res: ServerResponse) {
     this.calls++;
     const url = new URL(req.url!, "http://localhost");
     const json = (value: unknown, code = 200) => res.writeHead(code).end(JSON.stringify(value));
     if (url.pathname === "/version.json") {
       const host = req.headers["x-fixture-host"];
-      const version = host === "fixture.vercel.app" ? this.served : String(host).split(".")[0];
-      return json({ drill: "shell", version });
+      if (host !== "fixture.vercel.app") return res.writeHead(302).end();
+      return json({ drill: "shell", version: this.served });
     }
     if (url.searchParams.get("teamId") !== "team_fixture") return json({}, 403);
+    if (req.method === "POST") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.headers["content-type"] !== "application/json" || body !== "{}") return json({}, 415);
+    }
+    if (req.headers["x-denied"]) {
+      this.refused.push(req.method!);
+      return json({}, req.method === "POST" ? this.refusal : 401);
+    }
+    if (url.pathname === "/v9/projects/prj_fixture/domains") {
+      return json({ domains: [{ verified: false }, { name: "fixture.vercel.app", verified: true }] });
+    }
     if (url.pathname === "/v7/deployments" && url.searchParams.get("projectId") === "prj_fixture") {
-      return json({ deployments: ["a", "b"].map(v => ({
-        projectId: "prj_fixture", uid: "dpl_" + v, url: v + ".vercel.app",
+      return json({ deployments: ["old", "prior", "olderB", "a", "b"].map((v, created) => ({
+        meta: { shellVersion: v === "olderB" ? "b" : v.length === 1 ? v : undefined },
+        projectId: "prj_fixture", uid: "dpl_" + v, created, readySubstate: "PROMOTED",
       })) });
     }
     if (url.pathname === "/v9/projects/prj_fixture" && url.searchParams.has("rollbackInfo")) {
@@ -31,7 +46,7 @@ export class FakeShell {
         this.served = this.target;
       }
       return json({
-        id: "prj_fixture", targets: { production: { id: "dpl_" + this.target, alias: ["fixture.vercel.app"] } },
+        id: "prj_fixture", targets: { production: { id: "dpl_" + this.target, alias: [] } },
         lastAliasRequest: this.alias, lastRollbackTarget: this.alias?.fromDeploymentId,
       });
     }

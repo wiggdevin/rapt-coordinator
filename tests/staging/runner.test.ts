@@ -95,6 +95,7 @@ it.each(["providers", "all"])("recovers after process exit and verifies both sto
   const { stdout, stderr } = await run({ SUITE });
   expect(stderr).toBe("");
   const { requests, removed } = JSON.parse(stdout);
+  expect(shell.refused).toEqual(["GET", "POST"]);
   expect(shell.conflicts).toBe(5);
   expect(shell.served).toBe("a");
   expect(requests.vercel).toBe(shell.calls);
@@ -114,7 +115,7 @@ it.each(["providers", "all"])("recovers after process exit and verifies both sto
   const proofs = [];
   for (const name of files) {
     const body = readFileSync(join(dir, name), "utf8");
-    expect(body).not.toMatch(/fixture|dpl_|vercel\.app|synthetic|staging|invalid|drills\//);
+    expect(body).not.toMatch(/fixture|dpl_|vercel\.app|synthetic|staging|\.invalid|drills\//);
     const proof = JSON.parse(body);
     proofs.push(proof);
     expect(proof).toMatchObject({ run_id: "123", attempt: "2", commit_sha: "a".repeat(40) });
@@ -142,6 +143,14 @@ it.each(["providers", "all"])("recovers after process exit and verifies both sto
   }
   console.info("Fake S3 counts", { requests, removed });
 }, 30_000);
+
+it("requires a refusal and never retries a denial probe on conflict", async () => {
+  shell.refusal = 409;
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(shell.refused).toEqual(["GET", "POST"]);
+  expect(shell.served).toBe("a");
+  verifyCleanup();
+});
 
 it("restores a even if the response after moving the target to b fails", async () => {
   shell.failAfterPromote = true;

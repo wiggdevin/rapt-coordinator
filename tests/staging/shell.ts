@@ -14,19 +14,20 @@ type Version = "a" | "b";
 // Only the API origin receives authorization. Never follow a redirect or
 // include provider responses in diagnostics. Reserve time for restoration.
 let restoring = false;
-async function request(url: URL, method = "GET", authorized = false) {
+async function request(url: URL, method = "GET", auth?: string) {
   const remaining = started + (restoring ? 360_000 : 180_000) - Date.now();
   assert(remaining > 0 && requests.vercel < (restoring ? 500 : 250));
   requests.vercel++;
   return fetch(new Request(url, {
     method, redirect: "error", signal: AbortSignal.timeout(Math.min(remaining, 8000)),
-    headers: authorized ? { Authorization: "Bearer " + token } : {},
+    headers: auth ? { Authorization: "Bearer " + auth, "Content-Type": "application/json" } : {},
+    body: method === "POST" ? "{}" : undefined,
   }));
 }
-function api(path: string, method = "GET") {
+function api(path: string, method = "GET", auth = token) {
   const url = new URL("https://api.vercel.com" + path);
   url.searchParams.set("teamId", team);
-  return request(url, method, true);
+  return request(url, method, auth);
 }
 async function read(path: string) {
   const response = await api(path);
@@ -49,21 +50,25 @@ export async function settlement() {
     const target = value.targets.production;
     const alias = value.lastAliasRequest;
     return {
-      productionDeploymentId: target.id as string, aliases: target.alias as string[],
+      productionDeploymentId: target.id as string,
       lastAliasRequest: alias ? VercelAliasRequestSchema.parse({ ...alias, requestedAt: Number(alias.requestedAt) }) : null,
     };
   };
-  const { deployments } = await read("/v7/deployments?state=READY&projectId=" + project);
-  assert.equal(deployments.length, 2);
+  const { deployments } = await read("/v7/deployments?state=READY&target=production&limit=100&projectId=" + project);
   const ids = new Map<Version, string>();
-  for (const deployment of deployments) {
+  for (const deployment of deployments.sort((x: { created: number }, y: { created: number }) => y.created - x.created)) {
+    const label = deployment.meta?.shellVersion;
+    if ((label !== "a" && label !== "b") || ids.has(label)) continue;
     assert.equal(deployment.projectId, project);
+    assert(Number.isSafeInteger(deployment.created));
     assert.match(deployment.uid, /^dpl_[a-zA-Z0-9]+$/);
-    ids.set(await version(deployment.url), deployment.uid);
+    ids.set(label, deployment.uid);
   }
   assert.equal(new Set(ids.values()).size, 2);
-  const address = (await info()).aliases.filter(host => /^[a-z0-9-]+\.vercel\.app$/.test(host))
-    .sort((a, b) => a.length - b.length)[0]!;
+  const { domains } = await read("/v9/projects/" + project + "/domains");
+  const verified = domains.filter((domain: { verified: boolean }) => domain.verified === true);
+  assert.equal(verified.length, 1);
+  const address = verified[0].name;
   async function live() {
     for (let poll = 0; poll < 15; poll++) {
       const state = await info();
@@ -77,14 +82,20 @@ export async function settlement() {
     throw new Error("Alias still unsettled");
   }
 
+  const invalid = "invalid-drill-token";
+  const denied = new Error("Promotion refused");
   let conflicts = 0;
   const provider: VercelApiClient = {
     getSettlementInfo: info,
-    async promote(id, target) {
+    async promote(id, target, auth) {
       assert.equal(id, project);
-      const res = await api("/v10/projects/" + project + "/promote/" + target, "POST");
+      const res = await api("/v10/projects/" + project + "/promote/" + target, "POST", auth);
       if (res.status === 409) conflicts++;
       await res.body?.cancel();
+      if (auth === invalid) {
+        assert([401, 403].includes(res.status));
+        throw denied;
+      }
       return { status: res.status };
     },
     async rollback() { throw new Error("Unexpected rollback"); },
@@ -92,7 +103,7 @@ export async function settlement() {
 
   // Each independent publication uses a disposable primary and a real
   // ledger. A frozen lease must never be released to make cleanup succeed.
-  async function publish(target: Version, operation: string, conflict = false) {
+  async function publish(target: Version, operation: string) {
     const prefix = shell + "/" + operation;
     const { ledger, logA } = open(prefix);
     const coordinator = new SerializedShellCoordinator(project, provider, logA, ledger);
@@ -101,7 +112,8 @@ export async function settlement() {
     let activated = false;
     let initial = true;
     const result = coordinator.executeForwardPublication({
-      holderId: "runner", tokenId: "staging", token, opId: operation, intentId: operation,
+      holderId: "runner", tokenId: "staging", token: operation === "denial" ? invalid : token,
+      opId: operation, intentId: operation,
       minShellVersion: "1.0.0", publicationRev: 1, pollIntervalMs: 750,
       approval: {
         approval_id: operation, edition_id: "shell", release_epoch: 1, git_sha: process.env.GITHUB_SHA!,
@@ -121,7 +133,12 @@ export async function settlement() {
         async revertEditionPointersBeforeShellRollback() { assert.fail(); },
       },
     });
-    if (conflict) {
+    if (operation === "denial") {
+      await assert.rejects(result, error => error === denied);
+      assert.equal(await live(), "a");
+      return;
+    }
+    if (operation === "conflict") {
       await assert.rejects(result, SettlementFreezeError);
       assert.equal(conflicts, 5);
       assert.equal(await live(), target);
@@ -142,8 +159,13 @@ export async function settlement() {
 
   try {
     if (await live() === "b") await publish("a", "normalize");
+    const readBack = await api("/v9/projects/" + project + "?rollbackInfo=true", "GET", invalid);
+    await readBack.body?.cancel();
+    assert([401, 403].includes(readBack.status));
+    // Take a valid baseline and lease, then pass the invalid token to the coordinator's POST.
+    await publish("b", "denial");
     await publish("b", "forward");
-    await publish("b", "conflict", true);
+    await publish("b", "conflict");
   } finally {
     restoring = true;
     // Even a lost POST response can leave B live. Observe settlement before
@@ -159,5 +181,5 @@ export async function settlement() {
       }
     }
   }
-  return { alias_settled: true, conflict_frozen: true };
+  return { alias_settled: true, conflict_frozen: true, invalid_token_refused: true };
 }

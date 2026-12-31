@@ -62,8 +62,9 @@ the required behavior. These two suites still use simulated providers.
   `VERCEL_TEAM_ID` and `VERCEL_PRODUCTION_PROJECT_ID` from staging secrets.
   The step guards the IDs and scans its own proofs before upload. Use a token
   limited to the disposable project. The production ID must be different.
-  The drill discovers two ready deployments through the API. Their public
-  version endpoints must identify shell versions a and b. The coordinator
+  Select the newest ready production deployment per `meta.shellVersion`
+  label a and b. Read `/version.json` only on the project's single verified
+  public domain. The drill checks invalid-token refusal before the coordinator
   publishes b, verifies the live address, freezes on repeated conflicts and
   publishes a again. After an interrupted job check that a is serving. A
   subsequent run also restores a before proceeding if b is still live.
