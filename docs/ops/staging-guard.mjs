@@ -26,14 +26,14 @@ function reject(name) {
 }
 
 function preflight() {
-  if (!["live", "all", "providers", "chaos", "load"].includes(env.SUITE)) return reject("SUITE");
-  const live = ["live", "all", "providers"].includes(env.SUITE);
+  if (!["live", "all", "chaos", "load"].includes(env.SUITE)) return reject("SUITE");
+  const live = env.SUITE === "live" || env.SUITE === "all";
   const required = new Set(live ? storage : []);
   if (live && env.RAPT_ENVIRONMENT !== "staging") reject("RAPT_ENVIRONMENT");
   // Missing or reused settings must fail before an isolation run. This
   // establishes distinct inputs only. Authentication must be observed separately.
   if (process.argv[2] === "preflight-agent" || agentSettings.some(key => env[key] !== undefined)) {
-    if (!["all", "providers"].includes(env.SUITE)) reject("SUITE");
+    if (env.SUITE !== "all") reject("SUITE");
     for (const name of [...agentSettings, ...pairedSettings, ...vercel,
       "VERCEL_TEAM_ID", "R2_BUCKET_EDGE", "PRODIGI_SANDBOX_ORDER_ID"]) required.add(name);
     for (const name of pairedSettings) {

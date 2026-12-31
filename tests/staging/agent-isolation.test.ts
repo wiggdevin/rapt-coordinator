@@ -29,7 +29,7 @@ afterEach(() => rmSync(temp, { recursive: true, force: true }));
 
 function check(action: string, overrides: Record<string, string | undefined> = {}) {
   return spawnSync(process.execPath, [guard, action], {
-    encoding: "utf8", env: { RUNNER_TEMP: temp, SUITE: "providers", RAPT_ENVIRONMENT: "staging", ...settings, ...overrides },
+    encoding: "utf8", env: { RUNNER_TEMP: temp, SUITE: "all", RAPT_ENVIRONMENT: "staging", ...settings, ...overrides },
   });
 }
 

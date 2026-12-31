@@ -62,7 +62,7 @@ async function run(overrides = {}) {
     WAL_CHECKPOINT_LEDGER_ID: "synthetic",
     WAL_CHECKPOINT_PRIVATE_KEY_PEM: keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
     WAL_CHECKPOINT_PUBLIC_KEY_PEM: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
-    SUITE: "providers", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+    SUITE: "all", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
     GITHUB_REF: "refs/heads/main", RUNNER_TEMP: cwd, GITHUB_OUTPUT: join(cwd, "out"),
     FAKE_PORT: String((server.address() as AddressInfo).port), ...overrides,
   };
@@ -83,8 +83,8 @@ function verifyCleanup() {
   }
 }
 
-it.each(["providers", "all"])("recovers after process exit and verifies both stores for %s", async SUITE => {
-  const { stdout, stderr } = await run({ SUITE });
+it("recovers after process exit and submits the three proofs to the gate", async () => {
+  const { stdout, stderr } = await run();
   expect(stderr).toBe("");
   const { requests, removed } = JSON.parse(stdout);
   expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length);
@@ -97,7 +97,7 @@ it.each(["providers", "all"])("recovers after process exit and verifies both sto
   expect(writes.filter(r => r.key.includes("/log/seq-"))).toHaveLength(5);
   expect(fake.requests.filter(r => r.method === "PUT" && /drill-06.*witness\/0+3.json/.test(r.key))).toHaveLength(2);
   verifyCleanup();
-  const dir = join(cwd, SUITE === "providers" ? "results" : "provider-proofs");
+  const dir = join(cwd, "provider-proofs");
   const files = readdirSync(dir).filter(name => name.startsWith("drill-")).sort();
   expect(files.map(name => name.slice(6, 8))).toEqual(["02", "06", "07"]);
   const proofs = [];
@@ -111,25 +111,16 @@ it.each(["providers", "all"])("recovers after process exit and verifies both sto
     expect(proof.requests.witnessB).toBeGreaterThan(0);
     expect(Object.values(proof.checks).every(value => value === true)).toBe(true);
   }
-  if (SUITE === "providers") {
-    execFileSync(process.execPath, ["docs/ops/staging-guard.mjs", "scan"], {
-      env: { RUNNER_TEMP: cwd, R2_BUCKET_WAL: "log-staging-abcdef", WITNESS_B_BUCKET: "history-staging-abcdef" },
-    });
-    expect(JSON.parse(readFileSync(join(dir, "summary.json"), "utf8"))).toMatchObject({ success: true, deployment_gate: false });
-  }
   const digest = createHash("sha256").update(JSON.stringify(proofs)).digest("hex");
   expect(readFileSync(join(cwd, "out"), "utf8")).toBe("digest=" + digest + "\n");
-  if (SUITE === "all") {
-    const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
-    const result = providerEvidence(cwd, {
-      GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
-      PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: digest,
-    }, () => {});
-    expect(result.accepted).toEqual(proofs.map(proof => proof.drill));
-    expect(result.issues).toHaveLength(10 - proofs.length);
-    for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
-  }
-  console.info("Fake S3 counts", { requests, removed });
+  const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+  const result = providerEvidence(cwd, {
+    GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+    PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: digest,
+  }, () => {});
+  expect(result.accepted).toEqual(proofs.map(proof => proof.drill));
+  expect(result.issues).toHaveLength(10 - proofs.length);
+  for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
 }, 30_000);
 
 it("cleans the entire provider prefix on drill failure", async () => {
@@ -137,15 +128,16 @@ it("cleans the entire provider prefix on drill failure", async () => {
   await expect(run()).rejects.toMatchObject({ code: 1 });
   expect(fake.requests.some(req => req.witness && req.method === "DELETE")).toBe(true);
   verifyCleanup();
-  expect(readdirSync(join(cwd, "results"))).toEqual(["summary.json"]);
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
 });
 it("refuses proof when cleanup cannot remove versions", async () => {
   fail = "cleanup";
   await expect(run()).rejects.toMatchObject({ code: 1 });
   expect(fake.versions.length).toBeGreaterThan(1);
-  expect(readdirSync(join(cwd, "results"))).toEqual(["summary.json"]);
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
 });
 it.each([
+  { WITNESS_B_BUCKET: "" }, { SUITE: "chaos" },
   { RAPT_ENVIRONMENT: "production" }, { RAPT_STORE_PREFIX: "drills/123-1/" },
   { R2_BUCKET_WAL: "log-staging" }, { RAPT_LIVE_STAGING: "" },
 ])("refuses unsafe settings before making any requests", async settings => {
