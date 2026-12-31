@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -45,9 +46,53 @@ it("runs simulated suites with no settings and requires all thirteen storage set
   expect(run("preflight", { ...live, RAPT_ENVIRONMENT: "production" }, false)).toBe("RAPT_ENVIRONMENT");
 });
 
-it("refuses root npm and Vitest config or workflow Node overrides", () => {
-  expect(readdirSync(".").filter(name => /^(\.npmrc|vite(st)?\.(config|workspace|projects)\.)/.test(name))).toEqual([]);
-  expect(workflow).not.toMatch(/node_options/i);
+const names = [...readdirSync("."), ...(existsSync(".config") ? readdirSync(".config") : [])];
+const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+function checkConfiguration(files = names, config = pkg, yaml = workflow) {
+  expect(files.filter(name => /^(\.npmrc|vite(st)?\.(config|workspace|projects)\.|\.?postcss(rc|\.config))/.test(name))).toEqual([]);
+  expect(config).not.toHaveProperty("postcss");
+  expect(config.scripts).toEqual({
+    typecheck: "tsc --noEmit", build: "tsc", test: "vitest run", "test:watch": "vitest",
+    "test:live": "vitest run tests/storage/live/ --passWithNoTests",
+    "test:chaos": "vitest run tests/chaos/ --passWithNoTests",
+    "test:load": "vitest run tests/load/ --passWithNoTests",
+  });
+  expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
+  // Deliberate workflow edits update this pin in the same PR for review together.
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("d75539482ebbbfe9993a8594f5e60320c884c76dae22a449a6659d9cb2518120");
+}
+
+it("allows only the reviewed drill configuration", () => checkConfiguration());
+
+it.each(["postcss.config.mjs", ".postcssrc.mjs", "package.json"])("refuses (a) PostCSS in %s", file => {
+  if (file === "package.json") expect(() => checkConfiguration(names, { ...pkg, postcss: {} })).toThrow();
+  else expect(() => checkConfiguration([...names, file])).toThrow();
+});
+
+it.each([
+  ["(b) pretest", "pretest:live", "true"],
+  ["(b) posttest", "posttest:load", "true"],
+  ["(g) reporter", "test:chaos", "--reporter=verbose"],
+  ["(h) single worker", "test:load", "--poolOptions.forks.singleFork"],
+  ["(h) no isolation", "test:live", "--no-isolate"],
+  ["(h) custom pool", "test:chaos", "--pool=./pool.mjs"],
+] as const)("refuses script change %s", (_, key, option) => {
+  const scripts = { ...pkg.scripts, [key]: [pkg.scripts[key], option].filter(Boolean).join(" ") };
+  expect(() => checkConfiguration(names, { ...pkg, scripts })).toThrow();
+});
+
+it.each([
+  ["(c) extra step", "      - name: Live storage", "      - run: true\n      - name: Live storage"],
+  ["(d) BASH_ENV", "      PGHOST:", "      BASH_ENV: fixture\n      PGHOST:"],
+  ...["script_shell", "userconfig", "globalconfig"].map(key =>
+    ["(e) npm_config_" + key, "      PGHOST:", "      npm_config_" + key + ": fixture\n      PGHOST:"] as const),
+  ["(f) custom shell", "id: live", "id: live\n        shell: bash"],
+  ["(g) reporter", "--reporter=json", "--reporter=verbose --reporter=json"],
+  ["(h) single worker", "--reporter=json", "--maxWorkers=1 --reporter=json"],
+  ["(h) no isolation", "--reporter=json", "--no-isolate --reporter=json"],
+  ["(h) custom pool", "--reporter=json", "--pool=./pool.mjs --reporter=json"],
+] as const)("refuses workflow change %s", (_, original, changed) => {
+  expect(() => checkConfiguration(names, pkg, workflow.replace(original, changed))).toThrow();
 });
 
 it("forwards only the guarded staging marker and nine storage secrets", () => {
@@ -70,12 +115,16 @@ it("forwards only the guarded staging marker and nine storage secrets", () => {
 
 it("masks and reuses disposable settings for preflight, live storage and screening", () => {
   const dir = join(cwd, "drill-settings");
-  const source = (mode: string) => spawnSync("bash", ["-e", "-c",
-    'source docs/ops/live-settings.sh "$1"; node docs/ops/staging-guard.mjs preflight', "fixture", mode], {
-    encoding: "utf8", env: { PATH: process.env.PATH, RUNNER_TEMP: cwd, SUITE: "live", RAPT_ENVIRONMENT: "staging", ...storage },
-  });
+  const source = (mode: string, action = "node docs/ops/staging-guard.mjs preflight") =>
+    spawnSync("bash", ["-e", "-c", 'source docs/ops/live-settings.sh "$1"; ' + action, "fixture", mode], {
+      encoding: "utf8", env: { PATH: process.env.PATH, RUNNER_TEMP: cwd, SUITE: "live", RAPT_ENVIRONMENT: "staging", ...storage },
+    });
   const created = source("create");
   expect(created.status).toBe(0);
+  expect(created.stdout.length).toBe(0);
+  expect(created.stderr.length).toBe(0);
+  const masks = source("load", "mask_live_settings");
+  expect(masks.status).toBe(0);
   expect(statSync(dir).mode & 0o077).toBe(0);
   const files = {
     WAL_AES_GCM_KEY_HEX: "payload", WAL_CHECKPOINT_LEDGER_ID: "ledger",
@@ -83,20 +132,25 @@ it("masks and reuses disposable settings for preflight, live storage and screeni
   };
   const values = Object.fromEntries(Object.entries(files).map(([key, file]) => {
     const value = readFileSync(join(dir, file), "utf8").trim();
-    for (const line of value.split("\n")) expect(created.stdout.includes("::add-mask::" + line + "\n")).toBe(true);
+    for (const line of value.split("\n")) expect(masks.stdout.includes("::add-mask::" + line + "\n")).toBe(true);
     return [key, value];
   }));
   const settings = { ...storage, RAPT_ENVIRONMENT: "staging", ...values };
   run("preflight", settings, true);
   expect(source("load").status).toBe(0);
   readStorageConfig(settings);
-  expect(source("remove").status).toBe(0);
+  const steps = workflow.split("\n      - ");
+  const cleanup = steps[steps.findIndex(step => step.includes("id: live")) + 1]!;
+  expect(cleanup).toContain('\n        if: always()\n        run: rm -f "$RUNNER_TEMP/drill-settings/private"');
+  rmSync(join(dir, "private"));
+  expect(source("remove", "node docs/ops/staging-guard.mjs scan").status).toBe(0);
   expect(existsSync(dir)).toBe(false);
-  run("scan", settings, true);
+  const scanSettings = { ...settings, WAL_CHECKPOINT_PRIVATE_KEY_PEM: "" };
+  run("scan", scanSettings, true);
   for (const [key, value] of Object.entries(values)) {
     for (const sample of [value, ...value.split("\n")]) {
       writeFileSync(join(cwd, "results/summary.json"), JSON.stringify({ sample }));
-      expect(run("scan", settings, false)).toBe(key);
+      expect(run("scan", scanSettings, false)).toBe(key);
     }
   }
 });
@@ -166,7 +220,7 @@ it("refuses continue-on-error anywhere in the workflow", () => {
 });
 
 it.each(["live", "chaos", "load"])("pins the package script and exact staging command for %s", suite => {
-  const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
+  const { scripts } = pkg;
   const folder = suite === "live" ? "storage/live" : suite;
   expect(scripts["test:" + suite]).toBe("vitest run tests/" + folder + "/ --passWithNoTests");
   const step = workflow.split("\n      - ").find(block => block.includes("id: " + suite))!;
@@ -181,7 +235,7 @@ it.each(["guard", "scan"])("pins the full %s run block", id => {
   const step = workflow.split("\n      - ").find(block => block.includes("id: " + id))!;
   expect(step.trimEnd().split("\n        run: |\n").slice(1)).toEqual([
     `          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
-            source docs/ops/live-settings.sh ${id === "guard" ? "create" : "remove"}
+            source docs/ops/live-settings.sh ${id === "guard" ? "create\n            mask_live_settings" : "remove"}
           fi
           node docs/ops/staging-guard.mjs ${id === "guard" ? "preflight" : "scan"}`,
   ]);
@@ -191,7 +245,8 @@ it("runs the exact gate command and uploads only scanned result JSON", () => {
   const steps = workflow.split("\n      - ");
   const gate = steps.find(step => step.includes("id: gate"));
   expect(gate?.trim().split("\n").at(-1)?.trim()).toBe("run: node docs/ops/drill-gate.mjs");
-  const uploads = steps.filter(step => step.startsWith("uses: actions/upload-artifact@"));
+  expect(workflow.match(/uses:\s*actions\/upload-artifact/g)).toHaveLength(1);
+  const uploads = steps.filter(step => step.includes("uses: actions/upload-artifact@"));
   expect(uploads).toHaveLength(1);
   expect(uploads[0]).toMatch(/^        if: "!cancelled\(\) && steps\.scan\.outcome == 'success'"$/m);
   expect(uploads[0]!.split("\n").filter(line => line.trim().startsWith("path:"))).toEqual([

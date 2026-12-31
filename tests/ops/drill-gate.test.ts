@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const vitest = resolve("node_modules/vitest/vitest.mjs");
 const gate = resolve("docs/ops/drill-gate.mjs");
@@ -23,8 +23,9 @@ async function report(suite: string, staging: string | null = "1", options: stri
     nodeOptions?: string; nodeArgs?: string[]; npm?: boolean; npmOptions?: string;
   } = {}) {
   const folder = suite === "live" ? "storage/live" : suite;
-  const command = npm ? ["run", "fixture", "--"] : [...nodeArgs, vitest, "run"];
-  const child = spawn(npm ? "npm" : process.execPath, [...command, "tests/" + folder + "/", "--passWithNoTests",
+  if (npm) writeFileSync(join(cwd, "package.json"), readFileSync("package.json"));
+  const command = npm ? ["run", "test:" + suite, "--"] : [...nodeArgs, vitest, "run", "tests/" + folder + "/", "--passWithNoTests"];
+  const child = spawn(npm ? "npm" : process.execPath, [...command,
     "--expect.requireAssertions", "--reporter=json", "--reporter=" + reporter, "--outputFile.json=" + suite + ".json",
     "--maxWorkers=2", "--minWorkers=1", ...options], {
     cwd, stdio: "ignore",
@@ -72,13 +73,15 @@ function drill(file: string, body = pass.repeat(manifest[file]!.expected_passed)
   writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name, unresolved_guarantees: 0 }));
 }
 
-it.each(["plain", "setupFiles", "globalSetup", "project count", "non-root", "root config", "project config", "env"])(
+it.each(["plain", "setupFiles", "globalSetup", "project count", "non-root", "root config", "project config", "env",
+  "start override", "end override", "script shell", "custom pool"])(
   "checks each reporter condition — %s", async kind => {
     const Reporter = (await import(/* @vite-ignore */ reporter)).default;
     const project = {
       isRootProject: () => kind !== "non-root",
       vite: { config: { configFile: kind === "project config" } },
       config: {
+        pool: kind === "custom pool" ? "./pool.mjs" : "forks", isolate: true,
         environment: "node", setupFiles: kind === "setupFiles" ? ["setup"] : [],
         globalSetup: kind === "globalSetup" ? ["global"] : [],
         env: kind === "env" ? { RAPT_LIVE_STAGING: "1" } : {},
@@ -87,16 +90,24 @@ it.each(["plain", "setupFiles", "globalSetup", "project count", "non-root", "roo
     const instance = new Reporter();
     // Only the test worker has Vitest's own arguments. The reporter runs in the parent.
     const workerArgs = process.execArgv;
+    const output = join(cwd, "live-failures.json");
     try {
       process.execArgv = [];
+      vi.stubEnv("RAPT_FAILURES_FILE", output);
+      vi.stubEnv("RAPT_LIVE_STAGING", "1");
+      if (kind === "script shell") vi.stubEnv("npm_config_script_shell", "fixture");
+      const config = { reporters: [["json"], [reporter]], diff: kind === "start override" };
       instance.onInit({
-        config: {}, vite: { config: { configFile: kind === "root config" } },
+        config, vite: { config: { configFile: kind === "root config" } },
         projects: kind === "project count" ? [project, project] : [project],
       });
+      config.diff = kind === "end override";
+      instance.onTestRunEnd([], []);
     } finally {
       process.execArgv = workerArgs;
+      vi.unstubAllEnvs();
     }
-    expect(instance.plain).toBe(kind === "plain");
+    expect(JSON.parse(readFileSync(output, "utf8")).staging).toBe(kind === "plain");
   },
 );
 
@@ -114,10 +125,7 @@ it.each(["--require", "--import", ".npmrc", "npm_config_node_options", "execArgv
     const preload = "./preload.cjs";
     writeFileSync(join(cwd, preload), 'if (process.send) process.env.RAPT_LIVE_STAGING = "0";\nmodule.exports = {};');
     const npm = kind === ".npmrc" || kind === "npm_config_node_options";
-    if (npm) {
-      writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { fixture: "vitest run" } }));
-      if (kind === ".npmrc") writeFileSync(join(cwd, kind), "node-options=--require=" + preload);
-    }
+    if (kind === ".npmrc") writeFileSync(join(cwd, kind), "node-options=--require=" + preload);
     const options = kind === "diff" ? ["--diff=" + preload] : [];
     const nodeOptions = kind.startsWith("--") ? kind + "=" + preload : undefined;
     const nodeArgs = kind === "execArgv" ? ["--require=" + preload] : [];
@@ -127,6 +135,14 @@ it.each(["--require", "--import", ".npmrc", "npm_config_node_options", "execArgv
     expect(await report("live", "1", options, { npm, nodeOptions, nodeArgs, npmOptions })).toBe(0);
     expect(JSON.parse(readFileSync(join(cwd, "live-failures.json"), "utf8")).staging).toBe(false);
     expect(check("live", false).stderr).toContain("NODE_OPTIONS");
+  }, 15000,
+);
+
+it.each(["--reporter=dot", "--poolOptions.forks.singleFork", "--poolOptions.forks.isolate=false", "--no-isolate"])(
+  "rejects a passing suite using %s", async option => {
+    writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
+    expect(await report("live", "1", [option])).toBe(0);
+    expect(check("live", false).stderr).toContain(option === "--reporter=dot" ? "reporters" : "pool");
   }, 15000,
 );
 
@@ -308,7 +324,15 @@ it.each(["complete", "other ref", "refs/heads/x/main", "refs/heads/main2", "miss
     writeFileSync(join(cwd, "load-metrics.json"), JSON.stringify({ ...minimum, ...maximum }));
     for (const suite of ["chaos", "live", "load"]) {
       const staging = suite === "load" && scenario === "missing load staging flag" ? null : "1";
-      expect(await report(suite, staging)).toBe(0);
+      const honest = scenario === "complete";
+      expect(await report(suite, staging, [], { npm: honest })).toBe(0);
+      if (honest) expect(JSON.parse(readFileSync(join(cwd, suite + "-failures.json"), "utf8")).staging).toBe(true);
+    }
+    if (scenario === "complete") {
+      console.info("Synthetic live, chaos and load reports each recorded staging: true");
+      if (process.env.npm_config_userconfig && process.env.npm_config_globalconfig) {
+        console.info("npm supplied both user and global configuration paths");
+      }
     }
     const ref = scenario === "other ref" ? "refs/heads/other"
       : scenario.startsWith("refs/heads/") ? scenario : "refs/heads/main";

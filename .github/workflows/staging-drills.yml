@@ -64,6 +64,7 @@ jobs:
         run: |
           if [[ "$SUITE" == live || "$SUITE" == all ]]; then
             source docs/ops/live-settings.sh create
+            mask_live_settings
           fi
           node docs/ops/staging-guard.mjs preflight
 
@@ -75,6 +76,10 @@ jobs:
           export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/live-failures.json"
           source docs/ops/live-settings.sh load
           npm run test:live -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/live.json" >/dev/null 2>&1
+
+      - name: Remove disposable checkpoint private key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/drill-settings/private"
 
       - name: Ten chaos drills
         id: chaos

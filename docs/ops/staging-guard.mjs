@@ -76,6 +76,11 @@ function variants(value) {
 
 function scan() {
   const patterns = settings.filter(key => env[key]?.trim()).map(key => [key, variants(env[key].trim())]);
+  // The private file is gone. Screen for the PEM markers and the common
+  // Ed25519 PKCS#8 header (the first 12 bytes precede all key material).
+  for (const marker of ["-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----", "MC4CAQAwBQYDK2Vw"]) {
+    patterns.push(["WAL_CHECKPOINT_PRIVATE_KEY_PEM", variants(marker)]);
+  }
   function check(text) {
     for (const [key, forms] of patterns) {
       for (const form of forms) if (text.includes(form)) {

@@ -35,8 +35,10 @@ Move identifier values to secrets, verify the migration, then **delete the old
 identifier variables**. Each scanned setting must have at least eight characters
 after trimming. The guard generates a 32-byte payload key, random ledger ID
 and disposable Ed25519 pair under the runner's temporary directory. It masks
-all four values and shares them only with preflight, live storage and the
-artifact scan. The scan removes the files before checking the results.
+all four values before preflight. An unconditional step immediately after live
+storage deletes the private key file, even if the tests fail. The artifact
+scan removes the remaining files and screens for those values, private PEM
+markers and the Ed25519 private key format header.
 Live tests use fresh prefixes and need no stored signing key or persistent
 ledger identity. The simulated tests receive no credentials.
 In chaos and load, `RAPT_LIVE_STAGING=1` makes known defects run as tests of
@@ -69,9 +71,13 @@ load counts are three in `load-1k.test.ts` and four in `findings.test.ts`.
 the same file can preserve the expected count. The manifest does not pin
 individual test names.
 
-Run the pinned suite commands without `NODE_OPTIONS`, Node arguments, a root
-`.npmrc`, Vitest configuration or a custom diff module. These can change the
-worker environment independently of the reporter.
+The reporter checks the staging flag and configuration at the start and end
+of each suite. This catches configuration mistakes. It cannot prove what a
+worker ran or turn simulated results into provider evidence. Review changes
+to the workflow, package scripts and root configuration together with the
+guard tests. A deliberate workflow change must update the SHA-256 pin in
+the same PR. npm supplies its own user and global config paths, so the
+workflow guard rejects explicit overrides of those paths.
 
 Vitest requires assertions. The [second reporter](known-failures.mjs) records
 tests marked `fails` alongside the JSON report. Each expected failure blocks
