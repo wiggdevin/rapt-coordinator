@@ -58,8 +58,8 @@ function refusing(attempted: () => void) {
   };
 }
 
-// Only the reads a command needs. Without the optional listing and cache methods
-// a replay reads everything and imports no cached copy.
+// Commands read the full inventory without importing cache bundles.
+// A verified witness version can be reused by the same store.
 
 export function readOnlyObjects(store: ConditionalObjectStore, attempted = () => {}): ConditionalObjectStore {
   const write = refusing(attempted);
@@ -76,6 +76,7 @@ export function readOnlyWitness(store: WitnessStore, attempted = () => {}): Witn
   const write = refusing(attempted);
   return {
     ...(store.getHistory && { getHistory: store.getHistory.bind(store) }),
+    ...(store.acceptVersion && { acceptVersion: store.acceptVersion.bind(store) }),
     getHead: store.getHead.bind(store),
     commitHead: write,
     commitBatch: write,
