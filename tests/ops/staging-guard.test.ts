@@ -39,7 +39,7 @@ function run(action: string, env: Record<string, string>, success: boolean) {
 
 it("runs simulated suites with no settings and requires all thirteen storage settings plus the marker for live", () => {
   for (const SUITE of ["chaos", "load"]) run("preflight", { SUITE }, true);
-  for (const SUITE of ["live", "all", "providers"]) run("preflight", { SUITE, ...live }, true);
+  for (const SUITE of ["live", "all"]) run("preflight", { SUITE, ...live }, true);
   for (const key of Object.keys(live)) {
     expect(run("preflight", { ...live, [key]: " " }, false)).toBe(key);
   }
@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("a115af324d4cd11d9a5504518d104adad9dd64fe5e6413f5c4ec4d5bf99db587");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("f27ccadb2a2d6dfac9f7863a6a729ac0a52b2252709b5a02b91b62cf4bbf4880");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -101,7 +101,7 @@ it("confines four shell secrets to the guarded provider step", () => {
   const secrets = Object.keys(storage);
   expect(workflow.match(/secrets\.\w+/g)).toHaveLength(22);
   for (const key of secrets) {
-    const condition = "(inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers')";
+    const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
       key + ": ${{ " + condition + " && secrets." + key + " || '' }}",
     );
@@ -239,7 +239,7 @@ ${settings}          npm run test:${suite} -- --expect.requireAssertions --repor
 it.each(["guard", "scan"])("pins the full %s run block", id => {
   const step = workflow.split("\n      - ").find(block => block.includes("id: " + id))!;
   expect(step.trimEnd().split("\n        run: |\n").slice(1)).toEqual([
-    `          if [[ "$SUITE" == live || "$SUITE" == all || "$SUITE" == providers ]]; then
+    `          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
             source docs/ops/live-settings.sh ${id === "guard" ? "create\n            mask_live_settings" : "remove"}
           fi
           node docs/ops/staging-guard.mjs ${id === "guard" ? "preflight" : "scan"}`,
@@ -249,10 +249,9 @@ it.each(["guard", "scan"])("pins the full %s run block", id => {
 it("runs the exact gate command and uploads only scanned result JSON", () => {
   const steps = workflow.split("\n      - ");
   const gate = steps.find(step => step.includes("id: gate"));
-  expect(gate?.trim().split("\n").at(-1)?.trim()).toBe("node docs/ops/drill-gate.mjs");
+  expect(gate?.trim().split("\n").at(-1)?.trim()).toBe("run: node docs/ops/drill-gate.mjs");
   expect(gate).toContain("PROVIDERS_OUTCOME: ${{ steps.providers.outcome }}");
   expect(gate).toContain("PROVIDER_DIGEST: ${{ steps.providers.outputs.digest }}");
-  expect(gate).toContain('if [[ "$SUITE" == all ]]; then test -f docs/ops/provider-evidence.mjs; fi');
   expect(workflow.match(/uses:\s*actions\/upload-artifact/g)).toHaveLength(1);
   const uploads = steps.filter(step => step.includes("uses: actions/upload-artifact@"));
   expect(uploads).toHaveLength(1);

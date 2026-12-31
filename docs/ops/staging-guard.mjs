@@ -20,8 +20,8 @@ function reject(name) {
 }
 
 function preflight() {
-  if (!["live", "all", "providers", "chaos", "load"].includes(env.SUITE)) return reject("SUITE");
-  const live = ["live", "all", "providers"].includes(env.SUITE);
+  if (!["live", "all", "chaos", "load"].includes(env.SUITE)) return reject("SUITE");
+  const live = env.SUITE === "live" || env.SUITE === "all";
   const required = new Set(live ? storage : []);
   if (live && env.RAPT_ENVIRONMENT !== "staging") reject("RAPT_ENVIRONMENT");
   if (vercel.some(key => env[key] !== undefined)) {

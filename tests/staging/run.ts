@@ -6,49 +6,36 @@ import { cleanup, guard, removed, requests, started } from "./stores.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
-const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel" };
+const adapters = { logA: "r2", witnessB: "b2", vercel: "vercel" };
 async function run() {
-  const diagnostic = env.SUITE === "providers";
-  const dir = join(env.RUNNER_TEMP!, diagnostic ? "results" : "provider-proofs");
+  const dir = join(env.RUNNER_TEMP!, "provider-proofs");
   mkdirSync(dir);
   const proofs = [];
-  let success = false;
   try {
-    try {
-      for (const [drill, execute] of Object.entries(drills)) {
-        const started_at = new Date().toISOString();
-        const before = { ...requests };
-        const checks = await execute();
-        const counts = Object.entries(requests).map(([key, value]) =>
-          [key, value - before[key as keyof typeof requests]] as const).filter(([, count]) => count > 0);
-        proofs.push({
-          drill, run_id: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, commit_sha: env.GITHUB_SHA,
-          adapters: Object.fromEntries(counts.map(([key]) => [key, adapters[key as keyof typeof adapters]])),
-          requests: Object.fromEntries(counts),
-          checks, started_at, ended_at: new Date().toISOString(),
-        });
-      }
-    } finally {
-      await cleanup();
+    for (const [drill, execute] of Object.entries(drills)) {
+      const started_at = new Date().toISOString();
+      const before = { ...requests };
+      const checks = await execute();
+      const counts = Object.entries(requests).map(([key, value]) =>
+        [key, value - before[key as keyof typeof requests]] as const).filter(([, count]) => count > 0);
+      proofs.push({
+        drill, run_id: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, commit_sha: env.GITHUB_SHA,
+        adapters: Object.fromEntries(counts.map(([key]) => [key, adapters[key as keyof typeof adapters]])),
+        requests: Object.fromEntries(counts),
+        checks, started_at, ended_at: new Date().toISOString(),
+      });
     }
-    // Execution order can differ from the manifest (the crash writer runs first).
-    proofs.sort((a, b) => a.drill < b.drill ? -1 : a.drill > b.drill ? 1 : 0);
-    for (const proof of proofs) {
-      const name = proof.drill + (diagnostic ? "-provider.json" : ".json");
-      writeFileSync(join(dir, name), JSON.stringify(proof), { flag: "wx" });
-    }
-    const digest = createHash("sha256").update(JSON.stringify(proofs)).digest("hex");
-    appendFileSync(env.GITHUB_OUTPUT!, "digest=" + digest + "\n");
-    success = true;
   } finally {
-    console.log(JSON.stringify({ requests, removed, duration_ms: Date.now() - started }));
-    if (diagnostic) {
-      writeFileSync(join(dir, "summary.json"), JSON.stringify({
-        suite_requested: "providers", success, deployment_gate: false, commit_sha: env.GITHUB_SHA,
-        requests, removed, completed: proofs.map(p => p.drill),
-      }), { flag: "wx" });
-    }
+    try { await cleanup(); }
+    finally { console.log(JSON.stringify({ requests, removed, duration_ms: Date.now() - started })); }
   }
+  // The gate hashes proofs in manifest order, independent of execution order.
+  proofs.sort((a, b) => a.drill < b.drill ? -1 : a.drill > b.drill ? 1 : 0);
+  for (const proof of proofs) {
+    writeFileSync(join(dir, proof.drill + ".json"), JSON.stringify(proof), { flag: "wx" });
+  }
+  const digest = createHash("sha256").update(JSON.stringify(proofs)).digest("hex");
+  appendFileSync(env.GITHUB_OUTPUT!, "digest=" + digest + "\n");
 }
 
 try {

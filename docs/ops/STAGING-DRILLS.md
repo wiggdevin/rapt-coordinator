@@ -11,7 +11,6 @@ Individual suites are diagnostic. Runs never overlap.
 | `live` | `tests/storage/live/` | The storage checks ran against staging and passed. |
 | `chaos` | `tests/chaos/` | Ten simulated drills met their pass counts and produced evidence. |
 | `load` | `tests/load/` | A simulated 1,000-customer run kept its invariants in memory. It does not test 1,500 orders an hour, the 5x burst, 100,000 scans, edge p95 under 200 ms, database connections, webhooks or queue drain. |
-| `providers` | `tests/staging/` | Implemented provider checks passed, including shell settlement and restoration. This diagnostic cannot open the deployment gate. |
 | `all` | All three plus provider evidence | The suites passed and all ten drills met every required provider check in the same run and attempt on this commit. |
 
 Until the provider runner covers all ten drills, **`all` must fail**. A green
@@ -27,7 +26,7 @@ for physical scans, off-host recovery, provider console permissions and capacity
 
 ## Before dispatch
 
-`chaos` and `load` need no environment settings. For `live`, `providers` or `all`, configure
+`chaos` and `load` need no environment settings. For `live` or `all`, configure
 the protected **staging** environment as follows. Live storage uses one marker, nine stored
 secrets and four settings generated for each attempt.
 
@@ -120,6 +119,12 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
+The `all` job currently runs provider drills **01, 02, 06 and 07** on R2 and B2, with Vercel for 01.
+The gate reports six missing proofs even if all four pass. The runner
+uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
+It deletes objects and B2 versions and verifies both inventories before
+writing proof. After an interruption, check that prefix for leftovers.
+
 Keep the provider step in the same job as the gate.
 [provider-manifest.json](provider-manifest.json) lists the required providers
 and checks. Log A uses R2 and Witness B uses B2. The `postgres-disposable`
@@ -163,7 +168,7 @@ neither condition can be triggered reliably on the real provider.
 | 02 | `decision_recovered_once` | Repeated reconciliation sequenced the interrupted decision in Log A exactly once. |
 | 02 | `commit_witnessed` | Witness B confirmed the recovered Log A COMMIT hash and sequence. |
 | 03 | `withdrawal_wins` | Replay of Log A and Witness B kept the edition withdrawn despite a racing COMMIT. |
-| 03 | `primary_restricted` | Postgres blocked activation while withdrawal was pending and after it became durable. |
+| 03 | `primary_restricted` | Postgres blocked playback, and refused activation before COMMIT, while the withdrawal was pending and after it became durable. |
 | 04 | `offline_rollback` | With the primary offline, the ledger-backed rollback settled on Vercel and the public address served the rollback version. |
 | 04 | `incompatible_shell_refused` | The coordinator refused a shell incompatible with the witnessed active editions before changing the Vercel alias. |
 | 05 | `signed_baseline_restored` | Recovery verified the signed Log A checkpoint against Witness B and restored its state to Postgres. |
@@ -178,15 +183,15 @@ neither condition can be triggered reliably on the real provider.
 | 07 | `grant_blocked` | A fresh writer honored the Log A fence and wrote no grant. |
 | 08 | `worker_fenced` | Postgres prevented the active worker from completing work for the deleted generation. |
 | 08 | `delete_restriction_witnessed` | Witness B confirmed the deletion restriction in Log A. |
-| 08 | `objects_and_versions_absent` | Fresh R2 and B2 listings found no remaining targeted objects or versions. |
-| 08 | `receipt_provisional_while_vendor_outstanding` | The Postgres receipt stayed provisional until the print sandbox confirmed completion. |
+| 08 | `objects_and_versions_absent` | Fresh R2 listings found no remaining targeted object, version or multipart upload under the staging and final prefixes. |
+| 08 | `receipt_provisional_while_vendor_outstanding` | The Postgres receipt stayed `PROVISIONAL` while the print vendor's deletion was outstanding. Vendor confirmation is not part of this drill. |
 | 09 | `agent_denied_log_a` | R2 denied the restricted agent access to Log A. |
 | 09 | `agent_denied_witness_b` | B2 denied the restricted agent access to Witness B. |
 | 09 | `agent_denied_vercel` | Vercel denied the restricted agent project access. |
 | 09 | `agent_denied_print` | The print sandbox denied the restricted agent access. |
 | 09 | `agent_denied_edge` | Edge delivery denied the restricted agent access to protected content. |
 | 09 | `authorized_controls_passed` | Authorized controls succeeded on R2, B2, Vercel, the print sandbox and edge delivery. |
-| 09 | `evidence_redacted` | The job's artifact scan found no protected settings from those five providers in the evidence. |
+| 09 | `evidence_redacted` | Before writing its proofs, the provider step screened the evidence for the protected settings of those five providers and found none. The job's artifact scan repeats the check after the gate. |
 | 10 | `restored_restrictions_enforced` | Edge delivery denied restricted cards after Postgres recovery from Log A and Witness B. |
 | 10 | `allowed_scan_resolves` | Edge delivery returned the expected content for an allowed card after recovery. |
 

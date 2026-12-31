@@ -11,11 +11,11 @@ export type Fault = {
   provider: Provider;
   method: string;
   key: string;
-  action: "stop-before" | "stop-after" | "drop";
+  action: "stop-after" | "drop";
   fired?: boolean;
 };
 
-export const requests = { logA: 0, witnessB: 0, vercel: 0, postgres: 0 };
+export const requests = { logA: 0, witnessB: 0, vercel: 0 };
 export const removed = { logA: 0, witnessB: 0 };
 export const started = Date.now();
 const child = process.argv[2] === "writer";
@@ -23,7 +23,7 @@ const env = process.env;
 
 export function guard() {
   requireStaging(env, env.RAPT_LIVE_STAGING === "1" ? "" : "disabled");
-  assert(["all", "providers"].includes(env.SUITE!));
+  assert.equal(env.SUITE, "all");
   assert.equal(env.GITHUB_REF, "refs/heads/main");
   assert.match(env.GITHUB_SHA!, /^[0-9a-f]{40}$/);
   assert.match(env.GITHUB_RUN_ID!, /^[1-9]\d*$/);
@@ -44,7 +44,6 @@ function transport(provider: Provider, fault?: Fault, cleanup = false) {
     fetch: async (request: Request) => {
       const match = fault && !fault.fired && fault.provider === provider && fault.method === request.method &&
         new URL(request.url).pathname.endsWith("/" + fault.key);
-      if (match && fault.action === "stop-before") stop();
       const remaining = started + (cleanup ? 570_000 : 450_000) - Date.now();
       if (remaining <= 0 || requests[provider] >= (cleanup ? 1999 : child ? 300 : 1700)) {
         throw new Error("Provider budget exhausted");
