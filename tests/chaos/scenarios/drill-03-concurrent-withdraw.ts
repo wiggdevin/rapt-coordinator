@@ -1,59 +1,16 @@
-/**
- * Chaos Drill 3 (Target Architecture v2.7 §6): concurrent WithdrawEdition at every publication
- * state, PREPARED through LIVE_VERIFIED.
- *
- * The publication states are the steps of SerializedShellCoordinator.executeForwardPublication.
- * A concurrent ledger.recordRestriction(WITHDRAW_EDITION) for the same edition is landed at each
- * one, from a separate ledger handle (a different process).
- *
- * The single safety property, asserted for every state: once the withdrawal is recorded, the
- * edition is never playable. Restrictions win; the coordinator never reports LIVE_VERIFIED for a
- * withdrawal that was sequenced before its COMMIT.
- *
- * Section 2 also holds the other way round: once decisions/<op_id> is COMMIT, the lease is not
- * released until Witness B confirms AND the primary has activated the pointer and consumed the
- * approval, even though playback stays denied. States 08 to 11 assert that order: the lease is held
- * when activation starts and every release comes after the activation took effect.
+/** Drill 3. A separate ledger handle withdraws the edition during publication.
+ * Replay must keep it blocked. Once committed, the pointer must still activate
+ * under the lease, even though playback stays denied.
  */
 import { describe, expect, it } from "vitest";
-import { ApprovalEnvelope, ExternalShellLeaseSchema, WitnessHead } from "../../../src/contract/jan-v1-contract.js";
-import {
-  PrimaryPublicationAdapter,
-  SHELL_LEASE_KEY,
-  SerializedShellCoordinator,
-  VercelApiClient,
-} from "../../../src/coordinator/vercel.js";
-import {
-  ConditionalObjectStore,
-  RecoveryFailClosedError,
-  StoredObject,
-  TwoPhaseLedger,
-  WitnessStore,
-  decisionKey,
-  sha256Hex,
-} from "../../../src/ledger/wal.js";
-import {
-  ChaosWorld,
-  PROJECT_ID,
-  StoreFactory,
-  StoreOp,
-  TOKENS,
-  auditLedger,
-  auditViolations,
-  drillEvidence,
-  grant,
-  makeApproval,
-  makeWorld,
-  pointerPayload,
-  readDecisions,
-  readLog,
-  resolvePlay,
-  seededRandom,
-  stateDigest,
-  unresolved,
-  decisionRecord,
-} from "../support/index.js";
-import { keepCapabilities, peekHeldLease } from "../support/stores.js";
+import { type ApprovalEnvelope, ExternalShellLeaseSchema } from "../../../src/contract/jan-v1-contract.js";
+import { type PrimaryPublicationAdapter, SHELL_LEASE_KEY, SerializedShellCoordinator,
+  type VercelApiClient } from "../../../src/coordinator/vercel.js";
+import { type ConditionalObjectStore, RecoveryFailClosedError, TwoPhaseLedger,
+  type WitnessStore, decisionKey, sha256Hex } from "../../../src/ledger/wal.js";
+import { type ChaosWorld, PROJECT_ID, type StoreFactory, type StoreOp, TOKENS, auditLedger, auditViolations,
+  drillEvidence, grant, makeApproval, makeWorld, pointerPayload, readDecisions, readLog, resolvePlay,
+  seededRandom, stateDigest, decisionRecord, keepCapabilities, peekHeldLease } from "../support/index.js";
 
 export function defineDrill03(stores: StoreFactory): void {
   const EDITION = "edition-fixture-1";
@@ -70,18 +27,10 @@ export function defineDrill03(stores: StoreFactory): void {
 
   const newWorld = (options: Parameters<typeof makeWorld>[0] = {}) => makeWorld({ ...options, stores });
 
-  // ---------------------------------------------------------------------------------------------
-  // Local helpers (the shared support layer is not modified).
-  // ---------------------------------------------------------------------------------------------
-
   type Settled<T> = { ok: true; value: T } | { ok: false; error: unknown };
 
-  async function settle<T>(p: Promise<T>): Promise<Settled<T>> {
-    try {
-      return { ok: true, value: await p };
-    } catch (error) {
-      return { ok: false, error };
-    }
+  function settle<T>(p: Promise<T>): Promise<Settled<T>> {
+    return p.then(value => ({ ok: true, value }), (error: unknown) => ({ ok: false, error }));
   }
 
   function errorName(s: Settled<unknown>): string | null {
@@ -92,102 +41,48 @@ export function defineDrill03(stores: StoreFactory): void {
     for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve));
   }
 
-  function isKind(body: string, kind: string): boolean {
-    return (JSON.parse(body) as { kind?: string }).kind === kind;
-  }
-
-  /** Awaitable hook points between the exact steps of one forward publication. */
+  type Fire = () => Promise<void>;
   interface Hooks {
-    afterValidate: ((callIndex: number) => Promise<void>) | null;
-    afterPut: ((key: string, body: string) => Promise<void>) | null;
-    afterWitnessCommit: ((commitIndex: number) => Promise<void>) | null;
-    afterPromote: (() => Promise<void>) | null;
-    beforeActivate: (() => Promise<void>) | null;
-    afterActivate: (() => Promise<void>) | null;
+    afterValidate?: (call: number) => Promise<void>;
+    afterPut?: (key: string, body: string) => Promise<void>;
+    afterWitnessCommit?: (index: number) => Promise<void>;
+    afterPromote?: Fire;
+    beforeActivate?: Fire;
+    afterActivate?: Fire;
   }
 
-  class HookedStore implements ConditionalObjectStore {
-    constructor(
-      private readonly inner: ConditionalObjectStore,
-      private readonly hooks: Hooks,
-    ) {
-      keepCapabilities(this, inner);
-    }
-    get(key: string): Promise<StoredObject | null> {
-      return this.inner.get(key);
-    }
-    list(prefix: string): Promise<string[]> {
-      return this.inner.list(prefix);
-    }
-    async putIfAbsent(key: string, body: string): Promise<StoredObject> {
-      const stored = await this.inner.putIfAbsent(key, body);
-      await this.hooks.afterPut?.(key, body);
-      return stored;
-    }
-    async putIfMatch(key: string, body: string, expectedEtag: string): Promise<StoredObject> {
-      const stored = await this.inner.putIfMatch(key, body, expectedEtag);
-      await this.hooks.afterPut?.(key, body);
-      return stored;
-    }
-    deleteIfMatch(key: string, expectedEtag: string): Promise<void> {
-      return this.inner.deleteIfMatch(key, expectedEtag);
-    }
-  }
-
-  class HookedWitness implements WitnessStore {
-    private commits = 0;
-    constructor(
-      private readonly inner: WitnessStore,
-      private readonly hooks: Hooks,
-    ) {
-      // A batch commit is a witness commit too, so the hook counts it.
-      keepCapabilities(this, inner, async (name, _args, call) => {
-        if (name !== "commitBatch") return call();
-        const committed = await call();
-        this.commits += 1;
-        await this.hooks.afterWitnessCommit?.(this.commits);
-        return committed;
-      });
-    }
-    getHead(): Promise<WitnessHead | null> {
-      return this.inner.getHead();
-    }
-    async commitHead(head: WitnessHead): Promise<WitnessHead> {
-      const committed = await this.inner.commitHead(head);
-      this.commits += 1;
-      await this.hooks.afterWitnessCommit?.(this.commits);
-      return committed;
-    }
-  }
-
-  interface Rig {
-    world: ChaosWorld;
-    hooks: Hooks;
-    coordinator: SerializedShellCoordinator;
-    primary: PrimaryPublicationAdapter;
-    /** For each publisher activation: was the lease held when it began, before any mutation? */
-    heldAtActivation: boolean[];
-    /** For each lease release, by anyone: had the primary activated and consumed the approval? */
-    activatedAtRelease: boolean[];
-  }
-
-  /**
-   * A publisher process whose every step can be paused: its store, witness, Vercel client and
-   * primary adapter are thin proxies over the shared chaos world. Withdrawals run through
-   * world.newLedger(), i.e. the un-proxied stores, exactly like a second process would.
-   */
-  function makeRig(options: Parameters<typeof makeWorld>[0] = {}): Rig {
-    const world = newWorld(options);
-    const hooks: Hooks = {
-      afterValidate: null,
-      afterPut: null,
-      afterWitnessCommit: null,
-      afterPromote: null,
-      beforeActivate: null,
-      afterActivate: null,
+  // Only the publisher pauses. The withdrawing process uses the original stores.
+  function makeRig(options: Parameters<typeof makeWorld>[0] = {}) {
+    const world = newWorld(options), hooks: Hooks = {};
+    const { logA, witness } = world;
+    const store: ConditionalObjectStore = {
+      get: key => logA.get(key),
+      list: prefix => logA.list(prefix),
+      deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
+      async putIfAbsent(key, body) {
+        const stored = await logA.putIfAbsent(key, body);
+        await hooks.afterPut?.(key, body);
+        return stored;
+      },
+      async putIfMatch(key, body, etag) {
+        const stored = await logA.putIfMatch(key, body, etag);
+        await hooks.afterPut?.(key, body);
+        return stored;
+      },
     };
-    const store = new HookedStore(world.logA, hooks);
-    const ledger = new TwoPhaseLedger(store, new HookedWitness(world.witness, hooks), {
+    keepCapabilities(store, logA);
+    let commits = 0;
+    async function afterCommit<T>(work: Promise<T>) {
+      const result = await work;
+      await hooks.afterWitnessCommit?.(++commits);
+      return result;
+    }
+    const hooked: WitnessStore = {
+      getHead: signal => witness.getHead(signal),
+      commitHead: (head, verified) => afterCommit(witness.commitHead(head, verified)),
+    };
+    keepCapabilities(hooked, witness, (name, _, call) => name === "commitBatch" ? afterCommit(Promise.resolve(call())) : call());
+    const ledger = new TwoPhaseLedger(store, hooked, {
       now: world.clock.now,
       cipher: world.cipher,
       primaryHook: options.withPrimaryHook === false ? undefined : world.primary,
@@ -209,7 +104,7 @@ export function defineDrill03(stores: StoreFactory): void {
       times: Infinity,
       match: (key, body) => {
         if (key === SHELL_LEASE_KEY && (JSON.parse(body!) as { state?: string }).state === "released") {
-          activatedAtRelease[activatedAtRelease.length] = activated(world);
+          activatedAtRelease.push(activated(world));
         }
         return false;
       },
@@ -222,7 +117,8 @@ export function defineDrill03(stores: StoreFactory): void {
         return result;
       },
       activatePointerAndConsumeApproval: async (params) => {
-        heldAtActivation[heldAtActivation.length] = (await peekHeldLease(world.logA)) !== null;
+        expect((await witnessedCommit(world)).reason).toBe("witnessed");
+        heldAtActivation.push((await peekHeldLease(world.logA)) !== null);
         await hooks.beforeActivate?.();
         await world.primary.activatePointerAndConsumeApproval(params);
         await hooks.afterActivate?.();
@@ -234,78 +130,52 @@ export function defineDrill03(stores: StoreFactory): void {
     return { world, hooks, coordinator, primary, heldAtActivation, activatedAtRelease };
   }
 
-  function publish(
-    coordinator: SerializedShellCoordinator,
-    primary: PrimaryPublicationAdapter,
-    approval: ApprovalEnvelope,
-    ids: { opId: string; intentId: string } = { opId: OP, intentId: INTENT },
-  ) {
+  type Rig = ReturnType<typeof makeRig>;
+
+  function publish(coordinator: SerializedShellCoordinator, primary: PrimaryPublicationAdapter,
+    approval: ApprovalEnvelope, ids = { opId: OP, intentId: INTENT }) {
     return coordinator.executeForwardPublication({
-      holderId: "publisher-1",
-      tokenId: "release",
-      token: TOKENS.release,
-      opId: ids.opId,
-      intentId: ids.intentId,
-      approval,
-      minShellVersion: "1.0.0",
-      publicationRev: 1,
-      primary,
-      pollIntervalMs: 0,
-      retryBackoffMs: 0,
+      holderId: "publisher-1", tokenId: "release", token: TOKENS.release, ...ids,
+      approval, minShellVersion: "1.0.0", publicationRev: 1, primary, pollIntervalMs: 0, retryBackoffMs: 0,
     });
   }
 
   let withdrawCounter = 0;
-
-  /** WithdrawEdition from another process. With `witnessBlip`, Witness B drops that one commit. */
   async function withdraw(world: ChaosWorld, options: { witnessBlip?: boolean; opId?: string } = {}) {
-    withdrawCounter += 1;
+    const id = options.opId ?? `op-withdraw-${++withdrawCounter}`;
     if (options.witnessBlip) world.witness.failNextCommits(1);
     const result = await world.newLedger().recordRestriction({
-      epoch: 1,
-      op_id: options.opId ?? `op-withdraw-${withdrawCounter}`,
-      op_type: "WITHDRAW_EDITION",
-      payload: { edition_id: EDITION },
+      epoch: 1, op_id: id, op_type: "WITHDRAW_EDITION", payload: { edition_id: EDITION },
     });
     if (options.witnessBlip) world.witness.failNextCommits(0);
     return result;
   }
 
   function takeover(world: ChaosWorld) {
-    const coordinator = new SerializedShellCoordinator(
-      PROJECT_ID,
-      world.vercel,
-      world.logA,
-      world.newLedger(),
-      world.clock.now,
-    );
+    const coordinator = new SerializedShellCoordinator(PROJECT_ID, world.vercel, world.logA, world.newLedger(), world.clock.now);
     return coordinator.recoverOrEmergencyRollback({
-      newHolderId: "takeover-1",
-      newTokenId: "takeover",
-      newToken: TOKENS.takeover,
-      rollbackTargetDeploymentId: "dpl-A",
-      rollbackTargetShellVersion: "1.0.0",
-      primaryDbRecovered: true,
-      primary: world.primary,
-      activeEditionMinShellVersions: ["1.0.0"],
-      pollIntervalMs: 0,
-      retryBackoffMs: 0,
+      newHolderId: "takeover-1", newTokenId: "takeover", newToken: TOKENS.takeover,
+      rollbackTargetDeploymentId: "dpl-A", rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: true,
+      primary: world.primary, activeEditionMinShellVersions: ["1.0.0"], pollIntervalMs: 0, retryBackoffMs: 0,
     });
   }
 
   async function leaseOf(world: ChaosWorld) {
-    const raw = (await peekHeldLease(world.logA));
+    const raw = await peekHeldLease(world.logA);
     return raw ? ExternalShellLeaseSchema.parse(JSON.parse(raw.body)) : null;
   }
 
-  /** True when a card scan for the edition would be allowed. Fail-closed reconstruction counts as "no". */
+  const auditWorld = (world: ChaosWorld) => world.witness.peekHead().then(head => auditLedger(world.logA, head));
+  const restricted = { ok: false, reason: "edition_withdrawn" };
+  const denied = { allowed: false, reason: "withdrawn_edition" };
+  const scan = (state: Parameters<typeof resolvePlay>[0]) => resolvePlay(state, { editionId: EDITION });
   async function playable(world: ChaosWorld): Promise<boolean> {
     const state = await settle(world.newLedger().reconstruct());
     if (!state.ok) {
       expect(state.error).toBeInstanceOf(RecoveryFailClosedError);
       return false;
     }
-    return resolvePlay(state.value, { editionId: EDITION }).allowed;
+    return scan(state.value).allowed;
   }
 
   /**
@@ -331,21 +201,14 @@ export function defineDrill03(stores: StoreFactory): void {
     return { ok: true, reason: "witnessed" };
   }
 
-  /** The primary holds the pointer AND has consumed the approval that pointer names. */
   function activated(world: ChaosWorld): boolean {
     const approvalId = world.primary.pointers.get(EDITION)?.approvalId;
     return approvalId !== undefined && world.primary.consumedApprovals.has(approvalId);
   }
 
-  /** decisions/<op_id> says COMMIT and it is not yet both witnessed and activated. */
-  async function activationOutstanding(world: ChaosWorld): Promise<boolean> {
-    const decision = (await readDecisions(world.logA)).get(OP)?.record.decision;
-    return decision === "COMMIT" && !((await witnessedCommit(world)).ok && activated(world));
-  }
-
-  /** While the committed activation is outstanding: lease held, shell not rolled back. */
-  async function assertLeaseRetainedWhileOutstanding(world: ChaosWorld, label: string): Promise<void> {
-    if (!(await activationOutstanding(world))) return;
+  async function assertLeaseRetainedWhileOutstanding(world: ChaosWorld, label: string) {
+    if ((await readDecisions(world.logA)).get(OP)?.record.decision !== "COMMIT") return;
+    if ((await witnessedCommit(world)).ok && activated(world)) return;
     expect(await leaseOf(world), `${label}: lease retained while the COMMIT is outstanding`).not.toBeNull();
     expect(world.vercel.productionDeploymentId, `${label}: shell not rolled back`).toBe("dpl-B");
   }
@@ -367,12 +230,11 @@ export function defineDrill03(stores: StoreFactory): void {
     expect(activated(world), "activation and approval consumption took effect").toBe(true);
   }
 
-  /** If the publisher left its lease behind, run takeovers until it is released. */
   async function resolveLease(world: ChaosWorld, label: string): Promise<string[]> {
     const statuses: string[] = [];
     for (let attempt = 0; attempt < 6 && (await peekHeldLease(world.logA)); attempt++) {
       const r = await takeover(world);
-      statuses[statuses.length] = r.status;
+      statuses.push(r.status);
       expect(await playable(world), `${label}: never playable during takeover`).toBe(false);
       await assertLeaseRetainedWhileOutstanding(world, `${label} takeover #${attempt + 1}`);
       if (r.status === "blocked_pending_primary_activation") await driveActivation(world);
@@ -381,7 +243,6 @@ export function defineDrill03(stores: StoreFactory): void {
     return statuses;
   }
 
-  /** A committed publication activates under the lease, and nothing releases it before that. */
   async function assertReleaseFollowsActivation(rig: Rig, label: string): Promise<void> {
     expect(rig.heldAtActivation, `${label}: lease held when activation starts`).not.toContain(false);
     if ((await readDecisions(rig.world.logA)).get(OP)?.record.decision !== "COMMIT") return;
@@ -389,32 +250,26 @@ export function defineDrill03(stores: StoreFactory): void {
     expect(rig.activatedAtRelease, `${label}: released only after activation`).not.toContain(false);
   }
 
-  /** A fresh publication attempt for the withdrawn edition is refused while PREPARED. */
   async function assertRetryRefused(world: ChaosWorld): Promise<void> {
-    const retry = await settle(
-      publish(world.newCoordinator(), world.primary, makeApproval(), { opId: "op-pub-retry", intentId: "intent-pub-retry" }),
-    );
+    await expect(world.primary.validatePreconditions(makeApproval())).resolves.toEqual(restricted);
+    const ids = { opId: "op-pub-retry", intentId: "intent-pub-retry" };
+    const retry = await settle(publish(world.newCoordinator(), world.primary, makeApproval(), ids));
     expect(errorName(retry)).toBe("PublicationRejectedError");
     expect(await leaseOf(world)).toBeNull();
     expect((await readDecisions(world.logA)).has("op-pub-retry")).toBe(false);
     expect(await playable(world)).toBe(false);
   }
 
-  /**
-   * The drill's safety property. `pub` is the settled publication result. Returns a short outcome
-   * label for evidence.
-   */
   async function assertWithdrawalWins(
     world: ChaosWorld,
     pub: Settled<{ status: string; ledgerSeq: number }>,
     label: string,
   ): Promise<string> {
-    const log = (await readLog(world.logA));
+    const log = await readLog(world.logA);
     const withdrawals = log.filter((e) => e.kind === "RESTRICT" && e.op_type === "WITHDRAW_EDITION");
     expect(withdrawals.length, `${label}: withdrawal recorded in Log A`).toBeGreaterThan(0);
     const firstWithdrawal = withdrawals[0]!;
     const commit = log.find((e) => e.kind === "COMMIT" && e.op_id === OP);
-
     // LIVE_VERIFIED is only legitimate when the withdrawal was sequenced after the COMMIT, i.e. it
     // landed after the coordinator's final ledger check.
     if (pub.ok) {
@@ -425,208 +280,75 @@ export function defineDrill03(stores: StoreFactory): void {
     if (!commit || firstWithdrawal.seq < commit.seq) {
       expect(pub.ok, `${label}: withdrawal sequenced first, must not be LIVE_VERIFIED`).toBe(false);
     }
-
     expect(await playable(world), `${label}: not playable right after the publication settled`).toBe(false);
     await assertLeaseRetainedWhileOutstanding(world, label);
     const takeovers = await resolveLease(world, label);
     await world.newLedger().reconcilePendingDecisions(1);
-
     const state = await world.newLedger().reconstruct();
     expect(state.withdrawnEditions.has(EDITION), `${label}: withdrawn in the final state`).toBe(true);
-    expect(resolvePlay(state, { editionId: EDITION }), label).toEqual({ allowed: false, reason: "withdrawn_edition" });
-    const audit = (await auditLedger(world.logA, (await world.witness.peekHead())));
+    expect(resolvePlay(state, { editionId: EDITION }), label).toEqual(denied);
+    const audit = await auditWorld(world);
     expect(auditViolations(audit), `${label}: audit`).toEqual([]);
     expect(audit.unwitnessedDecisions, `${label}: decisions dual-durable`).toEqual([]);
     const decision = (await readDecisions(world.logA)).get(OP)?.record.decision ?? "none";
     return `${pub.ok ? "LIVE_VERIFIED" : errorName(pub)}/${decision}${takeovers.length ? `/takeover:${takeovers.join(">")}` : ""}`;
   }
 
-  // ---------------------------------------------------------------------------------------------
-  // Publication states
-  // ---------------------------------------------------------------------------------------------
-
-  interface Expected {
-    /** Error name thrown by executeForwardPublication, or null for LIVE_VERIFIED. */
-    error: string | null;
-    /** Log A entry kinds right after the publication call settled. */
-    log: string[];
-    /** Production deployment right after the publication call settled. */
-    shell: "dpl-A" | "dpl-B";
-    /** Whether the publisher still holds the shell lease. */
-    leaseHeld: boolean;
-    decision: "none" | "ABORT" | "COMMIT";
-    /** Whether the primary DB pointer was activated by the publisher. */
-    activated: boolean;
-  }
-
   interface PublicationState {
     name: string;
-    /** "before" / "after": withdraw outside the publication call. Otherwise arm a one-shot hook. */
-    arm: "before" | "after" | ((rig: Rig, fire: () => Promise<void>) => void);
-    expected: Expected;
+    arm: "before" | "after" | ((rig: Rig, fire: Fire) => void);
+    decision: "none" | "ABORT" | "COMMIT";
+    log: string[];
+    live?: boolean;
   }
-
-  const REJECTED_BEFORE_PROPOSE: Expected = {
-    error: "PublicationRejectedError",
-    log: ["RESTRICT", "ABORT"],
-    shell: "dpl-A",
-    leaseHeld: false,
-    decision: "ABORT",
-    activated: false,
+  type Arm = Exclude<PublicationState["arm"], string>;
+  const validated = (step: number): Arm => ({ hooks }, fire) => {
+    hooks.afterValidate = async n => { if (n === step) await fire(); };
   };
-  // The withdrawal lands around the COMMIT, which stands. The publisher activates under its lease,
-  // releases, and then reports the publication as rejected.
-  const REJECTED_AFTER_COMMIT: Expected = {
-    error: "PublicationRejectedError",
-    log: ["PROPOSE", "RESTRICT", "COMMIT"],
-    shell: "dpl-B",
-    leaseHeld: false,
-    decision: "COMMIT",
-    activated: true,
+  const witnessed = (step: number): Arm => ({ hooks }, fire) => {
+    hooks.afterWitnessCommit = async n => { if (n === step) await fire(); };
   };
-  const LIVE: Expected = {
-    error: null,
-    log: ["PROPOSE", "COMMIT", "RESTRICT"],
-    shell: "dpl-B",
-    leaseHeld: false,
-    decision: "COMMIT",
-    activated: true,
+  const written = (match: (key: string, body: string) => boolean): Arm => ({ hooks }, fire) => {
+    hooks.afterPut = async (key, body) => { if (match(key, body)) await fire(); };
   };
-
+  const entry = (kind: string) => written((key, body) => key.startsWith("log/seq-") && JSON.parse(body).kind === kind);
+  const phase = (value: string) => written((key, body) => key === SHELL_LEASE_KEY && JSON.parse(body).dispatch?.phase === value);
+  const early = { decision: "ABORT" as const, log: ["RESTRICT", "ABORT"] };
+  const proposed = { ...early, log: ["PROPOSE", "RESTRICT", "ABORT"] };
+  const committed = { decision: "COMMIT" as const, log: ["PROPOSE", "RESTRICT", "COMMIT"] };
+  const late = { ...committed, log: ["PROPOSE", "COMMIT", "RESTRICT"] };
+  const live = { ...late, live: true };
   const STATES: PublicationState[] = [
-    {
-      name: "01 PREPARED, before the first precondition check",
-      arm: "before",
-      expected: { error: "PublicationRejectedError", log: ["RESTRICT"], shell: "dpl-A", leaseHeld: false, decision: "none", activated: false },
-    },
-    {
-      name: "02 PREPARED, preconditions passed, lease not yet acquired",
-      arm: (rig, fire) => {
-        rig.hooks.afterValidate = async (n) => {
-          if (n === 1) await fire();
-        };
-      },
-      expected: REJECTED_BEFORE_PROPOSE,
-    },
-    {
-      name: "03 lease acquired, promote not yet sent",
-      arm: (rig, fire) => {
-        rig.hooks.afterPut = async (key) => {
-          if (key === SHELL_LEASE_KEY) await fire();
-        };
-      },
-      expected: REJECTED_BEFORE_PROPOSE,
-    },
-    {
-      name: "04 shell promote in flight (alias job in progress)",
-      arm: (rig, fire) => {
-        rig.world.vercel.settleAfterPolls = 2;
-        rig.hooks.afterPromote = async () => {
-          expect(rig.world.vercel.lastAliasRequest?.jobStatus).toBe("in-progress");
-          expect(rig.world.vercel.productionDeploymentId).toBe("dpl-A");
-          await fire();
-        };
-      },
-      expected: REJECTED_BEFORE_PROPOSE,
-    },
-    {
-      name: "05 shell settled, post-settle check passed, pre-PROPOSE",
-      arm: (rig, fire) => {
-        rig.hooks.afterValidate = async (n) => {
-          if (n === 2) await fire();
-        };
-      },
-      expected: { ...REJECTED_BEFORE_PROPOSE, log: ["RESTRICT", "PROPOSE", "ABORT"] },
-    },
-    {
-      name: "06 PROPOSE in Log A, not yet witnessed",
-      arm: (rig, fire) => {
-        rig.hooks.afterPut = async (key, body) => {
-          if (key.startsWith("log/seq-") && isKind(body, "PROPOSE")) await fire();
-        };
-      },
-      // The withdrawal's witness call covers the PROPOSE too, so the publisher carries on, sees
-      // the withdrawal and aborts.
-      expected: { ...REJECTED_BEFORE_PROPOSE, log: ["PROPOSE", "RESTRICT", "ABORT"] },
-    },
-    {
-      name: "07 PROPOSED and witnessed",
-      arm: (rig, fire) => {
-        rig.hooks.afterWitnessCommit = async (n) => {
-          if (n === 1) await fire();
-        };
-      },
-      expected: { ...REJECTED_BEFORE_PROPOSE, log: ["PROPOSE", "RESTRICT", "ABORT"] },
-    },
-    {
-      name: "08 PROPOSED, pre-COMMIT check passed",
-      arm: (rig, fire) => {
-        rig.hooks.afterValidate = async (n) => {
-          if (n === 3) await fire();
-        };
-      },
-      expected: REJECTED_AFTER_COMMIT,
-    },
-    {
-      name: "09 decision mutex written, COMMIT not yet in Log A",
-      arm: (rig, fire) => {
-        rig.hooks.afterPut = async (key) => {
-          if (key === decisionKey(OP)) await fire();
-        };
-      },
-      expected: REJECTED_AFTER_COMMIT,
-    },
-    {
-      name: "10 COMMIT in Log A, not yet witnessed",
-      arm: (rig, fire) => {
-        rig.hooks.afterPut = async (key, body) => {
-          if (key.startsWith("log/seq-") && isKind(body, "COMMIT")) await fire();
-        };
-      },
-      // The withdrawal's witness call covers the COMMIT too: it is as irrevocable as state 11.
-      expected: REJECTED_AFTER_COMMIT,
-    },
-    {
-      name: "11 COMMIT witnessed, final ledger check not yet run",
-      arm: (rig, fire) => {
-        rig.hooks.afterWitnessCommit = async (n) => {
-          if (n === 2) await fire();
-        };
-      },
-      expected: { ...REJECTED_AFTER_COMMIT, log: ["PROPOSE", "COMMIT", "RESTRICT"] },
-    },
-    {
-      name: "12 final check passed, primary activation in flight",
-      arm: (rig, fire) => {
-        rig.hooks.beforeActivate = fire;
-      },
-      expected: LIVE,
-    },
-    {
-      name: "13 primary activated, lease not yet released (LIVE_VERIFIED imminent)",
-      arm: (rig, fire) => {
-        rig.hooks.afterActivate = fire;
-      },
-      expected: LIVE,
-    },
-    {
-      name: "14 after completion (LIVE_VERIFIED returned)",
-      arm: "after",
-      expected: LIVE,
-    },
+    { name: "01 before preconditions", arm: "before", decision: "none", log: ["RESTRICT"] },
+    { name: "02 preconditions passed", arm: validated(1), ...early },
+    { name: "03 lease acquired", arm: phase("PREPARED"), ...early },
+    { name: "03b dispatch recorded before promote", arm: phase("DISPATCHING"), ...early },
+    { name: "04 alias in progress", ...early, arm: ({ world, hooks }, fire) => {
+      world.vercel.settleAfterPolls = 2;
+      hooks.afterPromote = async () => {
+        expect(world.vercel.lastAliasRequest?.jobStatus).toBe("in-progress");
+        expect(world.vercel.productionDeploymentId).toBe("dpl-A");
+        await fire();
+      };
+    } },
+    { name: "04b accepted before polling", arm: phase("ACCEPTED"), ...early },
+    { name: "04c settled before revalidation", arm: phase("SETTLED"), ...early },
+    { name: "05 post-settlement check passed", arm: validated(2), ...early, log: ["RESTRICT", "PROPOSE", "ABORT"] },
+    { name: "06 PROPOSE in Log A", arm: entry("PROPOSE"), ...proposed },
+    { name: "07 PROPOSE witnessed", arm: witnessed(1), ...proposed },
+    { name: "08 pre-COMMIT check passed", arm: validated(3), ...committed },
+    { name: "09 decision recorded", arm: written(key => key === decisionKey(OP)), ...committed },
+    { name: "10 COMMIT in Log A", arm: entry("COMMIT"), ...late },
+    { name: "11 COMMIT witnessed", arm: witnessed(2), ...late },
+    { name: "12 before activation", arm: ({ hooks }, fire) => { hooks.beforeActivate = fire; }, ...live },
+    { name: "13 activated before release", arm: ({ hooks }, fire) => { hooks.afterActivate = fire; }, ...live },
+    { name: "14 after LIVE_VERIFIED", arm: "after", ...live },
   ];
-
-  interface StateRun {
-    rig: Rig;
-    approval: ApprovalEnvelope;
-    pub: Settled<{ status: "LIVE_VERIFIED"; ledgerSeq: number; productionDeploymentId: string }>;
-    fired: number;
-  }
 
   async function runState(
     state: PublicationState,
     options: { withPrimaryHook?: boolean; witnessBlip?: boolean } = {},
-  ): Promise<StateRun> {
+  ) {
     const rig = makeRig({ withPrimaryHook: options.withPrimaryHook });
     const approval = makeApproval();
     let fired = 0;
@@ -645,71 +367,47 @@ export function defineDrill03(stores: StoreFactory): void {
     return { rig, approval, pub, fired };
   }
 
-  /** States where a withdrawal lands around a COMMIT that stands. */
-  const COMMITTED_THEN_REJECTED = STATES.filter((state) => /^(08|09|10|11) /.test(state.name));
-
-  describe("Drill 3: concurrent WithdrawEdition at every publication state", () => {
-    it.each(STATES.filter((state) => !COMMITTED_THEN_REJECTED.includes(state)))("$name", async (state) => {
+  describe("Drill 3: concurrent WithdrawEdition across publication", () => {
+    it.each(STATES)("$name", async state => {
       const { rig, approval, pub, fired } = await runState(state);
       const { world } = rig;
-      const { expected } = state;
-      expect(fired, "withdrawal hook fired exactly once").toBe(1);
-
-      // Exact designed outcome for this state.
-      expect(errorName(pub)).toBe(expected.error);
-      expect((await readLog(world.logA)).map((e) => e.kind)).toEqual(expected.log);
-      expect(world.vercel.productionDeploymentId).toBe(expected.shell);
-      expect((await leaseOf(world)) !== null).toBe(expected.leaseHeld);
-      expect((await readDecisions(world.logA)).get(OP)?.record.decision ?? "none").toBe(expected.decision);
-      expect(world.primary.pointers.has(EDITION)).toBe(expected.activated);
-      expect(world.primary.consumedApprovals.has(approval.approval_id)).toBe(expected.activated);
+      const log = await readLog(world.logA);
+      const committed = state.decision === "COMMIT";
+      expect(fired).toBe(1);
+      expect(errorName(pub)).toBe(state.live ? null : "PublicationRejectedError");
+      expect(log.map(e => e.kind)).toEqual(state.log);
+      expect(world.vercel.productionDeploymentId).toBe(committed ? "dpl-B" : "dpl-A");
+      expect((await readDecisions(world.logA)).get(OP)?.record.decision ?? "none").toBe(state.decision);
       expect(world.primary.withdrawnEditions.has(EDITION)).toBe(true);
-
-      const mutations = world.vercel.mutationCalls().map((c) => c.method);
+      const mutations = world.vercel.mutationCalls().map(c => c.method);
       if (state.arm === "before") {
-        // Rejected while PREPARED: no lease was ever taken and the shell was never touched.
         expect(mutations).toEqual([]);
         expect(world.logA.opCounts.putIfAbsent).toBe(1);
-      } else if (expected.decision === "ABORT") {
-        // Withdrawal caught before COMMIT: ABORT sealed first, then the shell is rolled back.
+      } else if (!committed) {
         expect(mutations).toEqual(["promote", "rollback"]);
-        const abort = (await readLog(world.logA)).find((e) => e.kind === "ABORT")!;
-        const proposed = expected.log.includes("PROPOSE");
-        expect(abort.ref_intent_id).toBe(proposed ? undefined : INTENT);
-        expect(typeof abort.ref_seq).toBe(proposed ? "number" : "undefined");
+        const abort = log.find(e => e.kind === "ABORT")!;
+        const proposal = log.find(e => e.kind === "PROPOSE");
+        expect(abort.ref_intent_id).toBe(proposal ? undefined : INTENT);
+        expect(abort.ref_seq).toBe(proposal?.seq);
       } else {
         expect(mutations).toEqual(["promote"]);
+        expect((await witnessedCommit(world)).reason).toBe("witnessed");
+        if (!state.live && !activated(world)) {
+          await assertLeaseRetainedWhileOutstanding(world, state.name);
+          expect((await takeover(world)).status).toBe("blocked_pending_primary_activation");
+          await assertLeaseRetainedWhileOutstanding(world, state.name);
+          expect(await playable(world)).toBe(false);
+          await driveActivation(world);
+        }
+        expect(activated(world)).toBe(true);
       }
-
+      if (!committed || state.live) expect(await leaseOf(world)).toBeNull();
+      expect(world.primary.pointers.has(EDITION)).toBe(committed);
+      expect(world.primary.consumedApprovals.has(approval.approval_id)).toBe(committed);
       await assertWithdrawalWins(world, pub, state.name);
       await assertReleaseFollowsActivation(rig, state.name);
       await assertRetryRefused(world);
     });
-
-    for (const state of COMMITTED_THEN_REJECTED) {
-      it(`state ${state.name}: playback stays denied AND the lease is retained while the committed activation is outstanding`, async () => {
-          const { rig, approval, pub, fired } = await runState(state);
-          const { world } = rig;
-          expect(fired).toBe(1);
-          expect(pub.ok).toBe(false);
-          expect(await playable(world)).toBe(false);
-          expect((await witnessedCommit(world)).reason).toBe("witnessed");
-          // A publisher may release only after activating; otherwise it must keep the lease.
-          if (!activated(world)) {
-            await assertLeaseRetainedWhileOutstanding(world, state.name);
-            expect((await takeover(world)).status).toBe("blocked_pending_primary_activation");
-            await assertLeaseRetainedWhileOutstanding(world, `${state.name} blocked takeover`);
-            expect(await playable(world)).toBe(false);
-            await driveActivation(world);
-          }
-          expect(activated(world)).toBe(true);
-          expect(world.primary.consumedApprovals.has(approval.approval_id)).toBe(true);
-          await assertWithdrawalWins(world, pub, state.name);
-          await assertReleaseFollowsActivation(rig, state.name);
-          await assertRetryRefused(world);
-        });
-    }
-
     it("an activation that returns without taking effect keeps the lease: the release needs confirmation", async () => {
       const rig = makeRig();
       const silent: PrimaryPublicationAdapter = { ...rig.primary, activatePointerAndConsumeApproval: async () => {} };
@@ -720,24 +418,22 @@ export function defineDrill03(stores: StoreFactory): void {
       expect(await leaseOf(rig.world)).not.toBeNull();
       expect(rig.activatedAtRelease).toEqual([]);
     });
-
-    it("state 06: the publisher aborts and releases by itself, without ever exposing the edition", async () => {
-      const { rig } = await runState(STATES[5]!);
+    it("state 06: the publisher aborts and releases with playback denied", async () => {
+      const { rig } = await runState(STATES.find(s => s.name.startsWith("06 "))!);
       const { world } = rig;
       expect(await leaseOf(world)).toBeNull();
       expect((await readDecisions(world.logA)).get(OP)!.record).toMatchObject({ decision: "ABORT", ref_seq: 1 });
       expect(world.vercel.productionDeploymentId).toBe("dpl-A");
       expect(await playable(world)).toBe(false);
-      const audit = (await auditLedger(world.logA, (await world.witness.peekHead())));
+      const audit = await auditWorld(world);
       expect(audit).toMatchObject({ commits: 0, aborts: 1 });
       expect(auditViolations(audit)).toEqual([]);
     });
-
     it("records the state matrix", async () => {
       const outcomes: Record<string, string> = {};
       for (const state of STATES) {
         const { rig, pub } = await runState(state);
-        outcomes[state.name.slice(0, 2)] = await assertWithdrawalWins(rig.world, pub, state.name);
+        outcomes[state.name.split(" ")[0]!] = await assertWithdrawalWins(rig.world, pub, state.name);
       }
       expect(Object.keys(outcomes)).toHaveLength(STATES.length);
       const live = Object.values(outcomes).filter((o) => o.startsWith("LIVE_VERIFIED")).length;
@@ -752,7 +448,6 @@ export function defineDrill03(stores: StoreFactory): void {
       { label: "primary DB unaware of the withdrawal (ledger not hooked)", withPrimaryHook: false, witnessBlip: false },
       { label: "Witness B drops the commit AND the primary is unaware", withPrimaryHook: false, witnessBlip: true },
     ];
-
     it.each(MODES)("every publication state, $label", async (mode) => {
       const tally: Record<string, number> = {};
       for (const state of STATES) {
@@ -761,19 +456,47 @@ export function defineDrill03(stores: StoreFactory): void {
         const outcome = await assertWithdrawalWins(rig.world, pub, `${state.name} [${mode.label}]`);
         const key = outcome.split("/")[0] ?? "unknown";
         tally[key] = (tally[key] ?? 0) + 1;
-        if (pub.ok) expect(["12", "13", "14"], state.name).toContain(state.name.slice(0, 2));
+        if (pub.ok) expect(["12", "13", "14"], state.name).toContain(state.name.split(" ")[0]!);
       }
       expect(tally.LIVE_VERIFIED).toBe(3);
       evidence[`modes:${mode.label}`] = tally;
     });
-
+    it("keeps the primary restricted as a stale grant commits during finalization", async () => {
+      const world = newWorld(), { primary, ledger, logA } = world;
+      const payload = pointerPayload(EDITION, { approval_id: makeApproval().approval_id });
+      const proposal = await ledger.proposeGrant({ epoch: 1, op_id: OP, op_type: "EDITION_POINTER_SET", payload });
+      const check = async (pending: boolean) => {
+        expect(primary.pendingDurable.has(`WITHDRAW_EDITION:${EDITION}`)).toBe(pending);
+        await expect(primary.validatePreconditions(makeApproval())).resolves.toEqual(restricted);
+      };
+      const mark = primary.markPendingDurable.bind(primary), finish = primary.finalizeRestriction.bind(primary);
+      primary.markPendingDurable = async (...args) => {
+        await mark(...args);
+        expect((await readLog(logA)).map(e => e.kind)).toEqual(["PROPOSE"]);
+        await check(true);
+        await expect(driveActivation(world)).rejects.toThrow("no decision mutex");
+        expect(activated(world)).toBe(false);
+      };
+      primary.finalizeRestriction = async (...args) => {
+        await check(true);
+        const commit = await ledger.commitGrant({ epoch: 1, op_id: OP, ref_seq: proposal.entry.seq });
+        expect(commit.witnessed).toBe(true);
+        expect(commit.entry.seq).toBe(args[2] + 1);
+        await driveActivation(world);
+        await check(true);
+        await finish(...args);
+      };
+      expect((await withdraw(world)).witnessed).toBe(true);
+      expect(activated(world)).toBe(true);
+      await check(false);
+      expect(scan(await world.newLedger().reconstruct())).toEqual(denied);
+    });
     it("withdrawal while Witness B is down still restricts, and stays restricted when B returns", async () => {
       const world = newWorld();
       const live = await publish(world.coordinator, world.primary, makeApproval());
       expect(live.status).toBe("LIVE_VERIFIED");
       expect(await playable(world)).toBe(true);
       const witnessedBefore = (await world.witness.peekHead())!.seq;
-
       world.witness.unavailable = true;
       const result = await withdraw(world);
       expect(result.witnessed).toBe(false);
@@ -785,60 +508,48 @@ export function defineDrill03(stores: StoreFactory): void {
       // With B unreachable the ledger cannot be reconstructed at all: fail closed, not playable.
       await expect(world.newLedger().reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
       expect(await playable(world)).toBe(false);
-
       world.witness.unavailable = false;
       const state = await world.newLedger().reconstruct();
       expect(state.witnessedSeq).toBe(witnessedBefore);
       expect(state.logASeq).toBe(witnessedBefore + 1);
       expect(state.withdrawnEditions.has(EDITION)).toBe(true);
-      expect(resolvePlay(state, { editionId: EDITION })).toEqual({ allowed: false, reason: "withdrawn_edition" });
-
+      expect(scan(state)).toEqual(denied);
       // A republication attempt is refused, and a raw pointer grant cannot un-restrict either.
-      const retry = await settle(
-        publish(world.newCoordinator(), world.primary, makeApproval(), { opId: "op-pub-2", intentId: "intent-pub-2" }),
-      );
-      expect(errorName(retry)).toBe("PublicationRejectedError");
+      await assertRetryRefused(world);
       await grant(world.newLedger(), "op-raw-pointer", "EDITION_POINTER_SET", pointerPayload(EDITION, { publication_rev: 2 }));
       expect(await playable(world)).toBe(false);
-      expect(auditViolations((await auditLedger(world.logA, (await world.witness.peekHead()))))).toEqual([]);
+      expect(auditViolations(await auditWorld(world))).toEqual([]);
     });
-
     it("an unwitnessed COMMIT expands nothing, while an unwitnessed withdrawal of the same edition restricts", async () => {
       const world = newWorld();
       const prop = await world.ledger.proposeGrant({
-        epoch: 1,
-        op_id: OP,
-        op_type: "EDITION_POINTER_SET",
-        payload: pointerPayload(EDITION),
+        epoch: 1, op_id: OP, op_type: "EDITION_POINTER_SET", payload: pointerPayload(EDITION),
       });
       world.witness.failNextCommits(2);
       const commit = await world.ledger.commitGrant({ epoch: 1, op_id: OP, ref_seq: prop.entry.seq });
       const wd = await withdraw(world);
       expect([commit.witnessed, wd.witnessed]).toEqual([false, false]);
-
       let state = await world.newLedger().reconstruct();
       expect(state.witnessedSeq).toBe(1);
       expect(state.editions.has(EDITION)).toBe(false);
       expect(state.pendingLogACommits.has(OP)).toBe(true);
       expect(state.withdrawnEditions.has(EDITION)).toBe(true);
-
       // Forward-witnessing the COMMIT later does not beat the withdrawal that followed it.
       await world.newLedger().reconcilePendingDecisions(1);
       state = await world.newLedger().reconstruct();
       expect(state.pendingLogACommits.size).toBe(0);
-      expect(resolvePlay(state, { editionId: EDITION })).toEqual({ allowed: false, reason: "withdrawn_edition" });
-      expect(auditViolations(await auditLedger(world.logA, await world.witness.peekHead()))).toEqual([]);
+      expect(scan(state)).toEqual(denied);
+      expect(auditViolations(await auditWorld(world))).toEqual([]);
     });
   });
 
   describe("Drill 3: truly concurrent withdrawal (seeded interleaving, no pause points)", () => {
-    it.each([11, 12, 13])("seed %i: withdrawal fired at every store-operation index of a publication", async (seed) => {
+    it.each([11, 12, 13])("seed %i: schedule withdrawal at each Log A index and after publication", async (seed) => {
       // Control: how many store operations a fault-free publication performs.
       const control = newWorld();
       await publish(control.coordinator, control.primary, makeApproval());
       const opsPerPublication = Object.values(control.logA.opCounts).reduce((a, b) => a + b, 0);
       expect(opsPerPublication).toBeGreaterThan(20);
-
       const tally: Record<string, number> = {};
       let lateFires = 0;
       let runs = 0;
@@ -869,11 +580,9 @@ export function defineDrill03(stores: StoreFactory): void {
           const wd = await settle(pending as ReturnType<typeof withdraw>);
           world.logA.clearFaults();
           expect(wd.ok, `${label}: withdrawal itself must not fail`).toBe(true);
-
           const outcome = await assertWithdrawalWins(world, pub, label);
           const key = outcome.split("/")[0] ?? "unknown";
           tally[key] = (tally[key] ?? 0) + 1;
-
           // Observation (not a safety violation): the coordinator's last check is ledger-only, so
           // it can report LIVE_VERIFIED while the primary already holds the withdrawal as
           // PENDING_DURABLE, as long as the RESTRICT entry is sequenced after the COMMIT.
@@ -894,19 +603,16 @@ export function defineDrill03(stores: StoreFactory): void {
 
   describe("Drill 3: N concurrent duplicate withdrawals of the same edition", () => {
     const N = 8;
-
     async function publishedWorld(seed: number): Promise<ChaosWorld> {
       const world = newWorld({ store: { interleave: { random: seededRandom(seed) } } });
       await grant(world.ledger, "op-pointer", "EDITION_POINTER_SET", pointerPayload(EDITION));
       expect(await playable(world)).toBe(true);
       return world;
     }
-
     it.each([1, 2, 3, 4, 5, 6])("seed %i: all land, chain intact, state identical to a single withdrawal", async (seed) => {
       const reference = await publishedWorld(seed);
       await withdraw(reference);
       const referenceDigest = stateDigest(await reference.newLedger().reconstruct());
-
       for (const sameOpId of [false, true]) {
         const world = await publishedWorld(seed);
         const results = await Promise.all(
@@ -916,14 +622,13 @@ export function defineDrill03(stores: StoreFactory): void {
         );
         const label = `seed ${seed} sameOpId=${sameOpId}`;
         expect(results.filter((r) => !r.ok), label).toEqual([]);
-
-        const log = (await readLog(world.logA));
+        const log = await readLog(world.logA);
         const restrictions = log.filter((e) => e.kind === "RESTRICT");
         // One op_id is one restriction however many callers send it.
         const expected = sameOpId ? 1 : N;
         expect(restrictions, label).toHaveLength(expected);
         expect(restrictions.map((e) => e.seq), label).toEqual(Array.from({ length: expected }, (_, i) => i + 3));
-        const audit = (await auditLedger(world.logA, (await world.witness.peekHead())));
+        const audit = await auditWorld(world);
         expect(auditViolations(audit), label).toEqual([]);
         // Whatever order the witness commits raced in, the head ends on the last entry and never regressed.
         expect((await world.witness.peekHead())?.seq, label).toBe(log.length);
@@ -931,9 +636,8 @@ export function defineDrill03(stores: StoreFactory): void {
         expect([...seqs].sort((a, b) => a - b), label).toEqual(seqs);
         // Every caller is told its restriction is witnessed, including the overtaken ones.
         expect(results.filter((r) => r.ok && r.value.witnessed), label).toHaveLength(N);
-
         const state = await world.newLedger().reconstruct();
-        expect(resolvePlay(state, { editionId: EDITION }), label).toEqual({ allowed: false, reason: "withdrawn_edition" });
+        expect(resolvePlay(state, { editionId: EDITION }), label).toEqual(denied);
         expect(stateDigest(state), label).toBe(referenceDigest);
         expect(world.primary.withdrawnEditions.has(EDITION), label).toBe(true);
       }
@@ -948,50 +652,40 @@ export function defineDrill03(stores: StoreFactory): void {
       expect(await playable(world)).toBe(false);
       return world;
     }
-
     it("reinstate first, withdraw second: the later withdrawal wins", async () => {
       const world = await withdrawnWorld();
       const reinstated = await grant(world.ledger, "op-reinstate", "REINSTATE_EDITION", { edition_id: EDITION });
       expect(reinstated.witnessed).toBe(true);
       expect(await playable(world)).toBe(true);
-
       await withdraw(world);
       const state = await world.newLedger().reconstruct();
-      expect(resolvePlay(state, { editionId: EDITION })).toEqual({ allowed: false, reason: "withdrawn_edition" });
-      expect(auditViolations((await auditLedger(world.logA, (await world.witness.peekHead()))))).toEqual([]);
+      expect(scan(state)).toEqual(denied);
+      expect(auditViolations(await auditWorld(world))).toEqual([]);
     });
-
     it("withdraw lands between the reinstatement's PROPOSE and COMMIT: the stale reinstatement cannot reverse it", async () => {
       const world = await withdrawnWorld();
       const prop = await world.ledger.proposeGrant({
-        epoch: 1,
-        op_id: "op-reinstate",
-        op_type: "REINSTATE_EDITION",
-        payload: { edition_id: EDITION },
+        epoch: 1, op_id: "op-reinstate", op_type: "REINSTATE_EDITION", payload: { edition_id: EDITION },
       });
       const second = await withdraw(world);
       expect(second.entry.seq).toBeGreaterThan(prop.entry.seq);
       const commit = await world.ledger.commitGrant({ epoch: 1, op_id: "op-reinstate", ref_seq: prop.entry.seq });
       expect(commit.witnessed).toBe(true);
-
       const state = await world.newLedger().reconstruct();
       expect(state.withdrawnEditions.has(EDITION)).toBe(true);
-      expect(resolvePlay(state, { editionId: EDITION })).toEqual({ allowed: false, reason: "withdrawn_edition" });
-
+      expect(scan(state)).toEqual(denied);
       // Only a reinstatement proposed AFTER the newest withdrawal lifts it.
       await grant(world.ledger, "op-reinstate-2", "REINSTATE_EDITION", { edition_id: EDITION });
       expect(await playable(world)).toBe(true);
     });
-
     it("withdraw second, reinstate proposed after it: reinstatement is the newer intent and lifts it", async () => {
       const world = await withdrawnWorld();
       await withdraw(world);
       await grant(world.ledger, "op-reinstate", "REINSTATE_EDITION", { edition_id: EDITION });
       const state = await world.newLedger().reconstruct();
       expect(state.withdrawnEditions.has(EDITION)).toBe(false);
-      expect(resolvePlay(state, { editionId: EDITION })).toEqual({ allowed: true, reason: "active" });
+      expect(scan(state)).toEqual({ allowed: true, reason: "active" });
     });
-
     it("seeded concurrent race: playable only if the reinstatement was PROPOSED after the last withdrawal", async () => {
       const tally = { withdrawal_wins: 0, reinstatement_newer: 0 };
       for (let seed = 1; seed <= 24; seed++) {
@@ -1004,16 +698,14 @@ export function defineDrill03(stores: StoreFactory): void {
         ]);
         expect(reinstate.ok && second.ok, `seed ${seed}`).toBe(true);
         await world.newLedger().reconcilePendingDecisions(1);
-
-        const log = (await readLog(world.logA));
+        const log = await readLog(world.logA);
         const proposeSeq = log.find((e) => e.kind === "PROPOSE" && e.op_id === "op-reinstate")!.seq;
         const lastWithdrawSeq = Math.max(...log.filter((e) => e.kind === "RESTRICT").map((e) => e.seq));
         const withdrawalNewer = lastWithdrawSeq > proposeSeq;
-
         const state = await world.newLedger().reconstruct();
         expect(state.withdrawnEditions.has(EDITION), `seed ${seed}`).toBe(withdrawalNewer);
-        expect(resolvePlay(state, { editionId: EDITION }).allowed, `seed ${seed}`).toBe(!withdrawalNewer);
-        const audit = (await auditLedger(world.logA, (await world.witness.peekHead())));
+        expect(scan(state).allowed, `seed ${seed}`).toBe(!withdrawalNewer);
+        const audit = await auditWorld(world);
         expect(auditViolations(audit), `seed ${seed}`).toEqual([]);
         expect(audit.unwitnessedDecisions, `seed ${seed}`).toEqual([]);
         tally[withdrawalNewer ? "withdrawal_wins" : "reinstatement_newer"] += 1;
