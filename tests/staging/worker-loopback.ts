@@ -30,9 +30,11 @@ const run = workerDrills(async input => {
     assert.equal(input.ledger.seq, 1);
     assert.match(input.ledger.headHash, /^[0-9a-f]{64}$/);
   }
+  const folder = process.env.WRONG_ORDER ? "other" : input.orderId;
   const results = {
     prepare: {
-      artworkUrl: "https://example.invalid/print/test.jpg", artworkSha256: "a".repeat(64),
+      artworkUrl: `https://synthetic.r2.cloudflarestorage.com/media-staging-abcdef/drills/123-2/orders/${folder}/artwork.jpg`,
+      artworkSha256: "a".repeat(64),
       artworkExpiresAt: new Date(Date.now() + 172800000).toISOString(),
     },
     begin: { generation: process.env.FAIL_CHILD === "generation" ? 1 : 2 },
@@ -42,7 +44,7 @@ const run = workerDrills(async input => {
     },
     cleanup: {},
   };
-  return { requests: { logA: input.op === "begin" ? 0 : 2, postgres: 3 }, result: results[input.op] };
+  return { requests: { logA: input.op === "begin" ? 0 : 2, postgres: input.op === "cleanup" ? 0 : 3 }, result: results[input.op] };
 });
 const checks = await run["drill-08-deletion-active-worker"]().finally(cleanup);
 console.log(JSON.stringify({ checks, calls, requests }));

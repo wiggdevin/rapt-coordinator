@@ -34,7 +34,9 @@ const ticket = z.object({
 async function worker(callDeletion: CallDeletion) {
   guard();
   guardPostgres();
-  assert(env.PRODIGI_API_KEY?.trim() && env.PRINT_ASSET_ALLOWED_HOSTS && !env.PRINT_CALLBACK_BASE_URL);
+  assert(env.PRODIGI_API_KEY?.trim() && env.R2_BUCKET_MEDIA?.trim() && !env.PRINT_CALLBACK_BASE_URL);
+  const scope = `${env.CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com/${env.R2_BUCKET_MEDIA}/${env.RAPT_STORE_PREFIX}orders/`;
+  assert(env.PRINT_ASSET_ALLOWED_HOSTS?.split(",").some(rule => rule.trim() === scope));
   assert(!env.PRODIGI_BASE_URL || env.PRODIGI_BASE_URL === sandbox + "/v4.0");
   const orderId = "drill8-" + env.GITHUB_RUN_ID + "-" + env.GITHUB_RUN_ATTEMPT;
   assert(orderId.length <= 64);
@@ -55,10 +57,10 @@ async function worker(callDeletion: CallDeletion) {
   const writer = new Client({ connectionString: database });
   let queue: PostgresPrintQueue | undefined;
   let restriction: Restriction | undefined;
-  let childFailed = false, submitted = false;
   let privateChecks: Pick<z.infer<typeof ticket>, "objects_and_versions_absent" | "receipt_provisional_while_vendor_outstanding"> | undefined;
   let saved: StoredOrder | null = null;
-  let fenced = false, cancelled = false, outstanding = false, prepared = false, cancelSent = false;
+  let childFailed = false, submitted = false, fenced = false;
+  let cancelled = false, outstanding = false, cancelSent = false;
   async function child(input: ChildRequest) {
     // An uncounted child attempt invalidates the entire proof, even on retry.
     try {
@@ -79,14 +81,13 @@ async function worker(callDeletion: CallDeletion) {
     await writer.connect();
     queue = await PostgresPrintQueue.open({ schema, retryLimit: 1,
       limits: { prodigi: { concurrency: 1, requestsPerHour: 3600 } } });
-    const workQueue = queue;
     const table = schema + ".orders";
     await db.query(`CREATE TABLE ${table} (id text PRIMARY KEY, generation int, state text)`);
     await db.query(`INSERT INTO ${table} VALUES ($1,1,'working')`, [orderId]);
     const complete = (state: string) => writer.query(
       `UPDATE ${table} SET state=$3 WHERE id=$1 AND generation=$2 AND state='working'`, [orderId, identity.generation, state]);
-    prepared = true;
     const art = artwork.parse(await child({ ...identity, op: "prepare" }));
+    assert(new URL(art.artworkUrl).href.startsWith(`https://${scope}${orderId}/`));
     const vendor = new ProdigiFulfillmentAdapter({
       sandbox: true, timeoutMs: 15000,
       fetchImpl(input, init) {
@@ -115,11 +116,10 @@ async function worker(callDeletion: CallDeletion) {
         artworkExpiresAt: new Date(art.artworkExpiresAt),
       }),
       async recordOrder(_, order) {
-        // Hold the active submit after acceptance until an independent session
-        // commits deletion. Even a failed witness check must trigger cleanup.
+        // Pause after acceptance. A failed witness check must still trigger cancellation.
         saved = { order, acceptedAt: new Date(), disposition: "cleanup" };
         try {
-          assert.equal((await workQueue.stats()).active, 1);
+          assert.equal((await queue?.stats())?.active, 1);
           const { generation } = z.object({ generation: z.literal(identity.generation + 1) }).strict()
             .parse(await child({ ...identity, op: "begin" }));
           assert.equal((await db.query(`UPDATE ${table} SET state='DELETING', generation=$2
@@ -156,7 +156,7 @@ async function worker(callDeletion: CallDeletion) {
   } finally {
     try {
       try { await queue?.stop(); }
-      finally { if (prepared) await child({ ...identity, op: "cleanup" }); }
+      finally { await child({ ...identity, op: "cleanup" }); }
     } finally {
       try { if (queue) await db.query(`DROP SCHEMA ${schema} CASCADE`); }
       finally {

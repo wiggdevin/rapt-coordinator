@@ -22,9 +22,17 @@ roles and the staging database remain outside this check.
 
 Spread `workerDrills(callDeletion)` from `worker.ts` after the database drills.
 Run serially because SQL counting observes the runner's pg connections.
-Use the loopback Postgres settings above, a sandbox-only `PRODIGI_API_KEY`
-and `PRINT_ASSET_ALLOWED_HOSTS` restricted to synthetic artwork. Leave callbacks
-unset. The worker accepts only `https://api.sandbox.prodigi.com/v4.0`.
+Use the loopback Postgres settings above and a sandbox-only `PRODIGI_API_KEY`.
+Leave callbacks unset. The worker accepts only `https://api.sandbox.prodigi.com/v4.0`.
+
+After deriving `RAPT_STORE_PREFIX` as `drills/<run-id>-<attempt>/`, include
+`<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com/<R2_BUCKET_MEDIA>/<RAPT_STORE_PREFIX>orders/`
+in `PRINT_ASSET_ALLOWED_HOSTS`. Keep the same prefix for all four calls.
+The worker checks that the signed URL is inside this order's folder.
+The staging key needs read, write, list and delete access to the media
+bucket, including permission to list and abort unfinished multipart uploads.
+Cleanup removes media and leaves database rows. Each run and attempt gets
+a distinct order ID.
 
 The workflow bridge starts the pinned `rapt-private/dist/drills/deletion.js`
 once per call. Send one JSON object on stdin. Resolve with the parsed compact
