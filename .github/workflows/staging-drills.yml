@@ -63,10 +63,7 @@ jobs:
           WITNESS_B_REGION: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_REGION || '' }}
         run: |
           if [[ "$SUITE" == live || "$SUITE" == all ]]; then
-            umask 077
-            openssl rand -hex 32 > "$RUNNER_TEMP/wal-key"
-            export WAL_AES_GCM_KEY_HEX
-            WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+            source docs/ops/live-settings.sh create
           fi
           node docs/ops/staging-guard.mjs preflight
 
@@ -76,11 +73,9 @@ jobs:
         env: *storage
         run: |
           export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/live-failures.json"
-          export WAL_AES_GCM_KEY_HEX
-          WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+          source docs/ops/live-settings.sh load
           npm run test:live -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/live.json" >/dev/null 2>&1
 
-      # The current chaos and load harnesses use simulated providers. Neither needs cloud credentials.
       - name: Ten chaos drills
         id: chaos
         if: "!cancelled() && steps.guard.outcome == 'success' && (inputs.suite == 'chaos' || inputs.suite == 'all')"
@@ -114,9 +109,7 @@ jobs:
         env: *storage
         run: |
           if [[ "$SUITE" == live || "$SUITE" == all ]]; then
-            export WAL_AES_GCM_KEY_HEX
-            WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
-            rm "$RUNNER_TEMP/wal-key"
+            source docs/ops/live-settings.sh remove
           fi
           node docs/ops/staging-guard.mjs scan
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

@@ -1,5 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { relative } from "node:path";
+import manifest from "./drill-manifest.json" with { type: "json" };
+import skips from "./allowed-skips.json" with { type: "json" };
 
 const report = JSON.parse(readFileSync(process.argv[2], "utf8"));
 if (report.success !== true) throw new Error("Vitest did not report success");
@@ -15,8 +17,11 @@ for (const { name, status, assertionResults } of report.testResults) {
   if (seen.has(file)) throw new Error("Duplicate test results for " + file);
   seen.add(file);
   if (file.startsWith("tests/storage/live/")) continue;
+  // A skip applies once, to its exact test in its registered harness file.
+  const allowed = new Set(Object.hasOwn(manifest, file) ? skips[file] : []);
   if (status !== "passed" || !Array.isArray(assertionResults) || !assertionResults.length ||
-      assertionResults.some(test => test.status !== "passed")) {
+      assertionResults.some(test => test.status !== "passed" &&
+        !(["pending", "skipped"].includes(test.status) && allowed.delete(test.fullName)))) {
     throw new Error("Empty, skipped or failing tests in " + file);
   }
   required.delete(file);

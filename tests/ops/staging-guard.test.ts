@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
+import { readStorageConfig } from "../../src/config/index.js";
 
 const guard = resolve("docs/ops/staging-guard.mjs");
 const workflow = readFileSync(".github/workflows/staging-drills.yml", "utf8");
@@ -10,9 +11,13 @@ const storage = {
   WITNESS_B_ACCESS_KEY_ID: "synthetic-witness-access", WITNESS_B_SECRET_ACCESS_KEY: "synthetic-witness-value",
   CLOUDFLARE_ACCOUNT_ID: "synthetic-account", R2_BUCKET_WAL: "synthetic-staging-012abc",
   WITNESS_B_ENDPOINT: "https://witness.invalid", WITNESS_B_BUCKET: "witness-staging-abcdef",
-  WITNESS_B_REGION: "synthetic-region", WAL_AES_GCM_KEY_HEX: "a".repeat(64),
+  WITNESS_B_REGION: "synthetic-region",
 };
-const live = { ...storage, RAPT_ENVIRONMENT: "staging" };
+const generated = {
+  WAL_AES_GCM_KEY_HEX: "a".repeat(64), WAL_CHECKPOINT_LEDGER_ID: "synthetic-ledger",
+  WAL_CHECKPOINT_PUBLIC_KEY_PEM: "synthetic-public", WAL_CHECKPOINT_PRIVATE_KEY_PEM: "synthetic-private",
+};
+const live = { ...storage, ...generated, RAPT_ENVIRONMENT: "staging" };
 let cwd: string;
 beforeEach(() => {
   cwd = mkdtempSync(resolve("node_modules/.guard-"));
@@ -31,7 +36,7 @@ function run(action: string, env: Record<string, string>, success: boolean) {
   return result.stderr.trim();
 }
 
-it("runs simulated suites with no settings and requires all ten storage settings plus the marker for live", () => {
+it("runs simulated suites with no settings and requires all thirteen storage settings plus the marker for live", () => {
   for (const SUITE of ["chaos", "load"]) run("preflight", { SUITE }, true);
   for (const SUITE of ["live", "all"]) run("preflight", { SUITE, ...live }, true);
   for (const key of Object.keys(live)) {
@@ -40,14 +45,15 @@ it("runs simulated suites with no settings and requires all ten storage settings
   expect(run("preflight", { ...live, RAPT_ENVIRONMENT: "production" }, false)).toBe("RAPT_ENVIRONMENT");
 });
 
-it("has no Vitest config that could change the suite environment", () => {
-  expect(readdirSync(".").filter(name => /^vite(st)?\.(config|workspace|projects)\./.test(name))).toEqual([]);
+it("refuses root npm and Vitest config or workflow Node overrides", () => {
+  expect(readdirSync(".").filter(name => /^(\.npmrc|vite(st)?\.(config|workspace|projects)\.)/.test(name))).toEqual([]);
+  expect(workflow).not.toMatch(/node_options/i);
 });
 
-it("forwards the guarded staging marker to live and generates the tenth setting per attempt", () => {
+it("forwards only the guarded staging marker and nine storage secrets", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
-  const secrets = Object.keys(storage).filter(key => key !== "WAL_AES_GCM_KEY_HEX");
+  const secrets = Object.keys(storage);
   expect(workflow.match(/secrets\.\w+/g)).toHaveLength(9);
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
@@ -55,12 +61,44 @@ it("forwards the guarded staging marker to live and generates the tenth setting 
       key + ": ${{ " + condition + " && secrets." + key + " || '' }}",
     );
   }
-  expect(workflow).not.toContain("secrets.WAL_AES_GCM_KEY_HEX");
-  expect(workflow).toContain("openssl rand -hex 32");
+  for (const key of Object.keys(generated)) expect(workflow).not.toContain("secrets." + key);
   const liveStep = workflow.split("id: live")[1]!.split("- name: Ten chaos")[0]!;
   expect(liveStep).toContain("env: *storage");
-  expect(liveStep).toContain("export WAL_AES_GCM_KEY_HEX");
+  expect(workflow.split("id: scan")[1]).toContain("env: *storage");
   expect(workflow.split("id: chaos")[1]!.split("id: gate")[0]).not.toMatch(/secrets\.|\*storage/);
+});
+
+it("masks and reuses disposable settings for preflight, live storage and screening", () => {
+  const dir = join(cwd, "drill-settings");
+  const source = (mode: string) => spawnSync("bash", ["-e", "-c",
+    'source docs/ops/live-settings.sh "$1"; node docs/ops/staging-guard.mjs preflight', "fixture", mode], {
+    encoding: "utf8", env: { PATH: process.env.PATH, RUNNER_TEMP: cwd, SUITE: "live", RAPT_ENVIRONMENT: "staging", ...storage },
+  });
+  const created = source("create");
+  expect(created.status).toBe(0);
+  expect(statSync(dir).mode & 0o077).toBe(0);
+  const files = {
+    WAL_AES_GCM_KEY_HEX: "payload", WAL_CHECKPOINT_LEDGER_ID: "ledger",
+    WAL_CHECKPOINT_PUBLIC_KEY_PEM: "public", WAL_CHECKPOINT_PRIVATE_KEY_PEM: "private",
+  };
+  const values = Object.fromEntries(Object.entries(files).map(([key, file]) => {
+    const value = readFileSync(join(dir, file), "utf8").trim();
+    for (const line of value.split("\n")) expect(created.stdout.includes("::add-mask::" + line + "\n")).toBe(true);
+    return [key, value];
+  }));
+  const settings = { ...storage, RAPT_ENVIRONMENT: "staging", ...values };
+  run("preflight", settings, true);
+  expect(source("load").status).toBe(0);
+  readStorageConfig(settings);
+  expect(source("remove").status).toBe(0);
+  expect(existsSync(dir)).toBe(false);
+  run("scan", settings, true);
+  for (const [key, value] of Object.entries(values)) {
+    for (const sample of [value, ...value.split("\n")]) {
+      writeFileSync(join(cwd, "results/summary.json"), JSON.stringify({ sample }));
+      expect(run("scan", settings, false)).toBe(key);
+    }
+  }
 });
 
 it("requires a staging suffix with at least six hex digits for both buckets", () => {
@@ -131,34 +169,22 @@ it.each(["live", "chaos", "load"])("pins the package script and exact staging co
   const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
   const folder = suite === "live" ? "storage/live" : suite;
   expect(scripts["test:" + suite]).toBe("vitest run tests/" + folder + "/ --passWithNoTests");
-  const commands = workflow.split("\n").filter(line => line.trim().startsWith("npm run test:" + suite + " "));
-  expect(commands).toEqual([
-    `          npm run test:${suite} -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/${suite}.json" >/dev/null 2>&1`,
+  const step = workflow.split("\n      - ").find(block => block.includes("id: " + suite))!;
+  const settings = suite === "live" ? "          source docs/ops/live-settings.sh load\n" : "";
+  expect(step.trimEnd().split("\n        run: |\n").slice(1)).toEqual([
+    `          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/${suite}-failures.json"
+${settings}          npm run test:${suite} -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/${suite}.json" >/dev/null 2>&1`,
   ]);
 });
 
-it.each(["live", "chaos", "load"])("exports the staging flag before running %s", suite => {
-  const step = workflow.split("\n      - ").find(block => block.includes("id: " + suite))!;
-  const beforeRun = step.split("npm run test:" + suite + " ")[0]!;
-  expect(beforeRun).toMatch(/^ +export RAPT_LIVE_STAGING=1(?: |$)/m);
-});
-
-it("pins the guard run block through preflight", () => {
-  const step = workflow.split("\n      - ").find(block => block.includes("id: guard"))!;
+it.each(["guard", "scan"])("pins the full %s run block", id => {
+  const step = workflow.split("\n      - ").find(block => block.includes("id: " + id))!;
   expect(step.trimEnd().split("\n        run: |\n").slice(1)).toEqual([
     `          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
-            umask 077
-            openssl rand -hex 32 > "$RUNNER_TEMP/wal-key"
-            export WAL_AES_GCM_KEY_HEX
-            WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+            source docs/ops/live-settings.sh ${id === "guard" ? "create" : "remove"}
           fi
-          node docs/ops/staging-guard.mjs preflight`,
+          node docs/ops/staging-guard.mjs ${id === "guard" ? "preflight" : "scan"}`,
   ]);
-});
-
-it("runs the exact scan command", () => {
-  const step = workflow.split("\n      - ").find(block => block.includes("id: scan"))!;
-  expect(step.trim().split("\n").at(-1)?.trim()).toBe("node docs/ops/staging-guard.mjs scan");
 });
 
 it("runs the exact gate command and uploads only scanned result JSON", () => {

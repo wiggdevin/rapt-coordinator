@@ -5,7 +5,8 @@ import { writeFileSync } from "node:fs";
 export default class KnownFailures {
   onInit(vitest) {
     // A project can override the worker environment without changing the reporter process.
-    this.plain = !vitest.vite.config.configFile && vitest.projects.length === 1 &&
+    this.plain = !process.env.NODE_OPTIONS && !process.execArgv.length && !vitest.config.diff &&
+      !vitest.vite.config.configFile && vitest.projects.length === 1 &&
       vitest.projects.every(project =>
         project.isRootProject() && !project.vite.config.configFile &&
         project.config.environment === "node" &&

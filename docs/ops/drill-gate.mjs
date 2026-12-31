@@ -51,7 +51,7 @@ function indexedTests(items) {
 function checkReport(suite, report, counts) {
   const expected = new Set(Object.keys(manifest).filter(path => path.startsWith(folders[suite])));
   const { files, unhandled_errors, staging } = json(join(temp, suite + "-failures.json"));
-  if (staging !== true) fail(suite + ": RAPT_LIVE_STAGING must be 1 without configuration overrides");
+  if (staging !== true) fail(suite + ": RAPT_LIVE_STAGING must be 1 without configuration overrides (including NODE_OPTIONS)");
   if (!Number.isSafeInteger(unhandled_errors) || unhandled_errors < 0) throw new Error();
   counts.unhandled_errors = unhandled_errors;
   if (unhandled_errors) fail(suite + ": unhandled error");

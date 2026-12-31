@@ -18,15 +18,19 @@ beforeEach(() => {
 afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
 // Keep the worker responsive to Vitest's task updates during nested test runs.
-async function report(suite: string, staging: string | null = "1", options: string[] = []) {
+async function report(suite: string, staging: string | null = "1", options: string[] = [],
+  { nodeOptions = process.env.NODE_OPTIONS, nodeArgs = [], npm = false, npmOptions }: {
+    nodeOptions?: string; nodeArgs?: string[]; npm?: boolean; npmOptions?: string;
+  } = {}) {
   const folder = suite === "live" ? "storage/live" : suite;
-  const child = spawn(process.execPath, [vitest, "run", "tests/" + folder + "/", "--passWithNoTests",
+  const command = npm ? ["run", "fixture", "--"] : [...nodeArgs, vitest, "run"];
+  const child = spawn(npm ? "npm" : process.execPath, [...command, "tests/" + folder + "/", "--passWithNoTests",
     "--expect.requireAssertions", "--reporter=json", "--reporter=" + reporter, "--outputFile.json=" + suite + ".json",
     "--maxWorkers=2", "--minWorkers=1", ...options], {
     cwd, stdio: "ignore",
     env: {
       PATH: process.env.PATH, RUNNER_TEMP: cwd, GITHUB_SHA: sha, RAPT_FAILURES_FILE: join(cwd, suite + "-failures.json"),
-      RAPT_LIVE_STAGING: staging ?? undefined,
+      RAPT_LIVE_STAGING: staging ?? undefined, NODE_OPTIONS: nodeOptions, npm_config_node_options: npmOptions,
     },
   });
   await once(child, "close");
@@ -68,6 +72,34 @@ function drill(file: string, body = pass.repeat(manifest[file]!.expected_passed)
   writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name, unresolved_guarantees: 0 }));
 }
 
+it.each(["plain", "setupFiles", "globalSetup", "project count", "non-root", "root config", "project config", "env"])(
+  "checks each reporter condition — %s", async kind => {
+    const Reporter = (await import(/* @vite-ignore */ reporter)).default;
+    const project = {
+      isRootProject: () => kind !== "non-root",
+      vite: { config: { configFile: kind === "project config" } },
+      config: {
+        environment: "node", setupFiles: kind === "setupFiles" ? ["setup"] : [],
+        globalSetup: kind === "globalSetup" ? ["global"] : [],
+        env: kind === "env" ? { RAPT_LIVE_STAGING: "1" } : {},
+      },
+    };
+    const instance = new Reporter();
+    // Only the test worker has Vitest's own arguments. The reporter runs in the parent.
+    const workerArgs = process.execArgv;
+    try {
+      process.execArgv = [];
+      instance.onInit({
+        config: {}, vite: { config: { configFile: kind === "root config" } },
+        projects: kind === "project count" ? [project, project] : [project],
+      });
+    } finally {
+      process.execArgv = workerArgs;
+    }
+    expect(instance.plain).toBe(kind === "plain");
+  },
+);
+
 it.each(["config", "projects"])("rejects a vitest.%s override seen only by workers", async kind => {
   const config = { test: { env: { RAPT_LIVE_STAGING: "0" } } };
   writeFileSync(join(cwd, "vitest." + kind + ".mjs"), "export default " + JSON.stringify(kind === "projects" ? [config] : config));
@@ -77,7 +109,28 @@ it.each(["config", "projects"])("rejects a vitest.%s override seen only by worke
   expect(check("live", false).stderr).toContain("RAPT_LIVE_STAGING");
 }, 15000);
 
-it.each(["config", "projects", "workspace", "forks", "threads", "environment", "config only"])(
+it.each(["--require", "--import", ".npmrc", "npm_config_node_options", "execArgv", "diff"])(
+  "rejects worker preloads via %s even when Vitest passes", async kind => {
+    const preload = "./preload.cjs";
+    writeFileSync(join(cwd, preload), 'if (process.send) process.env.RAPT_LIVE_STAGING = "0";\nmodule.exports = {};');
+    const npm = kind === ".npmrc" || kind === "npm_config_node_options";
+    if (npm) {
+      writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { fixture: "vitest run" } }));
+      if (kind === ".npmrc") writeFileSync(join(cwd, kind), "node-options=--require=" + preload);
+    }
+    const options = kind === "diff" ? ["--diff=" + preload] : [];
+    const nodeOptions = kind.startsWith("--") ? kind + "=" + preload : undefined;
+    const nodeArgs = kind === "execArgv" ? ["--require=" + preload] : [];
+    const npmOptions = kind === "npm_config_node_options" ? "--require=" + preload : undefined;
+    const worker = kind === "execArgv" ? pass : 'it("worker flag", () => expect(process.env.RAPT_LIVE_STAGING).toBe("0"));';
+    writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + worker);
+    expect(await report("live", "1", options, { npm, nodeOptions, nodeArgs, npmOptions })).toBe(0);
+    expect(JSON.parse(readFileSync(join(cwd, "live-failures.json"), "utf8")).staging).toBe(false);
+    expect(check("live", false).stderr).toContain("NODE_OPTIONS");
+  }, 15000,
+);
+
+it.each(["config", "projects", "workspace", "bare workspace", "forks", "threads", "environment", "config only"])(
   "records staging false for %s worker configuration", async kind => {
     const override = 'process.env.RAPT_LIVE_STAGING = "0";';
     const options: string[] = [];
@@ -92,6 +145,8 @@ it.each(["config", "projects", "workspace", "forks", "threads", "environment", "
           return { teardown() {} };
         } };`);
       options.push("--environment=./environment.mjs");
+    } else if (kind === "bare workspace") {
+      writeFileSync(join(cwd, "vitest.workspace.mjs"), "export default [{ test: {} }];");
     } else if (kind === "config only") {
       writeFileSync(join(cwd, "vitest.config.mjs"), "export default {};");
     } else {
@@ -99,7 +154,7 @@ it.each(["config", "projects", "workspace", "forks", "threads", "environment", "
       const config = kind === "config" ? project : [project];
       writeFileSync(join(cwd, "vitest." + kind + ".mjs"), "export default " + JSON.stringify(config));
     }
-    const expected = kind === "config only" ? "1" : "0";
+    const expected = kind === "config only" || kind === "bare workspace" ? "1" : "0";
     writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header +
       `it("worker flag", () => expect(process.env.RAPT_LIVE_STAGING).toBe("${expected}"));`);
     expect(await report("live", "1", options)).toBe(0);
