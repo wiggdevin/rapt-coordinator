@@ -171,6 +171,19 @@ function canReplay(error: unknown) {
     error instanceof UnsupportedConditionalError || error instanceof StorageUnavailableError);
 }
 
+type RestrictionRequest = {
+  epoch: number;
+  op_id: string;
+  op_type: RestrictingOpType;
+  payload: Record<string, unknown>;
+};
+
+const OfflineRollbackEpoch = z.object({
+  primaryDbRecovered: z.literal(false),
+  epoch: z.number().int().safe().positive(),
+  op_id: z.string().regex(/\S/),
+}).strict();
+
 export interface PrimaryDurableHook {
   /** Called BEFORE writing a restriction to Log A to immediately block playback as PENDING_DURABLE. */
   markPendingDurable(opType: RestrictingOpType, payload: Record<string, unknown>): Promise<void>;
@@ -715,17 +728,24 @@ export class TwoPhaseLedger {
     return { record, epoch, proposalHash, hash: sha256Hex(serialized) };
   }
 
-  async recordRestriction(params: {
-    epoch: number;
-    op_id: string;
-    op_type: RestrictingOpType;
-    payload: Record<string, unknown>;
-  }) {
+  async recordRestriction(params: RestrictionRequest) {
+    return this.persistRestriction(params, this.options.primaryHook);
+  }
+
+  /** Only a rollback epoch can be fenced by Log A and Witness B while the primary is down. */
+  async recordOfflineRollbackEpoch(request: z.infer<typeof OfflineRollbackEpoch>) {
+    const { epoch, op_id } = OfflineRollbackEpoch.parse(request);
+    return this.persistRestriction({
+      epoch, op_id, op_type: "EPOCH_INCREMENT",
+      payload: { new_epoch: epoch, reason: "emergency_rollback" },
+    }, undefined);
+  }
+
+  private async persistRestriction(params: RestrictionRequest, hook: PrimaryDurableHook | undefined) {
     checkIds(params);
     checkIds(params.payload);
     RestrictPayloadSchemas[params.op_type].parse(params.payload);
     checkEpoch(params);
-    const hook = this.options.primaryHook;
     try {
       await hook?.markPendingDurable(params.op_type, params.payload);
     } catch {
