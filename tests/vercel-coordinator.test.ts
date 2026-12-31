@@ -605,17 +605,35 @@ it("releases a live publication by a marker only", async () => {
   expect(JSON.parse(fake.r2.get(SHELL_LEASE_KEY)!.body).state).toBe("released");
 });
 
-it("leaves a marker on a terminal failed promotion", async () => {
-  const { provider, forward, fake } = publication();
-  const promote = provider.promote.bind(provider);
-  provider.promote = async (...args) => {
-    const result = await promote(...args);
-    provider.lastAliasRequest!.jobStatus = "failed";
-    provider.productionDeploymentId = "dpl-A";
-    return result;
-  };
-  await expect(forward()).rejects.toBeInstanceOf(PublicationRejectedError);
-  expect(JSON.parse(fake.r2.get(SHELL_LEASE_KEY)!.body).state).toBe("released");
+describe.each(["failed", "skipped"] as const)("%s promotion", outcome => {
+  function promoteWithLiveTarget(live: string | null) {
+    const fixture = publication();
+    const { provider } = fixture;
+    const promote = provider.promote.bind(provider);
+    provider.promote = async (...args) => {
+      const result = await promote(...args);
+      provider.lastAliasRequest!.jobStatus = outcome;
+      provider.productionDeploymentId = live;
+      return result;
+    };
+    return fixture;
+  }
+
+  it("releases the lease when production stays on the previous deployment", async () => {
+    const { forward, fake } = promoteWithLiveTarget("dpl-A");
+    await expect(forward()).rejects.toBeInstanceOf(PublicationRejectedError);
+    expect(JSON.parse(fake.r2.get(SHELL_LEASE_KEY)!.body).state).toBe("released");
+  });
+
+  it.each(["dpl-B", "dpl-C", null])("freezes and retains the lease when production is %s", async live => {
+    const { forward, coord, recover, consumed } = promoteWithLiveTarget(live);
+    await expect(forward()).rejects.toBeInstanceOf(SettlementFreezeError);
+    const held = await coord.readLease();
+    expect(held?.lease.intent.intent_id).toBe("intent");
+    expect(consumed()).toBe(false);
+    await expect(recover()).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(await coord.readLease()).toEqual(held);
+  });
 });
 
 it("recovers a witnessed pointer withdrawn between PROPOSE and COMMIT after a primary crash", async () => {

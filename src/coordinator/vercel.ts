@@ -253,7 +253,9 @@ export class SerializedShellCoordinator {
             productionDeploymentId: info.productionDeploymentId,
           };
         }
-        if (req.jobStatus === "failed" || req.jobStatus === "skipped") {
+        // A rejected promotion is safe to release only if production stayed on the baseline.
+        if ((req.jobStatus === "failed" || req.jobStatus === "skipped") &&
+            (params.intent.action !== "PROMOTE" || info.productionDeploymentId === params.intent.prev_deployment_id)) {
           return {
             settled: true,
             outcome: req.jobStatus,
