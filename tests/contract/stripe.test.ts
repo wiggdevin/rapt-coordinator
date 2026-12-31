@@ -33,6 +33,7 @@ it("checks fields on each Stripe object, expanded relations and metadata", () =>
     expect(parse({ payment_intent: { object: "payment_intent", id: "<payment>" } }).success).toBe(true);
     expect(parse({ metadata: { prototype: "bad" } }).success).toBe(false);
     if (object.object === "checkout.session") {
+      expect(parse({ status: "open" }).success).toBe(false);
       expect(parse({ payment_status: "invalid" }).success).toBe(false);
       for (const type of ["checkout.session.async_payment_succeeded", "checkout.session.async_payment_failed"]) {
         expect(StripeEventSchema.safeParse({ ...event, type }).success).toBe(true);
