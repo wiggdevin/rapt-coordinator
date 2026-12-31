@@ -84,7 +84,8 @@ All of them read only the two stores. `queue depth` comes later; see
 2. **A transport that sends only `GET`.** Both stores are built with one guarded
    `fetch`.
 3. **Read interfaces only.** Commands get Log A `get` and `list`, and Witness B
-   `getHistory` and `getHead`. The other methods refuse.
+   `getHistory` and `getHead`. When available, `acceptVersion` records a verified
+   witness version in memory only. Both views refuse writes.
 
 Every refused write is counted where it is refused, and a run with a count above
 zero fails (`write_refused`), even if some caller caught the exception.
@@ -328,6 +329,11 @@ checks no entry is `unknown`.
 **The audit fence.** When a signed checkpoint window fails an integrity check,
 the ledger reports a `window-integrity` event with the checkpoint proposal
 sequence and replays the full chain from genesis.
+Before the first checkpoint, a repair that detects an integrity error while
+reusing an audited prefix reports the sequence of the last audited entry
+instead. For a restriction, an integrity error while a new instance first opens
+the checkpoint window triggers a direct chain read. A warm instance returns
+the integrity error. A retry can succeed once the read is healthy.
 A clean replay returns the verified state, while a confirmed integrity failure
 raises `audit/fence.json` until a successful explicit audit clears it. Every command reads
 it before it runs and reports `audit_fence_present`, so `freeze explain` says

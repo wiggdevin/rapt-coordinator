@@ -10,7 +10,7 @@ import {
 } from "../contract/jan-v1-contract.js";
 import { ShellJournal, SHELL_LEASE_KEY, emergencyReleaseStatus, type Held } from "./dispatch.js";
 import { writeLease } from "../ledger/lease.js";
-import { canonicalJson, sha256Hex, ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
+import { canonicalJson, sha256Hex, ConditionalObjectStore, PreconditionFailedError, type ReconstructedLedgerState, TwoPhaseLedger } from "../ledger/wal.js";
 
 export { SHELL_LEASE_KEY };
 export const VERCEL_STALE_JOB_MS = 3 * 60 * 1000;
@@ -224,8 +224,8 @@ export interface PrimaryPublicationAdapter {
   /** Checks whether primary DB already reflects pointer activation + consumed approval for opId/approvalId. */
   isPointerActivatedAndApprovalConsumed(approvalId: string): Promise<boolean>;
   /**
-   * Revert only pointers whose release epoch is below newEpoch. This must be
-   * idempotent because a second coordinator may arrive after a newer publication.
+   * Raise the stored epoch to at least newEpoch and revert only pointers below it.
+   * Both operations must be idempotent and preserve newer publications.
    */
   revertEditionPointersBeforeShellRollback(newEpoch: number): Promise<void>;
 }
@@ -243,6 +243,26 @@ type Recovery = {
   pollIntervalMs?: number;
   retryBackoffMs?: number;
 };
+
+function tokenLabel(id: string, token: string) {
+  return id === token ? "unlabelled" : id;
+}
+
+function checkRollbackMinimums(
+  target: string, state: ReconstructedLedgerState, active: string[] = [], mode: "takeover" | "emergency" = "takeover",
+) {
+  const minimums = [...active];
+  for (const [id, edition] of state.editions) {
+    if (!state.withdrawnEditions.has(id)) minimums.push(edition.min_shell_version);
+  }
+  for (const minimum of minimums) {
+    if ((mode === "emergency" && !validShellVersion(minimum)) || compareSemver(target, minimum) < 0) {
+      throw new IncompatibleShellError(mode === "emergency"
+        ? `Invalid or incompatible emergency minimum ${minimum}`
+        : `Target shell ${target} is older than required min_shell_version ${minimum}`);
+    }
+  }
+}
 
 interface CoordinatorOptions {
   verifyEmergencyAuthorization?: (authorization: Readonly<EmergencyRollbackAuthorization>) => Promise<boolean>;
@@ -371,10 +391,6 @@ export class SerializedShellCoordinator {
         if (error instanceof RevokedTokenError) await params.onRefused?.(error.statusCode);
         throw error;
       }
-      if (res.status === 401) {
-        await params.onRefused?.(401);
-        throw new RevokedTokenError(401, "Vercel rejected token (401)");
-      }
       // Stop sending. The caller still requires a newer, matching terminal alias job.
       if (res.alreadyCurrent) return;
       if (params.action === "PROMOTE" && (res.status === 201 || res.status === 202)) return;
@@ -422,6 +438,11 @@ export class SerializedShellCoordinator {
       throw new PublicationRejectedError("Owner approval expired");
     }
 
+    const snapshot = await this.journal.snapshot();
+    if ((await this.ledger.reconstruct()).epoch > approval.release_epoch) {
+      this.journal.vacancy(snapshot); // A held lease takes precedence over a stale approval.
+      throw new PublicationRejectedError("Approval release epoch superseded");
+    }
     const preCheck = await params.primary.validatePreconditions(approval);
     if (!preCheck.ok) {
       throw new PublicationRejectedError(`Preconditions failed: ${preCheck.reason ?? "unknown"}`);
@@ -444,9 +465,8 @@ export class SerializedShellCoordinator {
       started_at: this.now().toISOString(),
     };
 
-    const slot = this.journal.vacancy(await this.journal.snapshot());
-    let held = await this.journal.acquire(slot, {
-      holderId: params.holderId, tokenId: params.tokenId === params.token ? "unlabelled" : params.tokenId,
+    let held = await this.journal.acquire(this.journal.vacancy(snapshot), {
+      holderId: params.holderId, tokenId: tokenLabel(params.tokenId, params.token),
     }, intent, {
       kind: "publication", approval_hash: sha256Hex(canonicalJson({ approval, minShellVersion: params.minShellVersion })),
     });
@@ -458,6 +478,9 @@ export class SerializedShellCoordinator {
       token: params.token,
       retryBackoffMs: params.retryBackoffMs,
       beforeSend: async () => {
+        if ((await this.ledger.reconstruct()).epoch > approval.release_epoch) {
+          throw new PublicationRejectedError("Approval release epoch superseded");
+        }
         if (Date.parse(approval.expires_at) <= this.now().getTime()) {
           throw new PublicationRejectedError("Owner approval expired");
         }
@@ -621,20 +644,18 @@ export class SerializedShellCoordinator {
         params.rollbackTargetDeploymentId !== intent.prev_deployment_id) {
       throw new SettlementFreezeError("Unsent promotion baseline or recovery target changed. Lease retained.");
     }
-    const state = await this.ledger.reconstruct();
-    const minima = [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)];
-    if (minima.some(min => compareSemver(params.rollbackTargetShellVersion, min) < 0)) {
-      throw new IncompatibleShellError("Incompatible cancellation target");
-    }
     let held = await this.journal.claim(existing, {
-      holderId: params.newHolderId, tokenId: params.newTokenId === params.newToken ? "unlabelled" : params.newTokenId,
+      holderId: params.newHolderId, tokenId: tokenLabel(params.newTokenId, params.newToken),
     });
     if (dispatch?.phase !== "CANCELLING") held = await this.journal.advance(held, "CANCELLING");
     // Fence delayed publication work before returning the slot. An interrupted ABORT
     // is safely retried with the same grant and intent identifiers.
-    await this.ledger.abortGrant({
+    const abort = await this.ledger.tryAbortGrant({
       epoch: intent.expected_epoch, op_id: intent.op_id, ref_intent_id: intent.intent_id,
     });
+    if (!abort.sealed && abort.reason !== "superseded") {
+      throw new SettlementFreezeError("Publication cancellation not confirmed. Lease retained.");
+    }
     await this.journal.release(held);
     return { status: "cancelled" as const, opId: intent.op_id };
   }
@@ -651,10 +672,7 @@ export class SerializedShellCoordinator {
         state.logASeq !== state.witnessedSeq || state.orphanedDecisions.size || state.pendingLogACommits.size) {
       throw new SettlementFreezeError("Rollback epoch no longer confirmed. Lease retained.");
     }
-    const minima = [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)];
-    if (minima.some(min => compareSemver(params.rollbackTargetShellVersion, min) < 0)) {
-      throw new IncompatibleShellError("Incompatible rollback target");
-    }
+    checkRollbackMinimums(params.rollbackTargetShellVersion, state, params.activeEditionMinShellVersions);
     const check = async (etag: string) => {
       const current = await this.vercel.getSettlementInfo(this.projectId, params.newToken);
       if (current.productionDeploymentId !== intent.prev_deployment_id ||
@@ -665,7 +683,7 @@ export class SerializedShellCoordinator {
     };
     await check(existing.etag);
     const held = await this.journal.claim(existing, {
-      holderId: params.newHolderId, tokenId: params.newTokenId === params.newToken ? "unlabelled" : params.newTokenId,
+      holderId: params.newHolderId, tokenId: tokenLabel(params.newTokenId, params.newToken),
     });
     return this.finishRollback(params, held, intent.expected_epoch, dispatch.context.source_op_id, check);
   }
@@ -731,6 +749,15 @@ export class SerializedShellCoordinator {
       }
     }
 
+    const completedRollback = intent.action === "ROLLBACK" && priorSettlement.outcome === "succeeded" &&
+      intent.target_deployment_id === params.rollbackTargetDeploymentId;
+    // Check witnessed editions before the reconciliation lock. Reconciliation only finishes
+    // existing decisions. Check caller minimums after the activation gate so a primary
+    // outage can still report blocked_pending_primary_activation for a late COMMIT.
+    if (!completedRollback) {
+      checkRollbackMinimums(params.rollbackTargetShellVersion, await this.ledger.reconstruct());
+    }
+
     // Step 2: Reconcile any orphaned atomic decisions & unwitnessed COMMIT/ABORT entries first
     const reconciled = await this.ledger.reconcilePendingDecisions(intent.expected_epoch);
 
@@ -773,7 +800,7 @@ export class SerializedShellCoordinator {
           ...lease,
           lease_generation: lease.lease_generation + 1,
           holder_id: params.newHolderId,
-          token_id: params.newTokenId,
+          token_id: tokenLabel(params.newTokenId, params.newToken),
         };
         await writeLease(this.leaseStore, SHELL_LEASE_KEY, updated, etag);
         return {
@@ -784,19 +811,8 @@ export class SerializedShellCoordinator {
       }
     }
 
-    // Step 4: Verify shell compatibility envelope (rollback target MUST satisfy every active edition)
-    for (const minVer of params.activeEditionMinShellVersions) {
-      if (compareSemver(params.rollbackTargetShellVersion, minVer) < 0) {
-        throw new IncompatibleShellError(
-          `Target shell ${params.rollbackTargetShellVersion} is older than required min_shell_version ${minVer}`,
-        );
-      }
-    }
-
     // The prior owner may have lost the POST response or stopped before release.
-    // Only a correlated successful rollback can finish the original lease here.
-    if (intent.action === "ROLLBACK" && priorSettlement.outcome === "succeeded" &&
-        intent.target_deployment_id === params.rollbackTargetDeploymentId) {
+    if (completedRollback) {
       if (state.epoch < intent.expected_epoch || state.witnessedSeq !== state.logASeq) {
         throw new SettlementFreezeError("Rollback epoch not witnessed. Lease retained.");
       }
@@ -815,6 +831,9 @@ export class SerializedShellCoordinator {
         productionDeploymentId: intent.target_deployment_id,
       };
     }
+
+    // Step 4: Check the reconciled editions and the caller's active set.
+    checkRollbackMinimums(params.rollbackTargetShellVersion, state, params.activeEditionMinShellVersions);
 
     // Step 5: If no decision exists yet, seal ABORT with ref_seq (if PROPOSE exists) OR ref_intent_id (pre-PROPOSE!)
     const ledger: RecoveryLedger = this.ledger;
@@ -857,7 +876,7 @@ export class SerializedShellCoordinator {
     const nextLease: ExternalShellLease = {
       lease_generation: lease.lease_generation + 1,
       holder_id: params.newHolderId,
-      token_id: params.newTokenId === params.newToken ? "unlabelled" : params.newTokenId,
+      token_id: tokenLabel(params.newTokenId, params.newToken),
       acquired_at: this.now().toISOString(),
       expires_at: new Date(this.now().getTime() + 5 * 60 * 1000).toISOString(),
       intent: rollbackIntent,
@@ -875,6 +894,10 @@ export class SerializedShellCoordinator {
         throw new SettlementFreezeError("COMMIT raced the epoch fence. Original lease retained.");
       }
     }
+
+    // A reinstatement can commit before the epoch is witnessed. Keep the original
+    // intent until the target is compatible with the witnessed editions.
+    checkRollbackMinimums(params.rollbackTargetShellVersion, await this.ledger.reconstruct(), params.activeEditionMinShellVersions);
 
     // A failed promotion can leave the requested previous deployment live.
     // Preserve the original identity for recovery because there is no new POST.
@@ -929,7 +952,15 @@ export class SerializedShellCoordinator {
       }
 
       // Step 7: Revalidate before changing pointers, then again before every POST.
-      await check(held.etag);
+      const checkBeforeMutation = async () => {
+        if (dispatch?.context.kind === "emergency") {
+          checkRollbackMinimums(
+            params.rollbackTargetShellVersion, await this.ledger.reconstruct(), params.activeEditionMinShellVersions, "emergency",
+          );
+        }
+        await check(held.etag);
+      };
+      await checkBeforeMutation();
       if (params.primaryDbRecovered && params.primary) {
         await params.primary.revertEditionPointersBeforeShellRollback(newEpoch);
       }
@@ -951,14 +982,12 @@ export class SerializedShellCoordinator {
         action: "ROLLBACK", targetDeploymentId: params.rollbackTargetDeploymentId,
         token: params.newToken, retryBackoffMs: params.retryBackoffMs,
         beforeSend: async () => {
-          await check(held.etag);
-          if (held.lease.dispatch?.refusals.length === 16) {
-            throw new SettlementFreezeError("Rollback refusal history full. Lease retained.");
-          }
+          await checkBeforeMutation();
           if (dispatch) held = await this.journal.advance(held, "DISPATCHING");
         },
         onRefused: dispatch && (async status => {
-          held = await this.journal.advance(held, "REJECTED", { refusals: [...held.lease.dispatch!.refusals, status] });
+          const refusals = [...held.lease.dispatch!.refusals, status].slice(0, 16);
+          held = await this.journal.advance(held, "REJECTED", { refusals });
         }),
       });
     } catch (error) {
@@ -1018,28 +1047,39 @@ export class SerializedShellCoordinator {
     if (auth.lease_generation !== slot.generation + 1) {
       throw new PublicationRejectedError("Emergency authorization has a mismatched lease generation");
     }
-    const state = await this.ledger.reconstruct();
-    if (state.epoch !== auth.expected_epoch || state.logASeq !== state.witnessedSeq ||
-        state.orphanedDecisions.size || state.pendingLogACommits.size) {
-      throw new SettlementFreezeError("Emergency ledger baseline is not confirmed");
-    }
-    for (const minimum of [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)]) {
-      if (!validShellVersion(minimum) || compareSemver(auth.target_shell_version, minimum) < 0) {
-        throw new IncompatibleShellError(`Invalid or incompatible emergency minimum ${minimum}`);
+    const checkBaseline = async (state: ReconstructedLedgerState, allowPending: boolean) => {
+      if (state.epoch !== auth.expected_epoch || (!allowPending && state.logASeq !== state.witnessedSeq) ||
+          state.orphanedDecisions.size || state.pendingLogACommits.size) {
+        throw new SettlementFreezeError("Emergency ledger baseline is not confirmed");
       }
-    }
-    if (params.primaryDbRecovered) {
-      // A previous rollback can remove the primary pointer while its edition remains in Log A.
-      for (const { approval_id, release_epoch } of state.editions.values()) {
-        if (release_epoch >= state.epoch && approval_id && !await params.primary?.isPointerActivatedAndApprovalConsumed(approval_id)) {
-          throw new SettlementFreezeError("Primary activation unconfirmed");
+      checkRollbackMinimums(auth.target_shell_version, state, params.activeEditionMinShellVersions, "emergency");
+      if (params.primaryDbRecovered) {
+        // A previous rollback can remove the primary pointer while its edition remains in Log A.
+        for (const { approval_id, release_epoch } of state.editions.values()) {
+          if (release_epoch >= state.epoch && approval_id && !await params.primary?.isPointerActivatedAndApprovalConsumed(approval_id)) {
+            throw new SettlementFreezeError("Primary activation unconfirmed");
+          }
         }
       }
-    }
-    const info = await this.vercel.getSettlementInfo(this.projectId, params.token);
-    if (info.productionDeploymentId !== auth.source_deployment_id ||
-        (info.lastAliasRequest && !["succeeded", "failed", "skipped"].includes(info.lastAliasRequest.jobStatus ?? ""))) {
-      throw new SettlementFreezeError("Emergency baseline is not confirmed");
+      const info = await this.vercel.getSettlementInfo(this.projectId, params.token);
+      if (info.productionDeploymentId !== auth.source_deployment_id ||
+          (info.lastAliasRequest && !["succeeded", "failed", "skipped"].includes(info.lastAliasRequest.jobStatus ?? ""))) {
+        throw new SettlementFreezeError("Emergency baseline is not confirmed");
+      }
+      return info;
+    };
+    const state = await this.ledger.reconstruct();
+    const pendingEpoch = slot.generation > 0 && state.pendingEpoch && state.epoch === auth.expected_epoch;
+    let info = await checkBaseline(state, pendingEpoch);
+    if (pendingEpoch) {
+      // A retry can finish witnessing the prior epoch after verifying its authorization and baseline.
+      if (Date.parse(auth.expires_at) <= this.now().getTime()) {
+        throw new PublicationRejectedError("Emergency authorization expired");
+      }
+      await this.ledger.reconcilePendingDecisions(auth.expected_epoch);
+      const confirmed = await this.ledger.reconstruct();
+      if (confirmed.logASeq !== state.logASeq) throw new SettlementFreezeError("Emergency ledger baseline changed");
+      info = await checkBaseline(confirmed, false);
     }
     const hash = sha256Hex(canonicalJson(auth));
     const op = `emergency-${hash}`;
@@ -1048,7 +1088,7 @@ export class SerializedShellCoordinator {
       throw new PublicationRejectedError("Emergency authorization expired");
     }
     const held = await this.journal.acquire(slot, {
-      holderId: params.holderId, tokenId: params.tokenId === params.token ? "unlabelled" : params.tokenId,
+      holderId: params.holderId, tokenId: tokenLabel(params.tokenId, params.token),
     }, {
       intent_id: op, op_id: op, action: "ROLLBACK", publication_rev: 0, expected_epoch: state.epoch + 1,
       target_deployment_id: auth.target_deployment_id, prev_deployment_id: auth.source_deployment_id,

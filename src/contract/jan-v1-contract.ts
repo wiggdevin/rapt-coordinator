@@ -8,7 +8,7 @@ import { Payload } from "./validation.js";
 
 /**
  * Next minor — ExternalShellLease gains optional dispatch context, phase and evidence.
- * Current coordinators do not start journals yet.
+ * Coordinated publications and rollbacks record dispatch evidence.
  * 1.1.0 — provisional Prodigi quote items, nested warnings, shipment data, dates and pagination.
  * 1.0.0 — stable core contracts and a separate provisional provider subpath.
  */
@@ -192,7 +192,7 @@ export const ExternalShellLeaseSchema = z.object({
   acquired_at: Timestamp,
   expires_at: Timestamp,
   intent: ShellMutationIntentSchema,
-  // All current leases omit dispatch. Its absence cannot prove a request was unsent.
+  // Caller-managed and legacy leases may omit dispatch. Absence cannot prove a request was unsent.
   dispatch: DispatchSchema.optional(),
 }).refine(({ dispatch: d, intent }) => {
   if (!d) return true;
