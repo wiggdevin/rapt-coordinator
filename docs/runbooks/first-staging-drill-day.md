@@ -118,7 +118,7 @@ jq '{commit_sha, ref, suite_requested, deployment_gate, success,
 - For `load` and `all`: the ten numbers in `load-metrics.json`, if the artifact
   has it, marked "simulated, not launch proof".
 - A leftover `drills/<run-id>-<attempt>/` prefix, if a `live` or `all` run failed
-  in the live step or was interrupted.
+  in the provider or live storage step or was interrupted.
 - What happens next and who does it.
 
 Never copy secret values, bucket, account or endpoint names, raw test reports or

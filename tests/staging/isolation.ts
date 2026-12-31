@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readStorageConfig } from "../../src/config/index.js";
 import { S3Client, StorageAuthError, StorageResponseError } from "../../src/storage/s3.js";
-import { emptyPrefix, transport, removed, resetResponse } from "./stores.js";
+import { emptyPrefix, transport, removed, resetResponse, started } from "./stores.js";
 
 export const isolationName = "drill-09-agent-isolation-negative";
 const env = process.env;
@@ -80,7 +80,7 @@ async function storage(store: Store, own: boolean) {
     removed[store]++;
     assert.equal((await list()).length, 0);
   } finally {
-    await emptyPrefix(client(store, role, true), store);
+    await emptyPrefix(client(store, role, true), store, started + 480_000);
   }
 }
 

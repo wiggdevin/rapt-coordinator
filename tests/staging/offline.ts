@@ -41,13 +41,11 @@ export async function rollback() {
         expires_at: new Date(Date.now() + 120_000).toISOString(), nonce: randomUUID(),
       };
       const signature = sign(null, Buffer.from(canonicalJson(fields)), privateKey).toString("base64");
-      let attempts = 0;
+      let reads = 0, promotions = 0, rollbacks = 0;
       const coordinator = new DrillCoordinator(project, {
-        ...provider,
-        async rollback(...args) {
-          attempts++;
-          return provider.rollback(...args);
-        },
+        getSettlementInfo(...args) { reads++; return provider.getSettlementInfo(...args); },
+        promote(...args) { promotions++; return provider.promote(...args); },
+        rollback(...args) { rollbacks++; return provider.rollback(...args); },
       }, logA, ledger, () => new Date(), {
         verifyEmergencyAuthorization: async ({ signature, ...body }) =>
           verify(null, Buffer.from(canonicalJson(body)), publicKey, Buffer.from(signature, "base64")),
@@ -59,12 +57,12 @@ export async function rollback() {
       });
       if (minimum === "2.0.0") {
         await assert.rejects(run(), IncompatibleShellError);
-        assert.equal(attempts, 0);
+        assert.equal(reads + promotions + rollbacks, 0);
         assert.equal(await live(), "b");
         assert.equal((await open(prefix).ledger.audit()).logASeq, 2);
       } else {
         const result = await run();
-        assert(attempts > 0 && result.status === "rolled_back" && result.pointersPending);
+        assert(reads > 0 && promotions === 0 && rollbacks > 0 && result.status === "rolled_back" && result.pointersPending);
         assert.equal(result.productionDeploymentId, fields.target_deployment_id);
         assert.equal(await live(), "a");
         const cold = await open(prefix).ledger.audit();

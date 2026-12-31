@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { privateDrill } from "./private.js";
-import { edgeStore, requests } from "./stores.js";
+import { edgeStore, requests, resetResponse } from "./stores.js";
 
 type Row = { credential_hash: string; edition_id: string; bundle_sha256: string; withdrawn: boolean };
 
@@ -33,8 +33,7 @@ export async function verifyEdge(ledger: { epoch: number; seq: number }, rows: R
     for (const card of cards) {
       if (card.state === "allowed") await edge.store.putIfAbsent("bundles/" + card.edition_id, card.edition_id);
     }
-    const before = requests.edge;
-    const result = await privateDrill("edge", { prefix, generation, ledger, cards }, requests);
+    const { result, requests: reported } = await privateDrill("edge", { prefix, generation, ledger, cards }, requests);
     const answer = z.object({
       warnings: z.object({}).strict(),
       cards: z.array(z.object({
@@ -42,7 +41,7 @@ export async function verifyEdge(ledger: { epoch: number; seq: number }, rows: R
       }).passthrough()).length(cards.length),
     }).strict().parse(result);
     // Four public reads plus the bucket operations including head readback.
-    assert(requests.edge - before >= 5 + answer.cards.reduce((sum, c) => sum + c.requests, 0));
+    assert(reported >= 5 + answer.cards.reduce((sum, c) => sum + c.requests, 0));
     for (const card of cards) {
       const scan = answer.cards.find(c => c.copy_id === card.copy_id);
       assert(scan);
@@ -63,6 +62,7 @@ export async function verifyEdge(ledger: { epoch: number; seq: number }, rows: R
         assert(/^\d+$/.test(seconds) && Number(seconds) <= 2);
         await sleep(Math.max(250, Number(seconds) * 1000), undefined, { signal });
         response = await get();
+        if (response.status === 200) resetResponse();
       }
       assert.equal(response.status, 200);
       const hash = createHash("sha256");

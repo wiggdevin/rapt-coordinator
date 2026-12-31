@@ -69,7 +69,7 @@ export async function callDeletion(input: {
   }
 }
 
-export async function privateDrill(task: "edge", input: object, counters: { edge?: number }): Promise<unknown> {
+export async function privateDrill(task: "edge", input: object, counters: { edge?: number }) {
   const env = childEnv(task);
   const { provider } = scripts[task];
   try {
@@ -81,7 +81,7 @@ export async function privateDrill(task: "edge", input: object, counters: { edge
     const total = (counters[provider] ?? 0) + reply.requests + retries;
     if (!Number.isSafeInteger(total)) throw new Error();
     counters[provider] = total;
-    return reply.result;
+    return { ...reply, retries };
   } catch (error) {
     if (error instanceof EdgeChildFailure) throw error;
     throw new Error("Private drill failed");

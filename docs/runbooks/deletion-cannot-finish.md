@@ -2,18 +2,18 @@
 
 Customer media deletion is `RaceFreeDeletionFence` in `rapt-private`
 (`src/deletion/fence.ts`). The print vendor's copy is `requestDeletion` here. No
-protected workflow runs the fence yet.
+protected production workflow runs the fence yet.
 
-`DELETING` is final. The exported fence saves its first receipt during
-finalization. The separate in-memory deletion store creates a `PROVISIONAL`
-revision at initiation and records incidents. No protected production operation
-exists. Where this page does not say which, it means the fence.
+`initiateDeletion` calls `beginDeletion`. That transaction marks the order
+`DELETING`, raises the generation and writes `PROVISIONAL` revision 1.
+The order cannot reopen. The receipt records the start of deletion, even
+if witnessing `DELETE_ORDER` or the first sweep subsequently fails.
+Revision 1 cannot be sent to the customer.
 
-With the fence, a missing receipt is not proof that no deletion started.
-`finalizeSweepAndIssueReceipt` saves the first one. That receipt is
-`PROVISIONAL` while any outside digital copy (AI vendor, downloaded print
-composite, print vendor) is `outstanding`, and `FINAL` once none is, which can
-be on the first run.
+After the witness, a clean first sweep, closure of the external copy list,
+the full wait and the end of pending promotions, the fence can perform the
+second sweep. A verified empty result permits `FINAL` only when no external
+copy is outstanding. Otherwise the receipt stays `PROVISIONAL`.
 
 ## How you notice
 
@@ -23,11 +23,13 @@ You see an error, a receipt that stays `PROVISIONAL`, or an order that stays
 | Error | Cause |
 | --- | --- |
 | A store error from `initiateDeletion`, order `DELETING` with `durableDeleteRecorded: false` | `DELETE_ORDER` is not confirmed. It may or may not be in the ledger. |
-| `Order X still draining N promotions` | A copy has not drained. |
-| `Deletion horizon not yet elapsed for X; ... before T` | An upload grant may still be valid. `T` is in epoch milliseconds. |
-| `Deletion verification failed: N objects/versions/multiparts remain` | Storage did not empty. |
-| `No deletion receipt for X` | The receipt was never saved. |
-| `Orphaned internal objects/versions/multiparts found for X; refusing FINAL receipt` | Objects are still under the order's prefixes. |
+| `delete_order_not_durable` or `first_sweep_missing` | The ledger acknowledgement or first sweep is missing. |
+| `external_copies_not_closed` | The caller has not closed the inventory of external copies. |
+| `promotions_in_flight` or `PromotionReleaseError` | A promotion may still be writing, or its release was not confirmed. |
+| `horizon_not_passed` | Wait until `retryAtMs` in epoch milliseconds. |
+| `media_remains` | The sweep left objects, versions or multipart uploads. |
+| `horizon_moved`, `older_than_a_finding`, `ticket_already_used` or `clock_behind_receipt` | The store refused the sweep result. Check the latest horizon, findings, ticket and clock before retrying. |
+| `OrphanedMediaError` | A recheck found media after verification. Check receipt history even if the files were removed. |
 | `missing_dispatcher` from a `print.vendor-deletion` job | No deletion ticket can be opened with the print vendor. |
 
 ## Safe to do
@@ -70,9 +72,8 @@ If any of this cannot be shown, leave the receipt `PROVISIONAL` and escalate.
 both write, and either can write `FINAL`. Make neither call until you hold
 proof of every item above.
 
-Every fence must use the same `maxGrantHorizonMs` as the code that issues
-upload grants. Check this before a deletion starts. Today a fence with no
-value set uses 5 minutes.
+The fence and upload link issuer must share the same `limits`. The defaults
+total 1,660 seconds. `maxGrantHorizonMs` can only extend that wait.
 
 ### By symptom
 
@@ -85,27 +86,25 @@ These are also requirements on that operation:
   confirmed only when `recordRestriction` returns `witnessed: true`. Keep the
   block meanwhile.
 - **Draining:** wait. Do not take a dead worker as proof that its storage
-  request stopped, and never call `releasePromotionSlot` for that reason.
+  request stopped, and never call `releasePromotion` for that reason.
   Escalate a slot that stays held.
-- **Horizon:** wait until `T`. That alone does not satisfy the list above.
+- **Horizon:** wait until `retryAtMs`. That alone does not satisfy the list above.
 - **Verification failed:** fix the bucket cause (permissions, versions,
   multipart uploads), then verify again.
-- **`DELETED` with no receipt:** a missing receipt does not show that none was
-  ever `FINAL`. If one was, or you cannot establish the history, do not run
-  `finalizeSweepAndIssueReceipt`: escalate and follow
-  [a copy found after a `FINAL` receipt](copy-found-after-final.md). Otherwise
-  the list above must hold first. Then run it.
+- **Missing receipt on a terminal order.** Revision 1 should already exist.
+  Freeze finalization and escalate the missing history. Follow
+  [a copy found after a `FINAL` receipt](copy-found-after-final.md) if a
+  revision was `FINAL` or the history cannot be established.
 - Never run `finalizeSweepAndIssueReceipt` for an order whose receipt was ever
   `FINAL`, or whose receipt history you cannot establish. A receipt that reads
   `PROVISIONAL` now does not show that it never was `FINAL`.
-- Before every run of it, save a copy of any existing receipt, and pass for each
-  of the three outside copies only what you have proved.
+- Preserve receipt history and check that `closeExternalCopies` recorded
+  the complete inventory before the second sweep.
 - **Orphans:** if any revision of the receipt was `FINAL`, or you cannot
   establish its history, freeze confirmation, escalate at once and follow
   [a copy found after a `FINAL` receipt](copy-found-after-final.md). Otherwise
-  call `deleteAllUnderPrefix` on `finalPrefixFor(orderId)`,
-  `stagingPrefixFor(orderId)` and `temporaryPrefixFor(orderId)`, find how the
-  object got there, then confirm again.
+  check the recorded finding and removal result, identify the cause and
+  verify all three prefixes again before any confirmation.
 - **`missing_dispatcher`:** have a person open the ticket with the vendor, keep
   the ticket ID and leave `print_vendor` `outstanding`.
 - **`PROVISIONAL`:** if any revision was `FINAL`, or you cannot establish the
@@ -118,8 +117,8 @@ These are also requirements on that operation:
   - AI vendor: written confirmation.
 
   Then, with the list above holding, call
-  `confirmExternalDeletion(orderId, which)` for one copy. Read the receipt back
-  before the next call.
+  `confirmExternalDeletion({ orderId, copyId, confirmedBy, evidenceRef })`
+  for one copy. Read the receipt back before the next call.
 
 ### Vendor cleanup
 
@@ -143,9 +142,10 @@ does that yet, so escalate.
 
 ### The database
 
-The protected inspection must list orders with `deletion_state = 'DELETING'`,
-receipts with status `PROVISIONAL`, and `DELETED` orders with no row in
-`deletion_receipts`.
+The protected inspection must list orders in `DELETING`, orders whose latest
+receipt is `PROVISIONAL` and terminal orders with no row in
+`deletion_receipt_revisions`. Read the highest revision for current status
+and keep the full history for incident checks.
 
 ## Never safe
 
@@ -158,7 +158,7 @@ receipts with status `PROVISIONAL`, and `DELETED` orders with no row in
 - Marking a copy `confirmed` or `not_applicable` without proof. `FINAL` tells the
   customer that every digital copy is gone.
 - Shortening or editing the horizon.
-- Calling `releasePromotionSlot` by hand, even when the worker is dead.
+- Calling `releasePromotion` by hand, even when the worker is dead.
 - Setting `DELETING` by hand.
 - Restoring or extending artwork or media access for a deleting order.
 - Running any of this from an operator machine with live credentials.
