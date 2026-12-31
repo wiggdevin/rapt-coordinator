@@ -1,0 +1,108 @@
+{
+ "captured_utc": "2026-12-30",
+ "captured_by": "Lead, Mac Studio, staging/sandbox credentials only",
+ "note": "Scrubbed: status codes, error codes and field shapes only. No ids, keys, request ids or customer data.",
+ "create": {
+  "status": 200,
+  "outcome": "Created",
+  "top_keys": [
+   "order",
+   "outcome",
+   "traceParent"
+  ],
+  "order_keys": [
+   "branding",
+   "callbackUrl",
+   "charges",
+   "created",
+   "id",
+   "idempotencyKey",
+   "items",
+   "lastUpdated",
+   "merchantReference",
+   "metadata",
+   "packingSlip",
+   "recipient",
+   "shipments",
+   "shippingMethod",
+   "status"
+  ],
+  "order.status": {
+   "stage": "InProgress",
+   "issues": [],
+   "details": {
+    "downloadAssets": "NotStarted",
+    "printReadyAssetsPrepared": "NotStarted",
+    "allocateProductionLocation": "NotStarted",
+    "inProduction": "NotStarted",
+    "shipping": "NotStarted"
+   }
+  },
+  "issues": [],
+  "failures": null,
+  "charges_shape": [],
+  "shipments": 0,
+  "item_keys": [
+   "assets",
+   "attributes",
+   "copies",
+   "correlationIdentifier",
+   "id",
+   "merchantReference",
+   "recipientCost",
+   "sizing",
+   "sku",
+   "spine",
+   "status",
+   "thumbnailUrl"
+  ]
+ },
+ "idempotent_replay": {
+  "status": 200,
+  "outcome": "AlreadyExists",
+  "same_order_id": true
+ },
+ "get": {
+  "status": 200,
+  "outcome": "Ok",
+  "order.status": {
+   "stage": "InProgress",
+   "issues": [],
+   "details": {
+    "downloadAssets": "NotStarted",
+    "printReadyAssetsPrepared": "NotStarted",
+    "allocateProductionLocation": "NotStarted",
+    "inProduction": "NotStarted",
+    "shipping": "NotStarted"
+   }
+  }
+ },
+ "actions": {
+  "status": 200,
+  "body": {
+   "outcome": "Ok",
+   "cancel": {
+    "isAvailable": "Yes"
+   },
+   "changeRecipientDetails": {
+    "isAvailable": "Yes"
+   },
+   "changeShippingMethod": {
+    "isAvailable": "Yes"
+   },
+   "changeMetaData": {
+    "isAvailable": "Yes"
+   }
+  }
+ },
+ "cancel": {
+  "status": 200,
+  "outcome": "Cancelled",
+  "order.status.stage": "Cancelled",
+  "keys": [
+   "order",
+   "outcome",
+   "traceParent"
+  ]
+ }
+}

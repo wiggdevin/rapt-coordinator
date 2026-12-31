@@ -1,0 +1,186 @@
+{
+ "captured_utc": "2026-12-30",
+ "captured_by": "Lead, Mac Studio, staging/sandbox credentials only",
+ "note": "Scrubbed: status codes, error codes and field shapes only. No ids, keys, request ids or customer data.",
+ "results": [
+  {
+   "store": "cloudflare-r2 (Log A, staging bucket)",
+   "steps": [
+    {
+     "step": "create decision with If-None-Match:* (fresh key)",
+     "status": 200,
+     "s3_error": null,
+     "expected": [
+      200
+     ],
+     "ok": true
+    },
+    {
+     "step": "conflicting create with If-None-Match:* (existing key)",
+     "status": 412,
+     "s3_error": "PreconditionFailed",
+     "expected": [
+      412
+     ],
+     "ok": true
+    },
+    {
+     "step": "read decision back",
+     "status": 200,
+     "s3_error": null,
+     "expected": [
+      200
+     ],
+     "ok": true,
+     "body_is_first_writer": true
+    },
+    {
+     "step": "create lease with If-None-Match:*",
+     "status": 200,
+     "s3_error": null,
+     "expected": [
+      200
+     ],
+     "ok": true
+    },
+    {
+     "step": "replace lease with If-Match:<current etag>",
+     "status": 200,
+     "s3_error": null,
+     "expected": [
+      200
+     ],
+     "ok": true
+    },
+    {
+     "step": "replace lease with If-Match:<stale etag>",
+     "status": 412,
+     "s3_error": "PreconditionFailed",
+     "expected": [
+      412
+     ],
+     "ok": true
+    },
+    {
+     "step": "read lease back",
+     "status": 200,
+     "s3_error": null,
+     "expected": [
+      200
+     ],
+     "ok": true,
+     "body_is_epoch_2": true
+    },
+    {
+     "step": "12 concurrent creates with If-None-Match:* on one key",
+     "tally": {
+      "412:PreconditionFailed": 11,
+      "200": 1
+     },
+     "winners": 1,
+     "expected": "exactly 1 winner",
+     "ok": true
+    },
+    {
+     "step": "cleanup",
+     "deleted": 3,
+     "delete_failures": 0,
+     "objects_left_under_prefix": 0,
+     "ok": true
+    }
+   ]
+  },
+  {
+   "store": "backblaze-b2 s3 api (Witness B, staging bucket)",
+   "steps": [
+    {
+     "step": "create decision with If-None-Match:* (fresh key)",
+     "status": 501,
+     "s3_error": "NotImplemented",
+     "expected": [
+      200
+     ],
+     "ok": false
+    },
+    {
+     "step": "conflicting create with If-None-Match:* (existing key)",
+     "status": 501,
+     "s3_error": "NotImplemented",
+     "expected": [
+      412
+     ],
+     "ok": false
+    },
+    {
+     "step": "read decision back",
+     "status": 404,
+     "s3_error": "NoSuchKey",
+     "expected": [
+      200
+     ],
+     "ok": false,
+     "body_is_first_writer": false
+    },
+    {
+     "step": "create lease with If-None-Match:*",
+     "status": 501,
+     "s3_error": "NotImplemented",
+     "expected": [
+      200
+     ],
+     "ok": false
+    },
+    {
+     "step": "replace lease with If-Match:<current etag>",
+     "status": 501,
+     "s3_error": "NotImplemented",
+     "expected": [
+      200
+     ],
+     "ok": false
+    },
+    {
+     "step": "replace lease with If-Match:<stale etag>",
+     "status": 501,
+     "s3_error": "NotImplemented",
+     "expected": [
+      412
+     ],
+     "ok": false
+    },
+    {
+     "step": "read lease back",
+     "status": 404,
+     "s3_error": "NoSuchKey",
+     "expected": [
+      200
+     ],
+     "ok": false,
+     "body_is_epoch_2": false
+    },
+    {
+     "step": "12 concurrent creates with If-None-Match:* on one key",
+     "tally": {
+      "501:NotImplemented": 12
+     },
+     "winners": 0,
+     "expected": "exactly 1 winner",
+     "ok": false
+    },
+    {
+     "step": "list object versions under probe prefix",
+     "status": 200,
+     "versions_found": 0,
+     "ok": true
+    },
+    {
+     "step": "cleanup",
+     "deleted": 0,
+     "delete_failures": 0,
+     "objects_left_under_prefix": 0,
+     "ok": true
+    }
+   ]
+  }
+ ]
+}
