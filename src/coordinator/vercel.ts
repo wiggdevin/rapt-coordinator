@@ -1046,7 +1046,7 @@ export class SerializedShellCoordinator {
       return info;
     };
     const state = await this.ledger.reconstruct();
-    const pendingEpoch = slot.generation > 0 && state.epoch > 0 && state.logASeq > state.witnessedSeq;
+    const pendingEpoch = slot.generation > 0 && state.pendingEpoch && state.epoch === auth.expected_epoch;
     let info = await checkBaseline(state, pendingEpoch);
     if (pendingEpoch) {
       // A retry can finish witnessing the prior epoch after verifying its authorization and baseline.

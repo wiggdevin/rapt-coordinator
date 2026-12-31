@@ -201,6 +201,7 @@ export interface ReconstructedEdition {
 }
 
 export interface ReconstructedLedgerState {
+  pendingEpoch: boolean;
   epoch: number;
   witnessedSeq: number;
   logASeq: number;
@@ -1238,6 +1239,7 @@ export class TwoPhaseLedger {
     }
 
     const state: ReconstructedLedgerState = {
+      pendingEpoch: logASeq === witnessedSeq + 1 && entries.at(-1)?.kind === "RESTRICT" && entries.at(-1)?.op_type === "EPOCH_INCREMENT",
       epoch: 0,
       witnessedSeq,
       logASeq,

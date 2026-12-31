@@ -144,6 +144,13 @@ A ready deployment by itself proves nothing about a particular mutation.
 `VercelInvalidTokenSchema` accepts 401 and the observed 403 with invalidToken.
 Keep generic forbidden responses distinct.
 
+An authorized emergency retry can reconcile a single unwitnessed epoch
+increment. If two or more entries await a witness, pause the rollback.
+From the operator process, call `ledger.reconcilePendingDecisions(state.epoch)`
+using the epoch from `await ledger.reconstruct()`. Reconstruct again and
+confirm that Log A and Witness B agree and no decisions or commits remain
+pending. Verify the current baseline and obtain fresh authorization before retrying.
+
 ## Printing
 
 Prodigi v4.0 wire responses are separate from the normalized print jobs and

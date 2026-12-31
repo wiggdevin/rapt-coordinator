@@ -1,3 +1,5 @@
+import { generateKeyPairSync } from "node:crypto";
+import { entryKey } from "../src/ledger/protocol.js";
 import { FakePrimaryDb } from "./chaos/support/primary.js";
 import { ShellJournal } from "../src/coordinator/dispatch.js";
 import { PlaintextTestCipher } from "./storage/plaintext.js";
@@ -1857,6 +1859,32 @@ describe("prepared shell publication recovery", () => {
   });
 });
 
+it("agrees on the pending epoch across full, signed and warm reads", async () => {
+  const { fake, logA, witnessB, cipher } = fakeStores();
+  const checkpoints = { ledgerId: "fixture", ...generateKeyPairSync("ed25519") };
+  const open = () => new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints });
+  const writer = open();
+  await writer.recordRestriction({ op_type: "DELETE_ORDER", epoch: 1, op_id: "first", payload: { order_id: "order" } });
+  await writer.recordRestriction({ op_type: "WITHDRAW_COPY", epoch: 1, op_id: "second", payload: { copy_id: "copy" } });
+  await writer.writeBaselineCheckpoint(1, "base");
+  const reader = open();
+  async function compare(pending: boolean) {
+    const full = await open().audit();
+    fake.requests.length = 0;
+    const signed = await open().reconstruct();
+    const warm = await reader.reconstruct();
+    expect(fake.requests.some(r => r.key.endsWith(entryKey(1)))).toBe(false);
+    for (const state of [full, signed, warm]) expect(state.pendingEpoch).toBe(pending);
+  }
+  await compare(false);
+  fake.failWrites = true;
+  await writer.recordRestriction({ op_type: "EPOCH_INCREMENT", epoch: 2, op_id: "raise", payload: { new_epoch: 2 } });
+  fake.failWrites = false;
+  await compare(true);
+  await writer.reconcilePendingDecisions(2);
+  await compare(false);
+});
+
 describe("standalone emergency rollback", () => {
   function emergency() {
     const f = publication();
@@ -2024,6 +2052,34 @@ describe("standalone emergency rollback", () => {
         expect(await f.coord.readLease()).toBeNull();
       });
   }
+
+  it.each(["delete", "two entries", "witnessed epoch", "other epoch"])(
+    "skips emergency reconciliation for %s", async reason => {
+      const f = emergency();
+      await f.forward();
+      f.fake.failWrites = reason !== "witnessed epoch" && reason !== "delete";
+      await f.ledger.recordRestriction({ op_type: "EPOCH_INCREMENT", epoch: 2, op_id: "raise", payload: { new_epoch: 2 } });
+      if (reason === "delete" || reason === "two entries") {
+        f.fake.failWrites = true;
+        await f.ledger.recordRestriction({ op_type: "DELETE_ORDER", epoch: 2, op_id: "delete", payload: { order_id: "order" } });
+      }
+      f.fake.failWrites = false;
+      const state = await f.ledger.reconstruct();
+      expect(state.logASeq - state.witnessedSeq).toBe(reason === "two entries" ? 2 : reason === "witnessed epoch" ? 0 : 1);
+      expect(state.pendingEpoch).toBe(reason === "other epoch");
+      Object.assign(f.params.authorization, {
+        source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: reason === "other epoch" ? 1 : 2,
+      });
+      // With a complete ledger, stop at the provider baseline before acquisition.
+      if (reason === "witnessed epoch") f.provider.productionDeploymentId = "other";
+      const reconcile = vi.spyOn(f.ledger, "reconcilePendingDecisions");
+      f.fake.requests.length = 0;
+      await expect(f.run()).rejects.toBeInstanceOf(SettlementFreezeError);
+      expect(reconcile).not.toHaveBeenCalled();
+      expect(f.fake.requests.every(r => r.method === "GET")).toBe(true);
+      expect(await f.coord.readLease()).toBeNull();
+      expect(f.provider.rollbackCalls).toEqual([]);
+    });
 
   it("confirms the same emergency baseline after witness reconciliation", async () => {
     const f = emergency();
