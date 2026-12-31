@@ -388,7 +388,7 @@ export function defineDrill07(stores: StoreFactory): void {
         expect(await publicPlay(w.newLedger(), { editionId: "edition-x" })).toEqual(DENIED);
       });
 
-    // The same root cause through reconcile: the orphan's COMMIT is appended at the lost seq.
+    // The same root cause through reconcile: it must not append the orphan's COMMIT at the lost seq.
     it("reconcile does not heal a truncated tail by re-driving an orphaned decision into the lost seq", async () => {
         const w = await truncatedWithdrawal(true);
         const logBefore = await readLog(w.logA);
@@ -837,7 +837,7 @@ export function defineDrill07(stores: StoreFactory): void {
 
     /**
      * Lose the last two entries (the pending PROPOSE and the DELETE_ORDER), attempt a
-     * publication (it leaves its PROPOSE and a lease), then take over.
+     * publication (it is refused and leaves its lease), then take over.
      */
     async function takeoverAfterTruncation() {
       const w = await buildBase();

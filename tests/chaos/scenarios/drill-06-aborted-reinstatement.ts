@@ -552,7 +552,7 @@ export function defineDrill06(stores: StoreFactory): void {
       await sweep(w, { blocked: [], playable: [z1, z2] });
     });
 
-    it("an unwitnessed copy-reinstatement COMMIT lifts nothing; an edition reinstatement never lifts a copy", async () => {
+    it("a stale, unwitnessed copy-reinstatement COMMIT lifts nothing; an edition reinstatement never lifts a copy", async () => {
       const w = await publishedWorld();
       await withdrawCopy(w.ledger, "op-wd-z1", COPY_Z1);
       await withdrawEdition(w.ledger, "op-wd-z", Z);
