@@ -22,7 +22,8 @@ let cwd: string;
 let fake: FakeS3;
 let shell: FakeShell;
 const prefix = "drills/123-2/providers/";
-let fail: "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
+let fail: "witness" | "cancel" | "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
+const printCalls: string[] = [];
 const server = createServer(async (req, res) => {
   if (req.headers["x-fixture-host"]) return shell.handle(req, res);
   const witness = req.url!.startsWith("/history-staging-abcdef");
@@ -30,6 +31,14 @@ const server = createServer(async (req, res) => {
   const url = (witness ? "https://witness.invalid" : "https://log.invalid") + path;
   const bytes = [];
   for await (const chunk of req) bytes.push(chunk);
+  if (path.startsWith("/v4.0/")) {
+    printCalls.push(req.method + " " + path);
+    const order = { id: "fixture", merchantReference: "drill8-123-2" };
+    const stage = path.endsWith("orders") || fail === "cancel" ? "InProgress" : "Cancelled";
+    return res.end(JSON.stringify(path.endsWith("actions") ? { outcome: "Ok", cancel: { isAvailable: "Yes" } }
+      : path.endsWith("cancel") ? { outcome: "Cancelled" }
+      : { outcome: path.endsWith("orders") ? "Created" : "Ok", order: { ...order, status: { stage } } }));
+  }
   const request = new Request(url, {
     method: req.method, headers: req.headers as Record<string, string>,
     body: req.method === "PUT" ? Buffer.concat(bytes) : undefined,
@@ -39,7 +48,8 @@ const server = createServer(async (req, res) => {
     fail = undefined;
     return res.writeHead(503).end();
   }
-  const reject = ((fail === "abort" || fail === "both") && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
+  const reject = (fail === "witness" && req.method === "PUT" && witness) ||
+    ((fail === "abort" || fail === "both") && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
     ((fail === "cleanup" || fail === "both") && req.method === "DELETE" && witness);
   const reply = reject ? new Response("", { status: 403 }) : await fake.fetch(request);
   if (fail === "checkpoint" && req.method === "GET" && path.includes("checkpoint-segments/")) {
@@ -51,6 +61,7 @@ const server = createServer(async (req, res) => {
 });
 
 beforeEach(async () => {
+  printCalls.length = 0;
   cwd = tmp();
   fake = new FakeS3();
   shell = new FakeShell();
@@ -66,7 +77,7 @@ afterEach(async () => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
-async function run(overrides = {}) {
+async function run(overrides = {}, entry = "run") {
   const keys = generateKeyPairSync("ed25519");
   const env = {
     ...testEnv(), RAPT_LIVE_STAGING: "1", RAPT_STORE_PREFIX: "drills/123-2/",
@@ -85,7 +96,7 @@ async function run(overrides = {}) {
     env[key] = "synthetic";
   }
   return promisify(execFile)(process.execPath, [
-    "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging/run.js"),
+    "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging", entry + ".js"),
   ], { env, timeout: fail === "slow" ? 240_000 : 45_000 });
 }
 
@@ -215,8 +226,43 @@ it.each([{ PGHOST: "remote.invalid" }, { GITHUB_ACTIONS: "true" }])("requires jo
 });
 
 const pgPort = process.env.RAPT_TEST_PG_PORT;
+if (!pgPort) console.warn("Skipping loopback Postgres drills 03, 05 and 08 without RAPT_TEST_PG_PORT");
 if (pgPort) {
   const postgres = { PGHOST: "127.0.0.1", PGPORT: pgPort, PGDATABASE: "drills", PGUSER: "postgres" };
+  const worker = (settings = {}) => run({ ...postgres, PRODIGI_API_KEY: "synthetic",
+    PRINT_ASSET_ALLOWED_HOSTS: "example.invalid/print/", ...settings }, "worker-loopback");
+  it("fences a paused submit and cancels the accepted order through pg-boss", async () => {
+    const { stdout } = await worker();
+    const { checks, requests, calls } = JSON.parse(stdout);
+    expect(checks).toEqual({ worker_fenced: true, delete_restriction_witnessed: true,
+      objects_and_versions_absent: true, receipt_provisional_while_vendor_outstanding: true });
+    expect(calls).toEqual(["prepare", "begin", "delete", "cleanup"]);
+    expect(printCalls).toEqual(["POST /v4.0/orders", "GET /v4.0/orders/fixture/actions",
+      "POST /v4.0/orders/fixture/actions/cancel", "GET /v4.0/orders/fixture"]);
+    expect(requests.print).toBe(printCalls.length);
+    expect(requests.postgres).toBeGreaterThan(50);
+    expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 8);
+    expect(requests.witnessB).toBe(fake.requests.filter(r => r.witness).length);
+    verifyCleanup();
+  }, 30_000);
+  it("rejects a non-sandbox endpoint before placing an order", async () => {
+    await expect(worker({ PRODIGI_BASE_URL: "https://api.prodigi.com/v4.0" })).rejects.toMatchObject({ code: 1 });
+    expect(printCalls).toEqual([]);
+  });
+  it.each(["receipt", "witness", "cancel", "prepare", "begin", "delete", "cleanup"] as const)(
+    "withholds proof and cleans up on failed %s", async failure => {
+      if (failure === "witness" || failure === "cancel") fail = failure;
+      await expect(worker(failure === "receipt" ? { FAIL_RECEIPT: "1" } : { FAIL_CHILD: failure }))
+        .rejects.toMatchObject({ code: 1, stdout: "" });
+      const ops = readFileSync(join(cwd, "ops"), "utf8").trim().split("\n");
+      expect(ops.at(-1)).toBe("cleanup");
+      if (failure === "begin" || failure === "witness") expect(ops).not.toContain("delete");
+      if (failure === "begin") expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
+      if (failure === "prepare") expect(printCalls).toEqual([]);
+      else expect(printCalls).toContain("POST /v4.0/orders/fixture/actions/cancel");
+      verifyCleanup();
+    }, 30_000);
+
   it("proves withdrawal and restoration with local Postgres", async () => {
     const { stdout } = await run(postgres);
     const { requests } = JSON.parse(stdout);
