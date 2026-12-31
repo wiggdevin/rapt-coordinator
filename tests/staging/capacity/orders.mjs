@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import pg from "pg";
 import { PostgresPrintQueue } from "../../../dist/queue/index.js";
 import { PrintRouter, printHandler, PRODIGI_SKU_US_BLANK_ENVELOPE } from "../../../dist/print/index.js";
-import { vendor, vendorCeiling } from "./vendor.mjs";
+import { vendor, vendorCeiling, vendorWindowMs } from "./vendor.mjs";
 
 const minute = 60_000;
 const task = orderId => ({ type: "print.submit", generation: 1, orderId, vendor: "prodigi" });
@@ -129,7 +129,17 @@ export async function orders(smoke = false) {
     await Promise.all(arrivals);
     const stop = Math.min(performance.now(), cutoff);
     // Wait for active workers while leaving the database and callback gate available.
-    await queue.boss.offWork("print_work", { wait: true });
+    const workerStopTimeoutMs = smoke ? 5000 : 30_000;
+    const stopped = await Promise.race([
+      queue.boss.offWork("print_work", { wait: true }).then(() => true),
+      sleep(workerStopTimeoutMs, false, { ref: false }),
+    ]);
+    if (!stopped) {
+      // Abort remaining jobs before normal cleanup so it does not wait on them again.
+      await queue.boss.stop({ graceful: false });
+      return { simulated: true, smoke, passed: false, metLimits: false, errors: 1,
+        workerStopTimedOut: true, workerStopTimeoutMs, sustained_1500_per_hour: false };
+    }
     // Allow a terminal callback that just started to reach the inbox.
     const grace = performance.now() + 2000;
     while (service.pending.size && performance.now() < grace) await sleep(50);
@@ -162,6 +172,10 @@ export async function orders(smoke = false) {
     const workerRequestsPerHour = perHour(service.requests);
     const vendorRequestsPerHour = perHour(service.vendorRequests);
     const clearSeconds = rate => rate ? Math.ceil(1500 * 3600 / rate) : null;
+    // Keep the observed request mix and never project faster than the measured drain.
+    const ordersPerHourCountingAllRequests = vendorRequestsPerHour > 0
+      ? achieved * Math.min(1, ceiling / vendorRequestsPerHour) : null;
+    const secondsFor1500CountingAllRequests = clearSeconds(ordersPerHourCountingAllRequests);
     const plannedPhases = smoke ? [{ count: 10, spacingMs: 75 }] : [
       { count: 375, perHour: 1500, durationMs: 15 * minute },
       { count: 625, perHour: 7500, durationMs: 5 * minute },
@@ -186,8 +200,10 @@ export async function orders(smoke = false) {
       sustained_1500_per_hour: false, backlog: backlog.size, futurePolls, drainMs,
       windowMs: Math.round(stop - windowStart), samples, backlogSamples, ceiling, minimumPerHour,
       ordersPerHour: achieved, workerRequestsPerHour, maxWorkerRequestsPerHour, vendorRequestsPerHour,
-      idealSecondsFor1500: clearSeconds(ceiling), measuredSecondsFor1500: clearSeconds(achieved),
-      secondsAfterPeakHour: achieved ? Math.max(0, clearSeconds(achieved) - 3600) : null,
+      ordersPerHourCountingAllRequests, secondsFor1500CountingAllRequests,
+      secondsFor1500IfConfirmationReadsAreFree: clearSeconds(achieved),
+      secondsAfterPeakHour: secondsFor1500CountingAllRequests === null ? null :
+        Math.max(0, secondsFor1500CountingAllRequests - 3600),
       passed: !smoke && drainMet, metLimits: drainMet,
     };
     const metLimits = Boolean(intakeMet && drainMet && !stats.dead && !stats.stuck && !unaccounted &&
@@ -202,7 +218,9 @@ export async function orders(smoke = false) {
       sampleMs, peakDepth, peakPool, peakWaiting, peakConnections,
       dead: stats.dead, stuck: stats.stuck, unfinished: offsets.length - result.terminal,
       unaccounted, errors, vendor: result,
-      limitations: { deployedWebhookIngressUntested: true, productionDatabasePoolUntested: true },
+      limitations: { deployedWebhookIngressUntested: true, productionDatabasePoolUntested: true,
+        vendorWindowMs, runShorterThanVendorWindow: stop - start < vendorWindowMs,
+        breachesCoverObservedTimeOnly: true },
     };
   } finally {
     try { await queue?.stop(); }
@@ -217,5 +235,6 @@ export async function orders(smoke = false) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const report = await orders(process.argv.includes("--smoke")).catch(() => ({ simulated: true, passed: false, errors: 1, sustained_1500_per_hour: false }));
   await writeFile(process.argv[2], JSON.stringify({ orders: report }) + "\n");
+  if (report.workerStopTimedOut) console.error(`Print workers did not stop within ${report.workerStopTimeoutMs} ms. Final accounting failed.`);
   if (!report.metLimits) process.exitCode = 1;
 }

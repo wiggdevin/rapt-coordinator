@@ -24,10 +24,18 @@ exceed that rate by at most 1% over the measurement window.
 `vendorRequestsPerHour` also counts confirmation reads (`GET /orders/{id}`),
 which are outside the queue's budget today. The full simulator counts all
 vendor requests over a sliding hour, returns 429 with Retry-After above 700,
-and fails the run on any breach.
-The smoke check instead requires a full drain. A pass cannot establish
-sustained 1,500/hour. The projections assume one vendor order per request or
-the measured rate, respectively. They exclude later reconciliation traffic.
+and fails the run on any breach. The 25-minute run is shorter than that
+one-hour window. Zero breaches covers only the time observed. Confirmation
+reads can push the combined rate above 700/hour before the first refusal.
+
+The report projects two times to clear 1,500 orders at the observed request mix.
+`secondsFor1500CountingAllRequests` scales the observed order rate down when
+total vendor traffic exceeds 700/hour. At 680 orders and 1,380 requests per
+hour, the projected rate is about 345 orders/hour. `secondsAfterPeakHour`
+uses this estimate. `secondsFor1500IfConfirmationReadsAreFree` uses the
+observed rate unchanged and assumes confirmation reads consume no quota.
+Both projections exclude later reconciliation traffic. A pass cannot establish
+sustained 1,500/hour. The smoke check requires a full drain.
 
 The vendor is always a loopback simulator with 120–599 ms response delays.
 Separate one-percent groups get a first-attempt 429 with a one-second
@@ -48,6 +56,8 @@ real worker pipeline, without certifying deployed webhook durability.
 Peak depth includes delayed work. Unfinished orders are reported and must
 be accounted for in the live submission backlog. Submissions due more than
 an hour ahead count as unaccounted. Final counts follow worker shutdown.
+If workers do not stop within 30 seconds (five in smoke), the program writes
+a failed report with `workerStopTimedOut: true` and exits 1 without final counts.
 Future polls are separate. Pool counts use the pinned pg-boss
 implementation. Server connections include the observer. Peaks are sampled
 at the reported interval. Connection errors, a full server, missed orders,

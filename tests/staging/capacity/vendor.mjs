@@ -5,11 +5,12 @@ import { ProdigiFulfillmentAdapter } from "../../../dist/print/index.js";
 
 // Independent of the queue configuration. Count all vendor calls, including confirmations.
 export const vendorCeiling = 700;
+export const vendorWindowMs = 3_600_000;
 export function slidingHour(requests, now) {
   requests.push(now);
-  if (!(requests.at(-vendorCeiling - 1) > now - 3_600_000)) return 0;
+  if (!(requests.at(-vendorCeiling - 1) > now - vendorWindowMs)) return 0;
   // Refusals count too. Leave room for the next request.
-  return Math.ceil((requests.at(-vendorCeiling) + 3_600_000 - now) / 1000);
+  return Math.ceil((requests.at(-vendorCeiling) + vendorWindowMs - now) / 1000);
 }
 
 // No caller-controlled destination, provider settings, redirects or real artwork.
