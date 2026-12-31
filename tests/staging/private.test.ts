@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { privateDrill } from "./private.js";
+import { edgeChildDiagnostic, privateDrill } from "./private.js";
 
 const root = process.cwd();
 let temp: string;
@@ -46,6 +46,91 @@ it.each(["process.exit(1)", 'process.kill(process.pid, "SIGTERM")', 'console.log
     expect(counts).toEqual({});
   });
 
+it.each([
+  "R2 get failed: 200 NoUsableETag",
+  "R2 head failed: 200 IncompleteReply",
+  "R2 put failed: no response NetworkError",
+  "Edge publish gave up after 6 attempts: R2 put failed: 429 TooManyRequests",
+  "Edge publish gave up after 6 attempts: R2 put failed: 412 ShardChanged",
+  "Edge publish refused: pointer_untrusted",
+  "Missing environment: R2_ACCESS_KEY_ID, R2_BUCKET_EDGE",
+  "The request is not valid at: cards.0.copy_id, ledger.seq",
+  "The request is not valid at: cards, cards.100.copy_id, cards.1000",
+  "The request is not valid at: cards.".padEnd(200 - "Edge drill failed: ".length, "1"),
+])("reports only a recognised edge failure (%s)", async reason => {
+  writeFileSync("rapt-private/dist/drills/edge.js", `
+    require("node:fs").readFileSync(0);
+    process.stderr.write("Edge drill ");
+    console.error("failed: " + ${JSON.stringify(reason)});
+    process.exitCode = 1;
+  `);
+  const error = await privateDrill("edge", {}, {}).catch(error => error);
+  expect(edgeChildDiagnostic(error)).toBe("Edge drill failed: " + reason);
+});
+
+it.each([
+  "private message",
+  "Edge drill failed: R2 get failed: 200 UnlistedCode",
+  "Edge drill failed: Missing environment: PRIVATE_SETTING",
+  "Edge drill failed: The request is not valid at: cards.0.secret",
+  "Edge drill failed: R2 get failed: 200 NoUsableETag\nprivate message",
+  "private message\nEdge drill failed: arbitrary text",
+  "Edge drill failed: The request is not valid at: cards.0100.copy_id",
+  "Edge drill failed: The request is not valid at: cards.".padEnd(201, "1"),
+  "Edge drill failed: Unexpected error\r::warning::private message",
+  "Edge drill failed: The request is not valid at: " + "cards.0.copy_id, ".repeat(12) + "cards",
+  "Edge drill failed: Unexpected error" + " ".repeat(70000),
+])("discards unknown, multiline or oversized stderr (%#)", async text => {
+  writeFileSync("rapt-private/dist/drills/edge.js", `
+    require("node:fs").readFileSync(0);
+    console.error(${JSON.stringify(text)});
+    process.exitCode = 1;
+  `);
+  const error = await privateDrill("edge", {}, {}).catch(error => error);
+  expect(edgeChildDiagnostic(error)).toBe("Edge drill failed: unrecognised");
+});
+
+it.each([
+  ["process.exit(1)", "ended without a reason"],
+  ["process.exit(0)", "ended without a reason"],
+  ['process.kill(process.pid, "SIGTERM")', "terminated by signal"],
+  ['console.log("x".repeat(70000))', "stdout exceeded 64 KiB"],
+  ['require("node:fs").writeSync(3, "RRRRR")', "too many 429 retries"],
+  ['console.error("private message"); console.error("Edge drill failed: Unexpected error"); process.exitCode = 1',
+    "extra stderr before recognised reason"],
+  ['console.error("x".repeat(70000)); console.error("Edge drill failed: Unexpected error"); process.exitCode = 1',
+    "extra stderr before recognised reason"],
+])("reports fixed process diagnostics without exposing stderr (%#)", async (code, expected) => {
+  writeFileSync("rapt-private/dist/drills/edge.js", 'require("node:fs").readFileSync(0); ' + code);
+  const counts = {};
+  const error = await privateDrill("edge", {}, counts).catch(error => error);
+  expect(edgeChildDiagnostic(error)).toBe("Edge drill failed: " + expected);
+  expect(counts).toEqual({});
+});
+
+it("rejects an otherwise successful child when process group cleanup fails", async () => {
+  writeFileSync("rapt-private/dist/drills/edge.js", `
+    require("node:fs").readFileSync(0);
+    console.log(JSON.stringify({ requests: 1, result: {} }));
+  `);
+  const stop = vi.spyOn(process, "kill").mockImplementationOnce(() => {
+    throw Object.assign(new Error("private message"), { code: "EPERM" });
+  });
+  const counts = {};
+  const error = await privateDrill("edge", {}, counts).catch(error => error);
+  expect(stop).toHaveBeenCalledWith(expect.any(Number), "SIGKILL");
+  expect(edgeChildDiagnostic(error)).toBe("Edge drill failed: could not stop process group");
+  expect(counts).toEqual({});
+});
+
+it("does not report other errors or deletion stderr as edge diagnostics", async () => {
+  const diagnostic = "Edge drill failed: Unexpected error";
+  expect(edgeChildDiagnostic(new Error(diagnostic))).toBeUndefined();
+  writeFileSync("rapt-private/dist/drills/deletion.js", `console.error("${diagnostic}"); process.exitCode = 1;`);
+  const error = await privateDrill("deletion", {}, {}).catch(error => error);
+  expect(edgeChildDiagnostic(error)).toBeUndefined();
+});
+
 it("rejects a zero exit and ends the group if a descendant holds stdout past the deadline", async () => {
   const timer = globalThis.setTimeout;
   vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, delay: number) =>
@@ -61,7 +146,8 @@ it("rejects a zero exit and ends the group if a descendant holds stdout past the
     process.exit(0);
   `);
   const counters = {};
-  await expect(privateDrill("edge", {}, counters)).rejects.toThrow(/^Private drill failed$/);
+  const error = await privateDrill("edge", {}, counters).catch(error => error);
+  expect(edgeChildDiagnostic(error)).toBe("Edge drill failed: timed out after 60 seconds");
   expect(existsSync("rapt-private/exited")).toBe(true);
   await new Promise(resolve => timer(resolve, 500));
   expect(existsSync("rapt-private/escaped")).toBe(false);
