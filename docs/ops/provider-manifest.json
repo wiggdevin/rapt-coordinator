@@ -1,0 +1,42 @@
+{
+  "drill-01-vercel-settlement": {
+    "providers": ["logA", "witnessB", "vercel"],
+    "checks": ["alias_settled", "conflict_frozen"]
+  },
+  "drill-02-wal-takeover-crash": {
+    "providers": ["logA", "witnessB"],
+    "checks": ["decision_recovered_once", "commit_witnessed"]
+  },
+  "drill-03-concurrent-withdraw": {
+    "providers": ["logA", "witnessB", "postgres"],
+    "checks": ["withdrawal_wins", "primary_restricted"]
+  },
+  "drill-04-ops-offline-litmus": {
+    "providers": ["logA", "witnessB", "vercel"],
+    "checks": ["offline_rollback", "incompatible_shell_refused"]
+  },
+  "drill-05-primary-destruction-baseline": {
+    "providers": ["logA", "witnessB", "postgres"],
+    "checks": ["signed_baseline_restored", "suffix_replayed", "withdrawals_retained"]
+  },
+  "drill-06-aborted-reinstatement": {
+    "providers": ["logA", "witnessB"],
+    "checks": ["abort_retained", "withdrawn_after_witness_advance"]
+  },
+  "drill-07-truncated-log-fail-closed": {
+    "providers": ["logA", "witnessB"],
+    "checks": ["witness_ahead", "recovery_blocked", "grant_blocked"]
+  },
+  "drill-08-deletion-active-worker": {
+    "providers": ["logA", "witnessB", "postgres", "print"],
+    "checks": ["worker_fenced", "vendor_receipt_checked"]
+  },
+  "drill-09-agent-isolation-negative": {
+    "providers": ["logA", "witnessB", "vercel", "print", "edge"],
+    "checks": ["roles_scoped", "evidence_redacted"]
+  },
+  "drill-10-scan-matrix-dr-restore": {
+    "providers": ["logA", "witnessB", "postgres", "edge"],
+    "checks": ["restored_restrictions_enforced", "allowed_scan_resolves"]
+  }
+}

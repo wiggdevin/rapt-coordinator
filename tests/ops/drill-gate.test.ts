@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -37,11 +38,85 @@ async function report(suite: string, staging: string | null = "1", options: stri
   await once(child, "close");
   return child.exitCode;
 }
+const providers: Record<string, {providers: string[]; checks: string[]}> =
+  JSON.parse(readFileSync("docs/ops/provider-manifest.json", "utf8"));
+const adapters: Record<string, string> = {
+  logA: "r2", witnessB: "b2", postgres: "postgres", vercel: "vercel", print: "prodigi-sandbox", edge: "edge-delivery",
+};
+const evidenceEnv = {
+  GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: sha, PROVIDERS_OUTCOME: "success",
+};
+let digest: string;
+function fixtures() {
+  const dir = join(cwd, "provider-proofs");
+  mkdirSync(dir);
+  const proofs = Object.keys(providers).sort().map(drill => {
+    const { providers: names, checks } = providers[drill]!;
+    const proof = {
+      drill, run_id: "123", attempt: "2", commit_sha: sha,
+      adapters: Object.fromEntries(names.map(name => [name, adapters[name]])),
+      requests: Object.fromEntries(names.map(name => [name, 1])),
+      checks: Object.fromEntries(checks.map(name => [name, true])),
+      started_at: "2026-01-01T00:00:00.000Z", ended_at: "2026-01-01T00:01:00.000Z",
+    };
+    writeFileSync(join(dir, drill + ".json"), JSON.stringify(proof));
+    return proof;
+  });
+  digest = createHash("sha256").update(JSON.stringify(proofs)).digest("hex");
+  return { dir, proof: proofs[1]! };
+}
+
+it("requires provider coverage for the ten exact chaos drills", () => {
+  expect(Object.keys(providers).sort()).toEqual(drills.map(file => file.split("/").pop()!.split(".")[0]).sort());
+  for (const { providers: names, checks } of Object.values(providers)) {
+    expect(names).toEqual(expect.arrayContaining(["logA", "witnessB"]));
+    expect(checks.length).toBeGreaterThan(0);
+  }
+});
+it.each([
+  ["run", "invalid run_id"], ["attempt", "invalid attempt"], ["commit", "invalid commit"],
+  ["extra", "unexpected or repeated"], ["repeat", "invalid schema or drill"], ["duplicate key", "invalid proof file"],
+  ["zero", "logA requests"], ["string", "witnessB requests"], ["fraction", "logA requests"],
+  ["missing count", "logA requests"], ["fake", "logA adapter"], ["failed", "commit_witnessed"],
+  ["omitted", "decision_recovered_once"], ["private", "invalid schema"], ["time", "invalid interval"],
+  ["skipped step", "step did not succeed"], ["backfill", "digest mismatch"],
+])("rejects provider evidence with %s", async (scenario, reason) => {
+  const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+  const { dir, proof } = fixtures();
+  const name = proof.drill;
+  const env = { ...evidenceEnv, PROVIDER_DIGEST: digest };
+  switch (scenario) {
+    case "run": proof.run_id = "456"; break;
+    case "attempt": proof.attempt = "1"; break;
+    case "commit": proof.commit_sha = "b".repeat(40); break;
+    case "extra": writeFileSync(join(dir, "private message.json"), JSON.stringify(proof)); break;
+    case "repeat": proof.drill = Object.keys(providers)[0]!; break;
+    case "zero": proof.requests.logA = 0; break;
+    case "string": Object.assign(proof.requests, { witnessB: "1" }); break;
+    case "fraction": proof.requests.logA = 1.1; break;
+    case "missing count": delete proof.requests.logA; break;
+    case "fake": proof.adapters.logA = "simulated"; break;
+    case "failed": proof.checks.commit_witnessed = false; break;
+    case "omitted": delete proof.checks.decision_recovered_once; break;
+    case "private": Object.assign(proof, { host: "private message" }); break;
+    case "time": proof.started_at = "2027-01-01T00:00:00.000Z"; break;
+    case "skipped step": env.PROVIDERS_OUTCOME = "skipped"; break;
+    case "backfill": proof.requests.logA = 2; break;
+  }
+  const raw = JSON.stringify(proof);
+  writeFileSync(join(dir, name + ".json"), scenario === "duplicate key" ? raw.replace("{", '{"attempt":"1",') : raw);
+  const retain = vi.fn();
+  const result = providerEvidence(cwd, env, retain);
+  expect(result.issues).toContainEqual(expect.objectContaining({ reason: expect.stringContaining(reason) }));
+  expect(JSON.stringify([result, retain.mock.calls])).not.toContain("private message");
+});
+
 function check(suite: string, success: boolean, step = "success", ref = "refs/heads/main", commit = sha) {
   const result = spawnSync(process.execPath, [gate], {
     cwd, encoding: "utf8",
     env: {
       PATH: process.env.PATH, RUNNER_TEMP: cwd, SUITE: suite, GITHUB_REF: ref, GITHUB_SHA: commit,
+      GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: digest,
       LIVE_OUTCOME: step, CHAOS_OUTCOME: step, LOAD_OUTCOME: step,
     },
   });
@@ -308,7 +383,7 @@ it.each([
   expect(check("chaos", false).stderr).toContain("unresolved_guarantees must be numeric zero");
 }, 30000);
 
-it.each(["complete", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
+it.each(["complete", "simulated only", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
   "missing customer day", "obsolete metric", "expected failure in findings"])(
   "checks all three suites in one attempt — %s", async scenario => {
     for (const file of drills) drill(file);
@@ -334,9 +409,14 @@ it.each(["complete", "other ref", "refs/heads/x/main", "refs/heads/main2", "miss
         console.info("npm supplied both user and global configuration paths");
       }
     }
+    if (scenario !== "simulated only") fixtures();
     const ref = scenario === "other ref" ? "refs/heads/other"
       : scenario.startsWith("refs/heads/") ? scenario : "refs/heads/main";
     const { summary, stderr } = check("all", scenario === "complete" || ref !== "refs/heads/main", "success", ref);
+    if (scenario === "simulated only") {
+      expect(summary.provider_proofs.issues.filter((issue: { drill?: string }) => issue.drill)).toHaveLength(10);
+    }
+    if (scenario === "complete") expect(summary.provider_proofs.accepted).toHaveLength(10);
     if (scenario === "missing load staging flag") expect(stderr).toContain("load: RAPT_LIVE_STAGING must be 1 without configuration overrides");
     expect(summary.deployment_gate).toBe(scenario === "complete");
     expect(summary.known_failures.count).toBe(scenario === "expected failure in findings" ? 1 : 0);
