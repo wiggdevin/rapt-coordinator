@@ -1,8 +1,9 @@
+import { PlaintextTestCipher } from "./plaintext.js";
 import { SerializedShellCoordinator, SHELL_LEASE_KEY } from "../../src/coordinator/vercel.js";
 import { describe, expect, it, vi } from "vitest";
 import {
   InMemoryObjectStore, InMemoryWitnessStore,
-  PlaintextTestCipher, PreconditionFailedError,
+  PreconditionFailedError,
   RecoveryFailClosedError, TwoPhaseLedger,
 } from "../../src/ledger/wal.js";
 import { createStoresFromEnv } from "../../src/config/index.js";

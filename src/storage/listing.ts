@@ -1,5 +1,5 @@
 import { SaxesParser } from "saxes";
-import { RecoveryFailClosedError } from "../ledger/wal.js";
+import { StorageResponseError } from "../ledger/errors.js";
 
 export interface ListedObject {
   key: string;
@@ -11,7 +11,7 @@ export interface ListedObject {
 type Fields = Map<string, string>;
 
 function invalid(): never {
-  throw new RecoveryFailClosedError("Invalid S3 listing or pagination");
+  throw new StorageResponseError("Invalid S3 listing or pagination");
 }
 
 function required(fields: Fields, name: string): string {

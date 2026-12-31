@@ -1,7 +1,8 @@
+import { PlaintextTestCipher } from "./plaintext.js";
 import { describe, expect, it } from "vitest";
 import { createStoresFromEnv, readStorageConfig } from "../../src/config/index.js";
 import {
-  canonicalJson, InMemoryWitnessStore, PlaintextTestCipher, PreconditionFailedError, RecoveryFailClosedError, sha256Hex,
+  canonicalJson, InMemoryWitnessStore, PreconditionFailedError, RecoveryFailClosedError, sha256Hex,
   TwoPhaseLedger,
 } from "../../src/ledger/wal.js";
 import { S3Client, StorageUnavailableError } from "../../src/storage/s3.js";

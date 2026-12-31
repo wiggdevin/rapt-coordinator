@@ -1,4 +1,4 @@
-import { RecoveryFailClosedError } from "../ledger/wal.js";
+import { LedgerIntegrityError, RecoveryFailClosedError, StorageResponseError } from "../ledger/wal.js";
 import { mapReads } from "../ledger/parallel.js";
 import { VersionedWitnessStore, type WitnessVersion } from "../ledger/witness.js";
 import { S3Client, type S3Options, type StorageRuntime } from "./s3.js";
@@ -26,24 +26,29 @@ export class B2WitnessStore extends VersionedWitnessStore {
     }
   }
 
-  protected async readVersions(onlySeq?: number): Promise<WitnessVersion[]> {
+  async getHistoryFrom(first: number, signal?: AbortSignal) {
+    return this.verifiedRange(first, signal);
+  }
+
+  protected async readVersions(onlySeq?: number, first = 1, signal?: AbortSignal): Promise<WitnessVersion[]> {
     const prefix = onlySeq ? witnessKey(onlySeq) : "witness/";
-    let items = await this.client.list(prefix, true);
+    const marker = first > 1 ? witnessKey(first - 1) : undefined;
+    let items = await this.client.list(prefix, true, marker, signal);
     for (let pass = 0; pass < 8; pass++) {
       let fetched = false;
       const versions = await mapReads(items, async ({ key, versionId, deleted }) => {
-        if (deleted) throw new RecoveryFailClosedError("Witness B delete marker");
+        if (deleted) throw new LedgerIntegrityError("Witness B delete marker");
         const seq = Number(/^witness\/(\d{20})\.json$/.exec(key)?.[1]);
         if (!Number.isSafeInteger(seq) || !versionId || versionId === "null" || (onlySeq && seq !== onlySeq)) {
-          throw new RecoveryFailClosedError("Invalid Witness B version");
+          throw new LedgerIntegrityError("Invalid Witness B version");
         }
         const token = JSON.stringify([key, versionId]);
         let body = this.#cache.get(token);
         if (body === undefined) {
           fetched = true;
-          const res = await this.client.request("GET", key, { query: { versionId } });
+          const res = await this.client.request("GET", key, { query: { versionId }, signal });
           if (res.headers.get("x-amz-version-id") !== versionId || res.headers.has("x-amz-delete-marker")) {
-            throw new RecoveryFailClosedError("Missing or hidden Witness B version");
+            throw new StorageResponseError("Missing or hidden Witness B version");
           }
           body = res.body;
           this.#cache.set(token, body);
@@ -51,13 +56,13 @@ export class B2WitnessStore extends VersionedWitnessStore {
         return { seq, id: versionId, body };
       });
       if (!fetched) return versions;
-      const confirmed = await this.client.list(prefix, true);
+      const confirmed = await this.client.list(prefix, true, marker, signal);
       const ids = (list: typeof items) => list.map((v) => JSON.stringify([v.key, v.versionId, v.deleted])).sort();
       const before = ids(items);
       const after = ids(confirmed);
       if (before.length === after.length && before.every((id, i) => id === after[i])) return versions;
       const present = new Set(after);
-      if (before.some((id) => !present.has(id))) throw new RecoveryFailClosedError("Witness B version disappeared");
+      if (before.some((id) => !present.has(id))) throw new LedgerIntegrityError("Witness B version disappeared");
       items = confirmed;
     }
     throw new RecoveryFailClosedError("Witness B inventory unstable");
