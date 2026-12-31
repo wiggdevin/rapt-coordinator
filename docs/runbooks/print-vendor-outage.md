@@ -128,8 +128,10 @@ and escalate. The steps below are requirements on that workflow.
 3. Check with the vendor whether the order already exists. If Cardly confirms an
    existing order but its local ID mapping is missing, restore and verify that
    mapping before redriving the submit. Without it, `lookup` returns `null` and
-   another placement can follow. No protected workflow restores the mapping, so
-   keep the job held and escalate.
+   another placement can follow. A submit that is still retrying can do the same
+   with no redrive, so do not count on Cardly to refuse a second order. No
+   protected workflow restores the mapping, so keep the job held, escalate at
+   once and say whether the submit is still retrying.
 4. Fix the cause.
 5. Redrive one exact task: `queue.redrive({ orderId, generation, vendor, type })`.
    It returns `1` when the job moved and `0` when it did not. With no saved

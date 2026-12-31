@@ -6,9 +6,10 @@ nothing can be published.
 
 ## How you notice
 
-- A new publication fails with `PreconditionFailedError` (`Shell lease held`)
-  before it changes anything in Vercel.
-- An earlier publication or takeover threw:
+- A new publication or standalone emergency rollback fails with
+  `PreconditionFailedError` (`Shell lease held`) before it changes anything in
+  Vercel.
+- An earlier publication, takeover or standalone emergency rollback threw:
   - `SettlementFreezeError`: `... reached 3-min stale threshold ... Locks retained.`,
     `... did not settle within N polls. Locks retained.`,
     `... repeatedly returned 409. Locks retained.`,
@@ -19,11 +20,18 @@ nothing can be published.
     `Primary activation unconfirmed. Lease retained.` from a publication, where
     the `COMMIT` is written, or
     `COMMIT not confirmed for this pointer. Lease retained.` or
-    `COMMIT raced the epoch fence. Original lease retained.` from a takeover
+    `COMMIT raced the epoch fence. Original lease retained.` or
+    `Emergency rollback not confirmed on the requested target. Lease retained.`
+    from a takeover, or `Vercel rollback did not succeed (...). Lease retained.`
   - `RevokedTokenError` (401, or 403 `invalidToken`),
-    `Vercel PROMOTE rejected (status)`, or a ledger or primary adapter error
-    part way through.
+    `Vercel PROMOTE rejected (status)`, `Vercel ROLLBACK rejected (status)`,
+    or a ledger or primary adapter error part way through.
 - A takeover returned `blocked_pending_primary_activation`.
+- A standalone emergency rollback with the primary down fails with
+  `PreconditionFailedError` (`Primary pointer reconciliation required`). No
+  lease is held. An earlier rollback left primary pointers to revert. Keep
+  publishing and pointers frozen and escalate. See
+  [afterwards](emergency-rollback.md#afterwards).
 
 **Waiting does not free the lease.** Do not treat a passed `expires_at` as a
 release.
@@ -71,7 +79,8 @@ body.
 1. The lease from the real store, by `coordinator.readLease()`: `holder_id`,
    `token_id` and, from `intent`: `op_id`, `intent_id`, `action`,
    `prev_deployment_id`, `target_deployment_id`, `prev_last_alias_request`,
-   `expected_epoch`. A `null` from a fresh in-memory store proves nothing.
+   `expected_epoch`. If present, also `dispatch.context.kind` and
+   `dispatch.phase`. A `null` from a fresh in-memory store proves nothing.
 2. A `reconstruct()` from a fresh reader that succeeds. A signed ledger also
    needs a full `audit()` from a fresh reader. If either fails, go to
    [witness fork or gap](witness-fork-or-gap.md). Finish both, and compare with
@@ -106,14 +115,33 @@ escalate.
 | Matching request still pending | The job is running | Wait, read again. Elapsed time settles nothing. |
 | `COMMIT` decision, primary not activated | Published in the ledger only | [Complete it](#a-commit-the-primary-has-not-activated) before any rollback or release. |
 | `COMMIT` witnessed, primary activated, production on the target | Published. Only the release was lost | If the release is good, no takeover, which would roll it back: only the [release](#manual-release-last-resort). If it is bad, do not release: keep the lease for [emergency rollback](emergency-rollback.md). |
-| `ROLLBACK` intent, matching rollback succeeded, production on its target | Only the release was lost | The [emergency rollback](emergency-rollback.md) takeover with `intent.target_deployment_id` as the target, after all its checks. It releases the lease and sends no second rollback. A different target sends a new rollback. Then [confirm](emergency-rollback.md#confirm-recovery). |
+| `ROLLBACK` intent, matching rollback succeeded, production on its target | Only the release was lost | The [emergency rollback](emergency-rollback.md) takeover with `intent.target_deployment_id` as the target, after all its checks. It releases the lease and sends no second rollback. A different target sends a new rollback, except on an [emergency lease](#an-emergency-lease), which then stays held. Then [confirm](emergency-rollback.md#confirm-recovery). |
 | Matching promote succeeded, no `COMMIT` | An unpublished shell is live | The takeover in [emergency rollback](emergency-rollback.md). If the publication failed with `Stale epoch` or `SupersededByEpochError`, do not run it: keep frozen and escalate. |
 | Matching promote failed or was skipped, production still on `prev_deployment_id`, no `COMMIT` | Nothing changed in production | Seal and verify the `ABORT`, then the [release](#manual-release-last-resort). |
-| Matching rollback failed or was skipped | The takeover did not roll back | The [emergency rollback](emergency-rollback.md) takeover again, once production is confirmed unchanged. |
-| No matching request: never accepted, repeated 409, rejected, crash before the call, or a reversion inside the publication | The intent cannot be settled | **Do not clear this yourself.** Keep the locks. Human verification. No resend and no release. |
+| Matching rollback failed or was skipped | The rollback did not happen | The [emergency rollback](emergency-rollback.md) takeover again, once production is confirmed unchanged. On an [emergency lease](#an-emergency-lease) it sends no rollback. |
+| [Emergency lease](#an-emergency-lease) with `dispatch.phase` `PREPARED`, `EPOCH_PENDING`, `EPOCH_WITNESSED` or `REJECTED` | No rollback request is outstanding | The [emergency rollback](emergency-rollback.md) takeover, after all its checks except that the request settled. It releases the lease and sends no rollback. |
+| No matching request, and not the row above: never accepted, repeated 409, rejected, crash before the call, or a reversion inside the publication | The intent cannot be settled | **Do not clear this yourself.** Keep the locks. Human verification. No resend and no release. |
 
-A takeover (`recoverOrEmergencyRollback`) is a production rollback. Never run
-one only to clear a lease. The one exception is the succeeded `ROLLBACK` row.
+A takeover (`recoverOrEmergencyRollback`) is a production rollback, except on an
+emergency lease. Never run one only to clear a lease. The exceptions are the
+succeeded `ROLLBACK` row and an emergency lease, each after its checks.
+
+### An emergency lease
+
+An emergency lease has `dispatch.context.kind` `emergency`. A
+`standaloneEmergencyRollback` left it. A takeover of it never sends a rollback.
+Confirm that the run that holds it is gone. Give the takeover
+`intent.target_deployment_id` and `dispatch.context.shell_version` as the
+target.
+
+- On `released_unsent` or `released_refused`, the shell was not rolled back.
+  Check the live shell and the primary pointers. Keep the blocks on and
+  escalate. Another standalone rollback needs new signed authorization. Issue
+  new approvals before any later publication.
+- On `rolled_back`, the earlier rollback had succeeded:
+  [confirm](emergency-rollback.md#confirm-recovery).
+- On `IncompatibleShellError`, it had also succeeded. Keep the lease and
+  escalate.
 
 ### A COMMIT the primary has not activated
 
@@ -231,13 +259,16 @@ exists yet: keep frozen and escalate.
 
 - Deleting or editing the shell lease or the reconcile lock by hand.
 - Releasing the lease on elapsed time, a missing request, a provider rejection, a
-  storage error or a dead process.
+  storage error or a dead process. For an
+  [emergency lease](#an-emergency-lease), only the takeover may decide, from the
+  recorded `dispatch.phase`.
 - Releasing after a reconcile or an `ABORT` that nobody read back.
 - Rolling back before the decision is sealed and verified.
 - Undoing or releasing over a `COMMIT` that the primary has not activated. A
   withdrawal or a missing lease does not change this.
 - Running `recoverOrEmergencyRollback` only to clear a lease, except for the
-  succeeded `ROLLBACK` row under [find your row](#find-your-row).
+  succeeded `ROLLBACK` row under [find your row](#find-your-row) or an
+  [emergency lease](#an-emergency-lease).
 - Promoting or rolling back from the Vercel console, CLI or API.
 - Starting a takeover while Witness B is flaky or slow, or with a token that
   may be revoked mid-run.
@@ -256,7 +287,8 @@ The protected operation must read all of these back:
   `witnessedSeq` equals `logASeq`. For a signed ledger, a full `audit()` from a
   fresh reader also passes.
 - The publication has a witnessed `ABORT`, or a witnessed `COMMIT` that the
-  primary activated, with the approval consumed.
+  primary activated, with the approval consumed. An
+  [emergency lease](#an-emergency-lease) has no publication.
 - The primary database pointer matches the live shell.
 - Every withdrawal, deletion, refund and dispute received meanwhile is recorded,
   witnessed and finalized in the primary. Outstanding deletion and cancellation

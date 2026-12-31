@@ -5,16 +5,16 @@ The ten `chaos` drill files are not.
 
 ## Known problems at the heads checked
 
-Checked with `main` `eb7b788`.
+Checked with `main` `TO-BE-FILLED`.
 
 - `chaos` and `all` are red: the gate says `Missing <path>` for each drill file
   and `chaos: no tests found (or all skipped)`.
 - `all` runs a provider step against the real staging providers. A drill
   without an accepted proof keeps `all` red, and the gate says
   `Incomplete provider evidence. See summary.json`.
-- `live` passed once on `main`, at `749ef44`. That is not proof for a later
-  commit. The workflow makes the checkpoint settings for each run. Do not add
-  them to `staging` by hand.
+- `live` passed on `main` at `7eca99e`, inside an `all` run. That is not proof
+  for a later commit. The workflow makes the checkpoint settings for each run.
+  Do not add them to `staging` by hand.
 
 ## Start a drill
 
@@ -28,7 +28,11 @@ The suites are `live`, `chaos`, `load` and `all`. Only `all` on `main` counts as
 the gate; single suites are for diagnosis. `chaos` and `load` need no settings or
 secrets. Use `live` or `all` only once the staging keys are confirmed to reach
 staging only, and the witness endpoint, region and bucket are confirmed to be
-staging's.
+staging's. `all` also needs the Vercel secrets under
+[Before dispatch](../ops/STAGING-DRILLS.md#before-dispatch). Use it only once
+the Vercel token is confirmed limited to the disposable project, and
+`VERCEL_PRODUCTION_PROJECT_ID` is confirmed to name production, not that
+project.
 The full contract is `docs/ops/STAGING-DRILLS.md`.
 
 ## How you notice
@@ -39,6 +43,7 @@ drill from `main`. For a red run, find the red step:
 | Step | How to read it |
 | --- | --- |
 | Check settings and staging targets | Each missing or wrong setting prints its variable name. `<NAME> too short to scan for` means under 8 characters. Nothing else runs and there is no artifact. |
+| Provider drills | `all` only. `Provider drill failed: preflight ...` means a check before the drills failed, such as a Vercel setting. It names no setting, so check each one. A line holding only a setting's name means the scan of the proofs matched it. Neither case uploads an artifact. Any other word after `failed:` names the drill or stage that failed. |
 | Live storage, Ten chaos drills, Customer day | Output is thrown away on purpose. Read the gate step. |
 | Require coverage, evidence and load budgets | The gate. Messages below. |
 | Check artifacts for sensitive values | A match prints only the setting's name. No name means `summary.json` is missing, a file is unexpected or a file is not valid JSON. No artifact is uploaded. |
@@ -47,7 +52,8 @@ Target checks (`live` and `all` only): `RAPT_ENVIRONMENT` is `staging`, and
 `R2_BUCKET_WAL` and `WITNESS_B_BUCKET` end in `-staging-` plus at least six
 lowercase hex digits. The storage config also refuses a staging bucket name with
 `prod`, `prd` or `live` in it (`Environment mismatch`). If a live test fails,
-check these names by hand.
+check these names by hand. In `all`, `VERCEL_PROJECT_ID` and
+`VERCEL_PRODUCTION_PROJECT_ID` start with `prj_` and differ.
 
 | Gate message | Meaning |
 | --- | --- |
@@ -98,10 +104,15 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
 2. A failed scan uploads nothing. The log names the setting that matched, in
    plain or encoded form. For a failed `chaos` or `load` scan, look for a
    missing, unexpected or invalid file. Never print the value to look for it.
-3. Run `chaos` and `load` again as often as you like. A failed or interrupted
-   `live` run can leave objects and witness versions under its
-   `drills/<run-id>-<attempt>/`. No protected workflow lists or clears them yet,
-   so leave them, note the prefix and escalate before you run `live` again.
+3. Run `chaos` and `load` again as often as you like. A `live` or `all` run that
+   is interrupted, or fails in the provider or live step, can leave objects and
+   witness versions under its `drills/<run-id>-<attempt>/`. No protected
+   workflow lists or clears them yet, so leave them, note the prefix and
+   escalate before you run `live` or `all` again. After an `all` run that was
+   interrupted or failed in the provider step, also check that `/version.json`
+   on the disposable project's domain shows `a`. If it does not, or you cannot
+   read it, escalate. Do not promote by hand. A later `all` run restores `a`
+   first.
 4. Read the evidence in the artifact `staging-drills-<run-id>-<attempt>`, kept
    for 14 days. Start with `summary.json`.
 
@@ -118,7 +129,8 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
 - Cleaning up a run's objects by hand or with your own script, or cleaning a
   wider prefix than that run's.
 - Running provider drills before the staging keys are confirmed to reach staging
-  only.
+  only, or before the Vercel token is confirmed limited to the disposable
+  project.
 - Reading a green `chaos` or `load` run as proof that recovery or capacity works.
   Both are in-memory simulations.
 
