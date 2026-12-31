@@ -266,7 +266,7 @@ export class TwoPhaseLedger {
   }
 
   private async waitForPrime() {
-    if (this.priming) await this.priming;
+    while (this.priming) await this.priming;
     // Once an independent read starts, it owns a live cache. Never import
     // unverified bytes into it during a concurrent cold reconstruction.
     this.allowPrime = false;
@@ -805,7 +805,7 @@ export class TwoPhaseLedger {
       }
       return result;
     }
-    if (this.priming) await this.priming;
+    while (this.priming) await this.priming;
     if (!this.allowPrime) return this.replay();
     this.allowPrime = false;
     let release!: () => void;

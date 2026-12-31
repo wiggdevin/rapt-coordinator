@@ -806,3 +806,44 @@ it("rejects a witness batch callback for the wrong record", async () => {
   });
   await expect(ledger.reconcilePendingDecisions(1)).rejects.toThrow(/mismatch/);
 });
+
+it("waits through a second priming cycle after a transient witness failure", async () => {
+  const { logA, witnessB, cipher, fake, bundle, save, open } = await cachedCheckpoint();
+  const realHash = JSON.parse(fake.r2.get(entryKey(4))!.body).entry_hash;
+  forgeCachedSuffix(bundle, 4);
+  save();
+
+  const first = Promise.withResolvers<void>();
+  const fail = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const history = witnessB.getHistory.bind(witnessB);
+  const reads = vi.spyOn(witnessB, "getHistory")
+    .mockImplementationOnce(async () => {
+      first.resolve();
+      await fail.promise;
+      throw new StorageUnavailableError();
+    })
+    .mockImplementationOnce(async signal => {
+      second.resolve();
+      await release.promise;
+      return history(signal);
+    });
+  const cold = new TwoPhaseLedger(logA, witnessB, { cipher });
+  const interrupted = expect(cold.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+  await first.promise;
+  const retry = cold.reconstruct();
+  const withdrawal = cold.recordRestriction(withdraw);
+  const queued = cold.reconstruct();
+  await new Promise(resolve => setImmediate(resolve));
+  fail.resolve();
+  await interrupted;
+  await second.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  expect.soft(reads).toHaveBeenCalledTimes(2);
+  expect.soft(fake.r2.has(entryKey(5))).toBe(false);
+  release.resolve();
+  const [, result] = await Promise.all([retry, withdrawal, queued]);
+  expect(result.entry).toMatchObject({ seq: 5, prev_hash: realHash });
+  expect((await open().audit()).withdrawnEditions.has("ed")).toBe(true);
+});
