@@ -16,7 +16,10 @@ function refuse(): never {
   throw new WriteRefusedError();
 }
 
-/** Sends only GET. `plainHttp` serves a local S3-compatible store: the signature does not cover the scheme. */
+/**
+ * Sends only GET and follows no redirect. `plainHttp` serves a local S3-compatible store: the signature
+ * does not cover the scheme.
+ */
 export function guardTransport(runtime: StorageRuntime = {}, plainHttp = false) {
   const inner = runtime.fetch ?? fetch;
   // Node drops an abort once the Request carrying it is collected: a copy lives as long as its original.
@@ -30,10 +33,16 @@ export function guardTransport(runtime: StorageRuntime = {}, plainHttp = false) 
         refused++;
         refuse();
       }
-      if (!plainHttp) return inner(request);
-      const url = new URL(request.url);
-      url.protocol = "http:";
-      const copy = new Request(url, { headers: request.headers, redirect: "error", signal: request.signal });
+      // "manual" hands a redirect to the client, which refuses it. With "error" the client reads it as an
+      // outage, and once garbage is collected its unfinished body is out of the signal's reach.
+      let copy: Request;
+      if (plainHttp) {
+        const url = new URL(request.url);
+        url.protocol = "http:";
+        copy = new Request(url, { headers: request.headers, redirect: "manual", signal: request.signal });
+      } else {
+        copy = new Request(request, { redirect: "manual" });
+      }
       copies.set(request, copy);
       return inner(copy);
     },

@@ -471,7 +471,7 @@ it.each(["only expected failures", "empty expected failure", "extra expected fai
     const only = scenario === "only expected failures";
     expect(summary.known_failures.count).toBe(only ? 10 : 1);
     expect(summary.known_failures.names).toEqual(only ? Array(10).fill("outer > private message") : ["x"]);
-    expect(summary.suites.chaos.passed).toBe(only ? 0 : 322);
+    expect(summary.suites.chaos.passed).toBe(only ? 0 : 343);
     expect(stderr).toContain("marked as expected failure");
   }, 30000,
 );
@@ -492,7 +492,7 @@ it.each(["substitute", "duplicate number", "short", "extra", "unregistered", "wr
     expect(await report("chaos")).toBe(0);
     if (scenario === "missing reporter") rmSync(join(cwd, "chaos-failures.json"));
     const { stderr } = check("chaos", false);
-    if (["short", "extra", "unregistered"].includes(scenario)) expect(stderr).toContain("expected 33 passes");
+    if (["short", "extra", "unregistered"].includes(scenario)) expect(stderr).toContain("expected 37 passes");
     else expect(stderr).toMatch(/unexpected or duplicate|invalid report|invalid evidence/);
   }, 30000,
 );
@@ -549,16 +549,16 @@ it.each(["complete", "simulated only", "other ref", "refs/heads/x/main", "refs/h
 
 it("pins the exact pass count for every chaos and load file", () => {
   expect(manifest).toEqual({
-    "tests/chaos/drill-01-vercel-settlement.test.ts": { expected_passed: 80 },
-    "tests/chaos/drill-02-wal-takeover-crash.test.ts": { expected_passed: 32 },
-    "tests/chaos/drill-03-concurrent-withdraw.test.ts": { expected_passed: 34 },
-    "tests/chaos/drill-04-ops-offline-litmus.test.ts": { expected_passed: 27 },
-    "tests/chaos/drill-05-primary-destruction-baseline.test.ts": { expected_passed: 15 },
+    "tests/chaos/drill-01-vercel-settlement.test.ts": { expected_passed: 85 },
+    "tests/chaos/drill-02-wal-takeover-crash.test.ts": { expected_passed: 41 },
+    "tests/chaos/drill-03-concurrent-withdraw.test.ts": { expected_passed: 39 },
+    "tests/chaos/drill-04-ops-offline-litmus.test.ts": { expected_passed: 13 },
+    "tests/chaos/drill-05-primary-destruction-baseline.test.ts": { expected_passed: 29 },
     "tests/chaos/drill-06-aborted-reinstatement.test.ts": { expected_passed: 29 },
-    "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": { expected_passed: 33 },
+    "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": { expected_passed: 37 },
     "tests/chaos/drill-08-deletion-active-worker.test.ts": { expected_passed: 25 },
-    "tests/chaos/drill-09-agent-isolation-negative.test.ts": { expected_passed: 36 },
-    "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": { expected_passed: 11 },
+    "tests/chaos/drill-09-agent-isolation-negative.test.ts": { expected_passed: 33 },
+    "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": { expected_passed: 12 },
     "tests/load/load-1k.test.ts": { expected_passed: 5 },
     "tests/load/findings.test.ts": { expected_passed: 6 },
   });

@@ -1,6 +1,7 @@
 # Print worker integration
 
-Use Node 22.12+ and a direct Postgres session. Production requires
+Use Node 22 (22.23.0 or later) or 24 (24.17.0 or later) and a direct Postgres
+session. Production requires
 `DATABASE_DIRECT_URL`. Elsewhere it takes precedence over `DATABASE_URL`.
 Known transaction pooler hints are rejected. Never log either value. Use a
 dedicated schema and identical limits on all replicas. The role needs schema
