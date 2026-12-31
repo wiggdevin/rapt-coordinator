@@ -33,15 +33,14 @@ export function validatePath(path: string) {
 type Query = Record<string, string>;
 type Options = { signal?: AbortSignal; query?: Query; body?: string; headers?: Record<string, string>; allowMissing?: boolean };
 
-// Built-in fetch must verify chunked framing at EOF. Keep in sync with engines.node.
+// The client is tested with HTTP/1.1. Newer Node.js lines may negotiate HTTP/2 automatically.
 function supportsStorage(version: unknown) {
   if (typeof version !== "string") return false;
   const parts = version.split(".");
   if (parts.length !== 3 || !parts.every(part => /^(0|[1-9]\d*)$/.test(part))) return false;
   if (parts.some(part => !Number.isSafeInteger(Number(part)))) return false;
   const [major = 0, minor = 0] = parts.map(Number);
-  return (major === 22 && minor >= 23) || (major === 24 && minor >= 17) ||
-    (major === 26 && minor >= 2) || major > 26;
+  return (major === 22 && minor >= 23) || (major === 24 && minor >= 17);
 }
 
 export class S3Client {
