@@ -9,7 +9,13 @@ const storage = [
   "WITNESS_B_ENDPOINT", "WITNESS_B_BUCKET", "WITNESS_B_REGION",
 ];
 const vercel = ["VERCEL_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_PRODUCTION_PROJECT_ID"];
+const pairedSettings = [
+  "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID",
+  "WITNESS_B_SECRET_ACCESS_KEY", "VERCEL_TOKEN", "PRODIGI_API_KEY",
+];
+const agentSettings = pairedSettings.map(name => "AGENT_" + name);
 const settings = [
+  ...agentSettings, "PRODIGI_SANDBOX_ORDER_ID",
   ...storage, ...vercel, "VERCEL_TEAM_ID", "EDGE_MANIFEST_SIGNING_KEY", "R2_BUCKET_EDGE", "R2_BUCKET_MEDIA",
   "PRODIGI_API_KEY", "DATABASE_URL", "DATABASE_DIRECT_URL", "PRINT_CALLBACK_TOKEN_SECRET", "PRINT_CALLBACK_BASE_URL",
 ];
@@ -24,6 +30,18 @@ function preflight() {
   const live = ["live", "all", "providers"].includes(env.SUITE);
   const required = new Set(live ? storage : []);
   if (live && env.RAPT_ENVIRONMENT !== "staging") reject("RAPT_ENVIRONMENT");
+  // Missing or reused settings must fail before an isolation run. This
+  // establishes distinct inputs only. Authentication must be observed separately.
+  if (process.argv[2] === "preflight-agent" || agentSettings.some(key => env[key] !== undefined)) {
+    if (!["all", "providers"].includes(env.SUITE)) reject("SUITE");
+    for (const name of [...agentSettings, ...pairedSettings, ...vercel,
+      "VERCEL_TEAM_ID", "R2_BUCKET_EDGE", "PRODIGI_SANDBOX_ORDER_ID"]) required.add(name);
+    for (const name of pairedSettings) {
+      const agent = "AGENT_" + name;
+      if (env[agent]?.trim() && (env[agent].trim() === env[name]?.trim() || /\s/.test(env[agent]))) reject(agent);
+    }
+    if (env.R2_BUCKET_EDGE && env.R2_BUCKET_EDGE === env.R2_BUCKET_WAL) reject("R2_BUCKET_EDGE");
+  }
   if (vercel.some(key => env[key] !== undefined)) {
     required.add("VERCEL_TOKEN");
     const { VERCEL_PROJECT_ID: project, VERCEL_PRODUCTION_PROJECT_ID: production } = env;
@@ -109,6 +127,7 @@ function scan() {
 
 try {
   switch (process.argv[2]) {
+    case "preflight-agent":
     case "preflight": preflight(); break;
     case "scan": scan(); break;
     default: process.exit(1);
