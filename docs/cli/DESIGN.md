@@ -162,7 +162,9 @@ and everything else outside the range are then listed as unchecked. A range that
 checks no entry is `unknown`.
 
 `--replay` then runs `TwoPhaseLedger.reconstruct()` on the same guarded stores.
-It adds decryption, payload contents and baselines, and prints counts only.
+It adds decryption, payload contents and baselines, and prints counts only. A
+write that lands between its own reads can fail it on a healthy ledger, so a
+failure is reported only if a second try, five seconds later, fails too.
 
 A pass does not show who wrote an entry. After a leaked key, compare with your
 own record.
