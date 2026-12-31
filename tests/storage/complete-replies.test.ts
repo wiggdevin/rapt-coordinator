@@ -131,7 +131,9 @@ it("cancels a non-identity read before consuming it", async () => {
 it("uses HTTP/1.1 when the TLS server offers both HTTP versions", async () => {
   const { status, stdout } = spawnSync("openssl", [
     "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
-    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", "-",
+    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+    // macOS LibreSSL treats "-" as a filename. Linux cannot reopen a socket-backed stdout.
+    "-keyout", process.platform === "darwin" ? "/dev/stdout" : "-",
   ], { encoding: "utf8" });
   if (status !== 0) throw new Error("Could not generate the loopback certificate");
   const split = stdout.indexOf("-----BEGIN CERTIFICATE-----");

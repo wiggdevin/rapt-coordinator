@@ -114,6 +114,10 @@ export class S3Client {
       let bytes: Uint8Array;
       try {
         response = await (this.runtime.fetch ?? fetch)(request);
+        if (response.status >= 300 && response.status < 400) {
+          void response.body?.cancel().catch(() => {});
+          throw new StorageResponseError("Unsupported S3 response");
+        }
         const read = method === "GET" && response.status === 200;
         const encoding = response.headers.get("content-encoding");
         if (read && encoding !== null && encoding.toLowerCase() !== "identity") {
@@ -133,7 +137,7 @@ export class S3Client {
       if (status === 412 || conflict === "ObjectLockedByBucketPolicy") throw new PreconditionFailedError("S3 precondition failed");
       if (status === 401 || status === 403) throw new StorageAuthError("S3 authorization failed");
       if (status === 501 && conditional) throw new UnsupportedConditionalError("S3 conditional operation unsupported");
-      if (status === 501 || (status >= 300 && status < 400)) throw new StorageResponseError("Unsupported S3 response");
+      if (status === 501) throw new StorageResponseError("Unsupported S3 response");
       if (status >= 500 || status === 429 || status === 408) {
         const wait = headers.get("retry-after");
         if (wait) {
