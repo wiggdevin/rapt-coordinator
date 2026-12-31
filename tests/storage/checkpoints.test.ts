@@ -1,11 +1,11 @@
 import { ConditionalRequestConflictError, StorageResponseError, UnsupportedConditionalError } from "../../src/storage/index.js";
 import { StorageAuthError, StorageUnavailableError } from "../../src/ledger/errors.js";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
 import { Checkpoints, serialize } from "../../src/ledger/checkpoint.js";
 import { LogReader, entryKey, toWitness } from "../../src/ledger/protocol.js";
-import { TwoPhaseLedger, RecoveryFailClosedError, canonicalJson, decisionKey, sha256Hex,
+import { TwoPhaseLedger, AesGcmPayloadCipher, PayloadDecryptionError, RecoveryFailClosedError, canonicalJson, decisionKey, sha256Hex,
   type CheckpointKeys, type CacheEvent } from "../../src/ledger/wal.js";
 import { fakeStores, runtime } from "./fakes.js";
 
@@ -923,4 +923,27 @@ it("shares the remaining second across both signed witness reads", async () => {
   expect((await ledger.recordRestriction({ ...restrict, op_id: "second-timeout" })).witnessed).toBe(false);
   expect(performance.now() - start).toBeLessThan(1500);
   expect(reads).toHaveBeenCalledTimes(2);
+});
+
+it("refuses grants locally on a wrong payload key without fencing a sibling", async () => {
+  const { open, fake, checkpoints } = await checkpointFixture();
+  const { logA, witnessB, cipher: correct } = open();
+  const events: CacheEvent[] = [];
+  const cipher = new AesGcmPayloadCipher(randomBytes(32), "staging");
+  const wrong = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints, onCacheEvent: e => events.push(e) });
+  await expect(wrong.proposeGrant(grant)).rejects.toBeInstanceOf(PayloadDecryptionError);
+  expect(events.filter(e => e.kind === "payload-key")).toEqual([{ kind: "payload-key", sequence: 2, size: 0 }]);
+  expect(fake.r2.has("run/audit/fence.json")).toBe(false);
+  const result = await wrong.recordRestriction({ ...restrict, op_id: "safe" });
+  expect(JSON.parse(fake.r2.get("run/" + entryKey(result.entry.seq))!.body).op_id).toBe("safe");
+
+  // Even if subsequent reads work, replace the failed instance before granting.
+  vi.spyOn(cipher, "decrypt").mockImplementation(correct.decrypt.bind(correct));
+  await expect(wrong.proposeGrant(grant)).rejects.toBeInstanceOf(PayloadDecryptionError);
+  await expect(wrong.writeAtomicDecision({ op_id: "a", decision: "ABORT", ref_intent_id: "i" }))
+    .rejects.toBeInstanceOf(PayloadDecryptionError);
+  const sibling = open().ledger;
+  const { entry } = await sibling.proposeGrant(grant);
+  expect((await sibling.commitGrant({ epoch: 1, op_id: grant.op_id, ref_seq: entry.seq })).witnessed).toBe(true);
+  expect(fake.r2.has("run/audit/fence.json")).toBe(false);
 });

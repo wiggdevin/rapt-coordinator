@@ -14,9 +14,9 @@ import {
 
 import {
   LedgerIntegrityError, WitnessReadError, StorageAuthError, checkSize, RecoveryFailClosedError,
-  StorageUnavailableError, PrimaryHookError, StorageResponseError, UnsupportedConditionalError,
+  StorageUnavailableError, PrimaryHookError, PayloadDecryptionError, StorageResponseError, UnsupportedConditionalError,
 } from "./errors.js";
-import type { PayloadCipher } from "./cipher.js";
+import type { PayloadCipher, PayloadContext } from "./cipher.js";
 import { acquireReconcileLock } from "./lease.js";
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
 import type { CacheEvent } from "./cache.js";
@@ -195,6 +195,7 @@ export class TwoPhaseLedger {
   private readonly reader: LogReader;
   private readonly checkpoints?: Checkpoints;
   private readonly fence?: AuditFence;
+  private payloadFailure?: PayloadDecryptionError;
   private priming?: Promise<void>;
   private allowPrime = true;
   private audited?: { boundary: LogAEntry; base: Checkpoint };
@@ -221,7 +222,10 @@ export class TwoPhaseLedger {
     if (options.checkpoints) {
       if (!logA.listObjects || !witnessB.getHistoryFrom) throw new RecoveryFailClosedError("Checkpoint range support required");
       this.fence = new AuditFence(logA);
-      this.checkpoints = new Checkpoints(logA, options.cipher, options.checkpoints);
+      this.checkpoints = new Checkpoints(logA, {
+        encrypt: (value, context) => options.cipher.encrypt(value, context),
+        decrypt: (value, context) => this.decryptVerified(value, context),
+      }, options.checkpoints);
     }
     this.reader = new LogReader(logA, witnessB, options.onCacheEvent, !!this.checkpoints);
   }
@@ -230,9 +234,28 @@ export class TwoPhaseLedger {
     return this.options.now?.() ?? new Date();
   }
 
+  // Only called after digest verification. A key mismatch belongs to this
+  // reader, never to the shared audit fence or to a disposable cache bundle.
+  private decryptVerified(body: string, context: PayloadContext, sequence = 0) {
+    try { return this.options.cipher.decrypt(body, context); }
+    catch (error) {
+      if (error instanceof PayloadDecryptionError && !this.payloadFailure) {
+        this.payloadFailure = error;
+        this.reader.cache.report({ kind: "payload-key", sequence, size: 0 });
+      }
+      throw error;
+    }
+  }
+
+  private async checkGrant() {
+    await this.fence?.check();
+    if (this.payloadFailure) throw this.payloadFailure;
+  }
+
   private async preflight(opId: string, budget?: WitnessBudget, ref = Infinity): Promise<Prefix> {
     await this.waitForPrime();
     const fenced = await this.fence?.read();
+    if (!budget && this.payloadFailure) throw this.payloadFailure;
     if (fenced && !budget) throw new AuditFencedError(fenced);
     let offline = !!fenced || budget?.expired;
     if (this.checkpoints && !this.active && !this.audited && !offline) {
@@ -349,7 +372,7 @@ export class TwoPhaseLedger {
       const fields = { ...partial, seq, prev_hash: prev?.entry_hash ?? GENESIS_HASH, ts: this.now().toISOString() };
       const entry = LogAEntrySchema.parse({ ...fields, entry_hash: sha256Hex(canonicalJson(fields)) });
       try {
-        if (partial.kind !== "RESTRICT") await this.fence?.check();
+        if (partial.kind !== "RESTRICT") await this.checkGrant();
         const obj = await this.logA.putIfAbsent(entryKey(seq), JSON.stringify(entry));
         this.reader.cache.remember(entryKey(seq), obj);
       } catch (error) {
@@ -389,14 +412,15 @@ export class TwoPhaseLedger {
       await this.witnessB.commitBatch(pending.map(toWitness), history, head => {
         checkWitness(pending[verified++], head);
         this.reader.witnessed(head);
-      }, fence && (() => fence.check()));
+      }, fence && (() => this.checkGrant()));
       if (verified !== pending.length) throw new RecoveryFailClosedError("Incomplete witness batch");
       this.reader.witnessed(toWitness(entry));
       return toWitness(entry);
     }
     for (const next of pending) {
       try {
-        await this.fence?.check();
+        if (next.kind === "RESTRICT") await this.fence?.check();
+        else await this.checkGrant();
         const result = await this.witnessB.commitHead(toWitness(next), next.seq === height(history) + 1 ? history : undefined);
         checkWitness(next, result);
         this.reader.witnessed(result);
@@ -412,7 +436,7 @@ export class TwoPhaseLedger {
 
   async witnessEntry(entry: LogAEntry): Promise<WitnessHead> {
     await this.waitForPrime();
-    await this.fence?.check();
+    await this.checkGrant();
     const prefix = await this.reader.read();
     const stored = prefix.entries[entry.seq - 1];
     if (!stored || canonicalJson(stored) !== canonicalJson(entry)) throw new RecoveryFailClosedError("Witness target mismatch");
@@ -430,7 +454,7 @@ export class TwoPhaseLedger {
       if (active && prefix.boundary === active.boundary) this.advance(prefix, entry.seq, active.operations);
       return { entry: structuredClone(entry), witnessed: true, witnessHead };
     } catch (error) {
-      if (!(error instanceof StorageUnavailableError) && !(entry.kind === "RESTRICT" && error instanceof AuditFencedError)) throw error;
+      if (!(error instanceof StorageUnavailableError) && !(entry.kind === "RESTRICT" && (error instanceof AuditFencedError || error instanceof PayloadDecryptionError))) throw error;
       return { entry: structuredClone(entry), witnessed: false };
     }
   }
@@ -463,7 +487,7 @@ export class TwoPhaseLedger {
     const blob = objects ? objects.get(prop.payload_blob_key) : await this.logA.get(prop.payload_blob_key);
     if (!blob) throw new LedgerIntegrityError("Missing replayable payload blob");
     if (sha256Hex(blob.body) !== prop.payload_sha256) throw new LedgerIntegrityError("Corrupt payload blob digest");
-    const value = this.options.cipher.decrypt(blob.body, { ...prop, op_type: prop.op_type });
+    const value = this.decryptVerified(blob.body, { ...prop, op_type: prop.op_type }, prop.seq);
     try {
       const payload = z.record(z.unknown()).parse(JSON.parse(value));
       checkIds(payload);
@@ -497,9 +521,9 @@ export class TwoPhaseLedger {
     const serialized = canonicalJson(record);
     const key = decisionKey(params.op_id);
     await this.waitForPrime();
-    await this.fence?.check();
+    await this.checkGrant();
     await this.checkpoints?.track(params.op_id);
-    await this.fence?.check();
+    await this.checkGrant();
     try {
       this.reader.cache.remember(key, await this.logA.putIfAbsent(key, serialized));
     } catch (error) {
@@ -563,7 +587,7 @@ export class TwoPhaseLedger {
     checkSize(body);
     const payload_sha256 = sha256Hex(body);
     const payload_blob_key = payloadKey(params.op_id, payload_sha256);
-    await this.fence?.check();
+    await this.checkGrant();
     try {
       this.reader.cache.remember(payload_blob_key, await this.logA.putIfAbsent(payload_blob_key, body));
     } catch (error) {
@@ -671,6 +695,7 @@ export class TwoPhaseLedger {
    * candidates via pending markers and open proposals after a verified prefix.
    */
   async reconcilePendingDecisions(currentEpoch: number): Promise<{ drivenCommits: string[]; drivenAborts: string[] }> {
+    if (this.payloadFailure) throw this.payloadFailure;
     const drivenCommits: string[] = [];
     const drivenAborts: string[] = [];
 

@@ -13,7 +13,7 @@ const bundleSchema = z.object({
   versions: z.array(z.tuple([z.string(), z.string()])),
 }).strict();
 
-export type CacheEvent = { kind: "read" | "write" | "oversize"; sequence: number; size: number };
+export type CacheEvent = { kind: "read" | "write" | "oversize" | "payload-key"; sequence: number; size: number };
 
 /** Reuse bytes only after a fresh inventory confirms the exact immutable identity. */
 export class LedgerCache {
