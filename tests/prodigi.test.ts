@@ -523,6 +523,20 @@ describe("Prodigi REST v4", () => {
     expect((await adapter.submit(job, randomUUID(), { ...ctx, signal: sent.signal })).vendorOrderId).toBe(order.id);
   });
 
+  it("rejects forged tokens identically for unknown, pending and bound callbacks", async () => {
+    const webhookSecret = randomUUID(), claimCallback = vi.fn(), fetchImpl = vi.fn<typeof fetch>();
+    const raw = JSON.stringify({ data: { order } });
+    const stale = createHmac("sha256", webhookSecret).update(JSON.stringify(["prodigi", order.merchantReference, 1])).digest("hex");
+    for (const binding of [null, { generation: 2, vendorOrderId: null }, { generation: 2, vendorOrderId: order.id }]) {
+      const adapter = new ProdigiFulfillmentAdapter({ webhookSecret, callbackBinding: async () => binding, claimCallback, fetchImpl });
+      for (const token of ["0".repeat(64), stale])
+        expect(await adapter.verifyWebhook(raw, token).catch(error => failure(error, 0)))
+          .toEqual({ code: "invalid_callback", retry: false });
+    }
+    expect(claimCallback).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("limits callback bytes before parsing, distinguishes early binding and includes all shipments in event identity", async () => {
     const webhookSecret = randomUUID(), fetchImpl = vi.fn<typeof fetch>();
     const callbackBinding = vi.fn(async () => ({ generation: 1, vendorOrderId: order.id }));
@@ -535,7 +549,7 @@ describe("Prodigi REST v4", () => {
     const oversized = JSON.stringify({ data: { order }, extra: "é".repeat(33000) });
     await expect(adapter.verifyWebhook(oversized, callbackToken)).rejects.toThrow("invalid_callback");
     expect(callbackBinding).not.toHaveBeenCalled();
-    const early = new ProdigiFulfillmentAdapter({ ...config, callbackBinding: async () => null });
+    const early = new ProdigiFulfillmentAdapter({ ...config, callbackBinding: async () => ({ generation: 1, vendorOrderId: null }) });
     expect(await early.verifyWebhook(raw, callbackToken).catch(error => failure(error, 0)))
       .toEqual({ code: "callback_pending", retry: true });
     expect(fetchImpl).not.toHaveBeenCalled();

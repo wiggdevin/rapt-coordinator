@@ -18,8 +18,8 @@ export interface ProdigiAdapterConfig extends Transport {
   webhookSecret?: string;
   previousWebhookSecret?: string;
   callbackBaseUrl?: string;
-  /** Resolve only from the local order store, never via the vendor API. */
-  callbackBinding?(clientOrderId: string): Promise<{ generation: number; vendorOrderId: string } | null>;
+  /** Resolve locally. A known generation awaiting acceptance has a null vendorOrderId. */
+  callbackBinding?(clientOrderId: string): Promise<{ generation: number; vendorOrderId: string | null } | null>;
   /** Atomic, shared per-order rate gate. False means retry the callback later. */
   claimCallback?(vendorOrderId: string): Promise<boolean>;
   sandbox?: boolean;
@@ -291,11 +291,12 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     const { id, merchantReference: ref } = payload.data.order;
     const secrets = [this.secret(), this.config.previousWebhookSecret || process.env.PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS];
     const binding = await this.config.callbackBinding?.(ref);
-    if (binding === null) throw new PrintFailure("callback_pending");
-    if (!binding || binding.vendorOrderId !== id) throw new PrintFailure("invalid_callback");
+    // Do the same HMAC work for unknown references, but never authenticate them.
     const matches = secrets.map(secret => secret &&
-      timingSafeEqual(Buffer.from(token(secret, ref, binding.generation)), Buffer.from(callbackToken)));
-    if (!matches.some(Boolean)) throw new PrintFailure("invalid_callback");
+      timingSafeEqual(Buffer.from(token(secret, ref, binding ? binding.generation : 1)), Buffer.from(callbackToken)));
+    if (!binding || !matches.some(Boolean)) throw new PrintFailure("invalid_callback");
+    if (binding.vendorOrderId === null) throw new PrintFailure("callback_pending");
+    if (binding.vendorOrderId !== id) throw new PrintFailure("invalid_callback");
     if (!await this.config.claimCallback?.(id)) throw new PrintFailure("callback_throttled");
     const order = await this.fetchOrder(id);
     if (!order) throw new PrintFailure("order_mismatch");

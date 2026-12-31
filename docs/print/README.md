@@ -238,7 +238,10 @@ buffering at ingress. The adapter checks the UTF-8 byte size before parsing.
 Pass raw body and query parameter `token` to verifyWebhook.
 The HMAC binds vendor, client reference and generation. Resolve
 `callbackBinding(ref)` locally to a Prodigi-only {generation, vendorOrderId}
-or null. Reject mismatches before any vendor read. Inject
+or null. Before submission, make the generation available with
+`vendorOrderId: null` so a valid early callback can authenticate and retry.
+Return null for unknown references, which always fail as `invalid_callback`.
+Reject mismatches before any vendor read. Inject
 `claimCallback(id)` using the database gate above (one read per order
 per 30 seconds across replicas). Missing bindings or gates fail closed.
 Return a retryable response for `callback_pending` (binding not saved yet)
