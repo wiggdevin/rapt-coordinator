@@ -11,6 +11,9 @@ Written against Target Architecture v2.7 and checked on 2026-12-31:
 | PR 7, simulated drills | Open | `776f002` |
 | PR 11 (code), read-only operator CLI. Its design, PR 10, is on `main` | Open | `7350212` |
 
+The [emergency rollback](emergency-rollback.md) and
+[stuck shell lease](stuck-shell-lease.md) pages are not yet checked against it.
+
 "PR 4" means a pull request in this repository. Pull requests in `rapt-private`
 are named as such. A step marked **confirm after merge** depends on an open pull
 request. Check that the pull request merged, then check the step, before you rely

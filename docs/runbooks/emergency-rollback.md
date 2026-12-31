@@ -61,7 +61,9 @@ same `recordRestriction` call, also after a reconcile.
 
 ### Approvals
 
-- No protected workflow denies or withdraws an approval yet. Escalate.
+- Proposed approvals can be denied.
+- An owner can withdraw an approved approval that nothing has consumed yet, in
+  the primary approval service (confirm after merge: `rapt-private` PR 4).
 - **Never withdraw an approval that an existing `COMMIT` needs.** Completing that
   publication consumes it. If you cannot tell, leave it and escalate.
 - Where withdrawal is not available, keep the publisher stopped until the
@@ -91,8 +93,7 @@ fresh in-memory store proves nothing.
   evidence, including changes made during reconciliation.
   Use both sources, never one alone.
 - Before the call, check every part of the compatibility envelope of each
-  active edition, and compare versions by SemVer 2.0. A target or minimum
-  version that is not valid SemVer 2.0 counts as uncertain.
+  active edition, and compare versions by SemVer 2.0.
 - If any required version or edition is uncertain, freeze. **A withdrawal is
   never a rollback step.**
 
@@ -122,10 +123,8 @@ the requirement on that operation. All of these come before the call:
   If delivery cannot be established, keep the lease and escalate.
 - For a `COMMIT`,
   [complete it](stuck-shell-lease.md#a-commit-the-primary-has-not-activated)
-  first. With decision status `absent`
-  ([inspection](stuck-shell-lease.md#what-a-protected-inspection-must-show)),
-  seal the `ABORT` with `abortGrant` and read it back, sequenced and witnessed.
-  On `invalid` or `superseded`, keep the lease and escalate.
+  first. With no decision, seal the `ABORT` with `abortGrant` and read it back,
+  sequenced and witnessed.
 - The ledger epoch is not above `intent.expected_epoch`. If it is, see
   `Stale epoch` under [afterwards](#afterwards).
 - The target passed [choose the target](#choose-the-target).
@@ -153,9 +152,8 @@ as a check of the whole ledger. A signed ledger still needs a full `audit()`.
 | `IncompatibleShellError` | The shell did not change and the lease is still held, so nothing can be published. Use a newer target with valid signed authorization, or obtain one. If none fits, keep frozen and escalate. A rollback never includes a withdrawal. |
 | `did not settle` or `stale threshold` **before** the rollback was sent | The old request has not settled. That does not prove it was never sent. Keep the lease and escalate: [stuck shell lease](stuck-shell-lease.md). |
 | `COMMIT not confirmed for this pointer. Lease retained.` | The run stopped before any rollback. The `COMMIT`'s witness, approval or pointer could not be confirmed. Do not put it down to a withdrawal. If `pendingLogACommits` holds the `op_id`, Witness B must be restored and the `COMMIT` witnessed before another run. Otherwise it is an evidence failure: freeze and escalate. |
-| `COMMIT raced the epoch fence. Original lease retained.` | Nothing was rolled back. A `COMMIT` exists and must go forward. Keep the lease, keep frozen and escalate: [a COMMIT the primary has not activated](stuck-shell-lease.md#a-commit-the-primary-has-not-activated). Do not run again. |
-| Another error, and `readLease()` shows the same `intent_id` as before the call, for example `EPOCH_INCREMENT to N was NOT confirmed by Witness B ...` | This run sent no rollback. It may still have written to the ledger and put the new holder and token on the lease. Find the cause before another run. If the ledger epoch is now above `intent.expected_epoch`, do not run again: escalate. For `Stale epoch`, see [afterwards](#afterwards). |
-| Any error once `readLease()` shows the new `ROLLBACK` intent, for example repeated 409, `Vercel ROLLBACK rejected (status)`, or a settlement, network, token, storage or pointer-revert error | **Do not run again on the error.** It does not say whether Vercel got the request. Read the lease again and query settlement for a [matching](stuck-shell-lease.md#what-a-protected-inspection-must-show) `rollback` to your target. The last request may still be the old `promote`. Succeeded, and production on the target: a new run to that same target, after every check above, releases the lease and sends no second rollback. `failed` or `skipped`, and production unchanged: a new run is allowed. Pending, absent or disagreeing: keep the lease and escalate for human verification. |
+| Another error, and `readLease()` shows the same `intent_id` as before the call | This run sent no rollback. Find the cause before another run. For `Stale epoch`, see [afterwards](#afterwards). |
+| Any error once `readLease()` shows the new `ROLLBACK` intent, for example `EPOCH_INCREMENT to N was NOT confirmed by Witness B ...`, repeated 409, `Vercel ROLLBACK rejected (status)`, or a settlement, network, token, storage, hook or pointer-revert error | **Do not run again on the error.** It does not say whether Vercel got the request. Read the lease again and query settlement for a [matching](stuck-shell-lease.md#what-a-protected-inspection-must-show) `rollback` to your target. The last request may still be the old `promote`. Succeeded, and production on the target: only the [release](stuck-shell-lease.md#manual-release-last-resort) is left. `failed` or `skipped`, and production unchanged: a new run is allowed. Pending, absent or disagreeing: keep the lease and escalate for human verification. |
 | `Vercel rollback did not succeed (outcome=failed ...)` or `skipped` | Vercel ran it and it failed. Confirm that production is unchanged and fix the cause before another run. |
 
 ### No lease held
@@ -179,10 +177,10 @@ console, CLI or API.
 
 - A takeover raises the ledger epoch. Issue new approvals. **Never publish with
   an older one.**
-- **If a publication fails with `Stale epoch` or `SupersededByEpochError`,**
-  check which deployment is live and do not run the takeover on its lease. Also
-  do not run it when the ledger epoch is above `intent.expected_epoch`. Keep
-  production and publishing frozen and escalate.
+- **If a publication fails with `Stale epoch`,** check which deployment is live
+  and do not run the takeover on its lease. Also do not run it when the ledger
+  epoch is above `intent.expected_epoch`. Keep production and publishing frozen
+  and escalate.
 - After a rollback, Vercel stops assigning production domains automatically until
   a deployment is promoted. The next publication promotes one.
 - If the takeover ran with the primary down, keep publishing and pointers
