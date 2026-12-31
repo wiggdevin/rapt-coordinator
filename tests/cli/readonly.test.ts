@@ -2,7 +2,9 @@
 import { createServer, type Server } from "node:http";
 import { describe, expect, it } from "vitest";
 import { guardTransport, readOnlyObjects, readOnlyWitness } from "../../src/cli/readonly.js";
-import { InMemoryObjectStore, sha256Hex } from "../../src/ledger/wal.js";
+import { createStoresFromEnv } from "../../src/config/index.js";
+import { fakeStores, runtime } from "../storage/fakes.js";
+import { InMemoryObjectStore, sha256Hex, TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { InMemoryWitnessStore } from "../../src/ledger/witness.js";
 import { R2ObjectStore } from "../../src/storage/index.js";
 
@@ -124,6 +126,24 @@ describe("the views a command gets", () => {
     expect(await readOnlyWitness(witness).getHistory!()).toHaveLength(1);
   });
 
+  it("reuses verified witness versions on a second read-only audit", async () => {
+    const { fake, env, logA, witnessB, cipher } = fakeStores();
+    const writer = new TwoPhaseLedger(logA, witnessB, { cipher });
+    await writer.recordRestriction({ epoch: 1, op_id: "first", op_type: "WITHDRAW_COPY", payload: { copy_id: "copy" } });
+    const stores = createStoresFromEnv(env, { ...runtime, fetch: fake.fetch });
+    const reader = new TwoPhaseLedger(readOnlyObjects(stores.logA), readOnlyWitness(stores.witnessB), { cipher });
+    fake.requests.length = 0;
+    const first = await reader.audit();
+    expect(first.witnessedSeq).toBe(1);
+    const cold = fake.requests.length;
+    expect(fake.requests.filter(r => r.versionId)).toHaveLength(1);
+    fake.requests.length = 0;
+    expect(await reader.audit()).toEqual(first);
+    expect(fake.requests.length).toBeLessThan(cold);
+    expect(fake.requests.some(r => r.witness)).toBe(true);
+    expect(fake.requests.every(r => r.method === "GET" && !r.versionId)).toBe(true);
+  });
+
   it("offer no history where the store has none", async () => {
     class Bare {
       #head = null;
@@ -133,6 +153,7 @@ describe("the views a command gets", () => {
     }
     const view = readOnlyWitness(new Bare() as never);
     expect("getHistory" in view).toBe(false);
+    expect("acceptVersion" in view).toBe(false);
     expect(await view.getHead()).toBeNull();
   });
 
@@ -141,7 +162,7 @@ describe("the views a command gets", () => {
     const objects = readOnlyObjects(new InMemoryObjectStore(), () => attempts++);
     const witness = readOnlyWitness(new InMemoryWitnessStore(), () => attempts++);
     expect(Object.keys(objects).sort()).toEqual(["deleteIfMatch", "get", "list", "putIfAbsent", "putIfMatch"]);
-    expect(Object.keys(witness).sort()).toEqual(["commitBatch", "commitHead", "getHead", "getHistory"]);
+    expect(Object.keys(witness).sort()).toEqual(["acceptVersion", "commitBatch", "commitHead", "getHead", "getHistory"]);
     const head = { seq: 1, epoch: 1, head_hash: sha256Hex("head"), updated_at: new Date(0).toISOString() };
     for (const write of [
       () => objects.putIfAbsent("k", "v"), () => objects.putIfMatch("k", "v", "e"),

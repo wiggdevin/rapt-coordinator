@@ -328,6 +328,10 @@ checks no entry is `unknown`.
 **The audit fence.** When a signed checkpoint window fails an integrity check,
 the ledger reports a `window-integrity` event with the checkpoint proposal
 sequence and replays the full chain from genesis.
+Before the first checkpoint, a repair that detects an integrity error while
+reusing an audited prefix reports the sequence of the last audited entry
+instead. If a restriction cannot use the checkpoint window, it reads the
+chain directly.
 A clean replay returns the verified state, while a confirmed integrity failure
 raises `audit/fence.json` until a successful explicit audit clears it. Every command reads
 it before it runs and reports `audit_fence_present`, so `freeze explain` says

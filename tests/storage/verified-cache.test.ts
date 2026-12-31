@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
 import { AuditFencedError } from "../../src/ledger/audit-fence.js";
 import { LedgerCache } from "../../src/ledger/cache.js";
-import { decode, entryKey, LogReader, toWitness } from "../../src/ledger/protocol.js";
+import { checkWitness, decode, entryKey, LogReader, toWitness } from "../../src/ledger/protocol.js";
 import { type CacheEvent, canonicalJson, decisionKey, sha256Hex, StorageUnavailableError, LedgerIntegrityError, TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { fakeStores, runtime } from "./fakes.js";
 
@@ -143,6 +143,35 @@ it.each([
   }
   expect((await read()).history).toHaveLength(2);
   expect(reads(key)).toBe(2);
+});
+
+it("reads the boundary and tail again after a suffix read without witness history", async () => {
+  const { fake, env, reads } = await fixture();
+  const { logA, witnessB } = createStoresFromEnv(env, { ...runtime, fetch: fake.fetch });
+  const reader = new LogReader(logA, witnessB);
+  const boundary = decode(fake.r2.get(entryKey(1))!.body);
+  const remember = vi.spyOn(reader.cache, "remember");
+  const accept = vi.spyOn(witnessB, "acceptVersion");
+  expect((await reader.readSuffix(boundary)).unavailable).toBe(true);
+  expect(remember).not.toHaveBeenCalled();
+  expect(accept).not.toHaveBeenCalled();
+  expect((await reader.suffix(boundary)).history).toHaveLength(2);
+  expect((await reader.suffix(boundary)).history).toHaveLength(2);
+  expect([reads(entryKey(1)), reads(entryKey(2))]).toEqual([2, 2]);
+});
+
+it("keeps identical witness versions as candidates until their log entry verifies", async () => {
+  const { fake, connect, reads } = await fixture(false);
+  const { witnessB } = connect();
+  fake.addVersion(witness, fake.versions[0]!.body);
+  const history = await witnessB.getHistory();
+  expect(history).toHaveLength(1);
+  expect(reads(witness)).toBe(2);
+  expect(witnessB.exportVersions()).toHaveLength(0);
+  checkWitness(decode(fake.r2.get(entryKey(1))!.body), history[0]!, witnessB);
+  expect(witnessB.exportVersions()).toHaveLength(2);
+  expect(await witnessB.getHistory()).toEqual(history);
+  expect(reads(witness)).toBe(2);
 });
 
 function alternateHead(body: string) {
@@ -313,6 +342,30 @@ it("releases the checkpoint anchor after accepting the bundle", async () => {
   cache.accept();
   expect(cache.verifyAnchor([], [])).toBe(true);
   expect(cache.discard()).toBe(false);
+});
+
+it("reports a read event for an invalid checkpoint locator", async () => {
+  const { fake, open, events, reads } = await signedWindow();
+  fake.r2.get("checkpoint-index/latest.json")!.body = "{}";
+  await expect(open().reconstruct()).resolves.toMatchObject({ witnessedSeq: 6 });
+  expect(reads(entryKey(1))).toBe(1);
+  expect(events).toEqual([{ kind: "read", sequence: 0, size: 0 }]);
+});
+
+it("reports the audited boundary when repair replays before the first checkpoint", async () => {
+  const { fake, writer, open, events, reads } = await fixture();
+  const ledger = open(async request => {
+    const response = await fake.fetch(request);
+    return new URL(request.url).pathname.endsWith(entryKey(3)) && reads(entryKey(3)) === 1
+      ? new Response("{", { headers: response.headers }) : response;
+  });
+  expect((await ledger.audit()).witnessedSeq).toBe(2);
+  await writer.recordRestriction({ op_id: "third", epoch: 1, op_type: "WITHDRAW_COPY", payload: { copy_id: "copy" } });
+  fake.requests.length = 0;
+  await ledger.reconcilePendingDecisions(1);
+  expect(events).toEqual([{ kind: "window-integrity", sequence: 2, size: 0 }]);
+  expect(reads(entryKey(3))).toBe(2);
+  expect(fake.r2.has(fence)).toBe(false);
 });
 
 it("reports a read event for an unavailable signed checkpoint locator", async () => {
