@@ -123,6 +123,8 @@ describe("compareSemver", () => {
   it.each([
     ["1.2", "1.2.0"], ["1", "1.0.0"], ["1.2.3-1", "1.2.3-01"],
     [" 1.0.0", "1.0.0"], [" +1.2.3", "1.2.3"],
+    ["1.+2.3", "1.2.3"], ["1.2.+3", "1.2.3"], ["+1.+2.3", "1.2.3"],
+    ["++1.2.3", "0.2.3"], ["+ 1.2.3", "0.2.3"], ["+.1.2", "0.1.2"],
   ])(
     "compares legacy equivalents %s and %s both ways", (a, b) => {
       expect(compareSemver(a, b)).toBe(0);
@@ -131,6 +133,7 @@ describe("compareSemver", () => {
   );
 
   it.each([
+    ["1.2.3+build.5", "1.2.3"],
     ["1.0.0+build.1", "1.0.0+build.2"],
     ["1.0.0+build-1", "1.0.0"],
     ["1.0.0-rc-1.2+build.3", "1.0.0-rc-1.2"],
@@ -746,6 +749,17 @@ it.each([
     pollIntervalMs: 0, retryBackoffMs: 0,
   })).resolves.toMatchObject({ status: "rolled_back" });
   expect(provider.rollbackCalls).toEqual(["dpl-A"]);
+});
+
+it("refuses rollback below a legacy minimum with a signed minor version", async () => {
+  const { coord, provider } = await heldMutation("PROMOTE");
+  await expect(coord.recoverOrEmergencyRollback({
+    newHolderId: "operator", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
+    rollbackTargetShellVersion: "1.2.2", primaryDbRecovered: false, activeEditionMinShellVersions: ["1.+2.3"],
+    pollIntervalMs: 0, retryBackoffMs: 0,
+  })).rejects.toBeInstanceOf(IncompatibleShellError);
+  expect(provider.rollbackCalls).toEqual([]);
+  expect(await coord.readLease()).not.toBeNull();
 });
 
 it("recovers a witnessed pointer withdrawn between PROPOSE and COMMIT after a primary crash", async () => {
