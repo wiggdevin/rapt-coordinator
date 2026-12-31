@@ -32,13 +32,18 @@ export function failure(error: unknown, retryCount: number) {
 function retryDelay(value: string | null) {
   if (!value) return undefined;
   const input = value.trim();
-  if (/^\d+(?:\.\d+)?$/.test(input)) return Math.min(3600000, Math.ceil(Number(input)) * 1000);
+  if (/^\d+(?:\.\d+)?$/.test(input)) {
+    // Distinguish literal zero from a positive fraction that underflows Number.
+    if (!/[1-9]/.test(input)) return undefined;
+    return Math.min(3600000, Math.max(1000, Math.ceil(Number(input)) * 1000));
+  }
   // Date.parse alone accepts arbitrary numbers and dotted strings as local dates.
   if (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(input))
     return undefined;
   const date = new Date(input);
-  if (date.toUTCString().slice(4) !== input.slice(4)) return undefined;
-  return Math.min(3600000, Math.max(0, date.getTime() - Date.now()));
+  if (date.toUTCString() !== input) return undefined;
+  const delta = date.getTime() - Date.now();
+  return delta > 0 ? Math.min(3600000, Math.max(1000, delta)) : undefined;
 }
 
 export interface Transport {

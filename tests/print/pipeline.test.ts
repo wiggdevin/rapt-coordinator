@@ -334,6 +334,46 @@ describe("generation-fenced print worker", () => {
     await expect(run("print.cancel")).rejects.toMatchObject({ status: 404 });
   });
 
+  it("records a refused cancellation for a shipped order still reported in progress", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    const cancel = { ...task, type: "print.cancel" as const };
+    await store.recordOrder(task, { ...order, status: "shipped" });
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }))
+      .mockResolvedValueOnce(json({ outcome: "Ok", order: { id: order.vendorOrderId,
+        merchantReference: order.clientOrderId, status: { stage: "InProgress" } } }));
+    await printHandler(router, store, queue)(cancel, printKey(cancel), new AbortController().signal,
+      { replay: false, beforeRequest: vi.fn() });
+    expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: false, reason: "Cancellation not confirmed" });
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "GET"]);
+  });
+
+  it("preserves on_hold and propagates a 403 on submit redrive", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    await store.recordOrder(task, { ...order, attention: "on_hold" });
+    fetchImpl.mockResolvedValueOnce(json({}, 403));
+    const signal = new AbortController().signal;
+    await expect(printHandler(router, store, queue)(task, printKey(task), signal,
+      { replay: true, redriven: true, beforeRequest: vi.fn() })).rejects.toMatchObject({ status: 403 });
+    expect((await store.order(task, signal))?.order.attention).toBe("on_hold");
+  });
+
+  it("alerts once across alternating vendor issues and unreadable polls", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    const poll = { ...task, type: "print.reconcile" as const };
+    const reportWarning = vi.fn(), signal = new AbortController().signal;
+    await store.recordOrder(task, order);
+    const run = printHandler(router, store, queue);
+    for (const status of [400, 403, 404, 200]) {
+      fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", order: { id: order.vendorOrderId,
+        merchantReference: order.clientOrderId, status: { stage: "InProgress" }, issues: [{ errorCode: "ItemUnavailable" }] } }))
+        .mockResolvedValueOnce(new Response("<html>", { status }));
+      for (let i = 0; i < 2; i++)
+        expect(await run(poll, printKey(poll), signal, { replay: false, beforeRequest: vi.fn(), reportWarning })).toBeInstanceOf(Date);
+      expect((await store.order(task, signal))?.order.attention).toBe("vendor_issues");
+    }
+    expect(reportWarning).toHaveBeenCalledOnce();
+  });
+
   it("retains the hold and schedules a poll on a still-invisible submit redrive", async () => {
     const { store, router, queue, fetchImpl } = setup();
     await store.recordOrder(task, { ...order, attention: "on_hold" });

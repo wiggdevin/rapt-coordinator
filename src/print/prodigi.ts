@@ -28,7 +28,7 @@ export interface ProdigiAdapterConfig extends Transport {
 }
 
 const money = z.object({ amount: z.string(), currency: z.literal("USD") });
-const issues = z.array(z.object({ errorCode: z.string() })).optional();
+const issues = z.array(z.object({ errorCode: z.string() })).nullish();
 const ok = z.string().toLowerCase().pipe(z.literal("ok"));
 const quoteResponse = z.object({
   outcome: z.string().toLowerCase().pipe(z.enum(["created", "createdwithissues", "ok"])), issues,
@@ -104,7 +104,7 @@ function recover(order: z.infer<typeof identity>, ref: string, envelope?: unknow
     return { ...accepted, attention: "on_hold" };
   try {
     if (envelope && !response.success) throw new PrintFailure("invalid_response");
-    return result(parse(orderSchema, order), ref, response.data?.issues,
+    return result(parse(orderSchema, order), ref, response.data?.issues ?? [],
       response.success && !["created", "alreadyexists"].includes(response.data.outcome.toLowerCase()));
   } catch (error) {
     if (!(error instanceof PrintFailure)) throw error;
@@ -129,14 +129,15 @@ function permittedAsset(asset: URL) {
     return false;
   // Reject invalid UTF-8 and dot segments hidden by path parameters.
   try {
-    if (/\/\.{1,2};/.test(decodeURIComponent(asset.pathname))) return false;
+    const path = decodeURIComponent(asset.pathname);
+    if (/\p{Cc}/u.test(path) || /\/\.{1,2};/.test(path)) return false;
   } catch { return false; }
   return process.env.PRINT_ASSET_ALLOWED_HOSTS?.split(",").some(entry => {
     const rule = entry.trim();
     const slash = rule.indexOf("/");
     if (slash <= 0 || rule.slice(0, slash).toLowerCase() !== asset.host) return false;
     const prefix = rule.slice(slash).replace(/\/+$/, "");
-    return prefix.length > 0 && asset.pathname.startsWith(prefix + "/");
+    return prefix.length > 0 && asset.pathname.startsWith(prefix + "/") && asset.pathname.length > prefix.length + 1;
   });
 }
 
@@ -273,8 +274,9 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
       try {
         parse(z.object({ outcome: z.string().trim().min(1) }), await this.request(path + "/cancel", {}, context));
       } catch (error) {
-        if (!(error instanceof PrintHttpError) || error.status === 429) throw error;
-        lostReply = error;
+        if (unreadableReply(error)) lostReply = new PrintFailure("uncertain_cancel");
+        else if (!(error instanceof PrintHttpError) || error.status === 429) throw error;
+        else lostReply = error;
       }
     }
     const current = await this.fetchOrder(id, context);
@@ -289,10 +291,11 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     if (!callbackToken || !/^[a-f0-9]{64}$/.test(callbackToken)) throw new PrintFailure("invalid_callback");
     let body: unknown;
     try { body = JSON.parse(rawBody); } catch { throw new PrintFailure("invalid_callback"); }
-    const payload = parse(z.object({ data: z.object({ order: z.object({
+    const payload = z.object({ data: z.object({ order: z.object({
       id: z.string().min(1), merchantReference: z.string().min(1),
-    }) }) }), body);
-    const { id, merchantReference: ref } = payload.data.order;
+    }) }) }).safeParse(body);
+    if (!payload.success) throw new PrintFailure("invalid_callback");
+    const { id, merchantReference: ref } = payload.data.data.order;
     const secrets = [this.secret(), this.config.previousWebhookSecret || process.env.PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS];
     const binding = await this.config.callbackBinding?.(ref);
     // Do the same HMAC work for unknown references, but never authenticate them.

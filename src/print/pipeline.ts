@@ -106,16 +106,14 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
         current = adapter.lookupByVendorId
           ? await adapter.lookupByVendorId(id, clientOrderId, context) : await adapter.lookup(clientOrderId, context);
       } catch (error) {
-        if (error instanceof PrintHttpError && error.status === 404) {
-          current = null;
-        } else {
-          const rejected = error instanceof PrintHttpError && [400, 403].includes(error.status);
-          if (task.type !== "print.reconcile" || (!rejected && !unreadableReply(error))) throw error;
-          current = { ...previous, attention: "unknown_status" };
-        }
+        const missing = error instanceof PrintHttpError && error.status === 404;
+        const rejected = error instanceof PrintHttpError && [400, 403].includes(error.status);
+        if (!missing && (task.type !== "print.reconcile" || (!rejected && !unreadableReply(error)))) throw error;
+        current = null;
       }
       if (!current && awaitingVisibility(previous)) return binding;
-      if (!current && task.type === "print.reconcile") current = { ...previous, attention: "unknown_status" };
+      if (!current && task.type === "print.reconcile")
+        current = { ...previous, attention: previous.attention ?? "unknown_status" };
       if (!current || current.vendorOrderId !== id) throw new PrintFailure("order_mismatch");
       return store.recordOrder(task, current);
     };

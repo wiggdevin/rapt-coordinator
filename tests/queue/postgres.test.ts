@@ -28,7 +28,8 @@ function freshSchema() {
 }
 const wait = { timeout: 30000, interval: 100 };
 if (!url) console.warn("Skipping print Postgres integration and burst tests: DATABASE_DIRECT_URL and DATABASE_URL are unset");
-describe.skipIf(!url)("pg-boss print queue", () => {
+// PostgreSQL startup and worker polling must fit inside the test deadline, too.
+describe.skipIf(!url)("pg-boss print queue", { timeout: wait.timeout + 5000 }, () => {
   afterEach(async () => {
     await Promise.all(queues.splice(0).map(q => q.stop()));
     const admin = new Client({ connectionString: url });
@@ -167,11 +168,13 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     let finished = false;
     await q.enqueue(task);
     await q.work(async () => { await gate.promise; finished = true; });
-    await vi.waitFor(async () => expect((await q.stats()).active).toBe(1));
-    expect(await q.cancel(task)).toBe(false);
-    const stop = q.stop();
-    gate.resolve();
-    await stop;
+    try {
+      await vi.waitFor(async () => expect((await q.stats()).active).toBe(1), wait);
+      expect(await q.cancel(task)).toBe(false);
+      const stop = q.stop();
+      gate.resolve();
+      await stop;
+    } finally { gate.resolve(); }
     queues.pop();
     expect(finished).toBe(true);
     expect((await (await open()).stats()).active).toBe(0);
@@ -271,7 +274,7 @@ describe.skipIf(!url)("pg-boss print queue", () => {
       await attempt.beforeRequest();
     });
     await waiting.promise;
-    await vi.waitFor(async () => expect((await query(`SELECT 1 FROM ${schema}.vendor_rate WHERE available_at>now()+interval '12 seconds'`)).length).toBe(1));
+    await vi.waitFor(async () => expect((await query(`SELECT 1 FROM ${schema}.vendor_rate WHERE available_at>now()+interval '12 seconds'`)).length).toBe(1), wait);
     const start = Date.now();
     await q.stop();
     queues.pop();
@@ -284,16 +287,32 @@ describe.skipIf(!url)("pg-boss print queue", () => {
 
 it("rejects livelocking limits, transaction poolers and production fallback", async () => {
   try {
+    vi.stubEnv("PGPORT", "5432");
     vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://localhost/db");
     await expect(PostgresPrintQueue.open({ limits: { prodigi: { concurrency: 4, requestsPerHour: 60 } } })).rejects.toThrow(/expiry/);
     for (const options of [{ expireSeconds: NaN }, { stopTimeoutMs: -5 }, { stopTimeoutMs: 999 }])
       await expect.soft(PostgresPrintQueue.open(options)).rejects.toThrow(/Invalid print worker/);
     for (const host of ["localhost/db?POOL_MODE=transaction", "localhost/db?PgBouncer=true",
       "localhost:6432/db", "localhost/db?PORT=6432", "localhost/db?HOST=db-pooler.example.invalid",
+      "db%2dpooler.example.invalid/db", "db-pooler%2eexample.invalid/db", "db%zz.invalid/db",
+      "localhost/db?pgbouncer=%20true", "localhost/db?pool_mode=%20transaction",
+      "localhost/db?port=5432&port=6432", "localhost/db?port=6543&port=5432",
+      "localhost/db?host=db%2dpooler.example.invalid", "localhost/db?host=%ff",
+      "/db", "/db?host=", "/db?HOST=localhost", "/db?host=localhost&host=",
+      ...["06432", "%2b6432", "6432.0", "6432x", "06432,5432", "5432,06432", "06543", "5432,,5432"]
+        .flatMap(port => [`localhost/db?port=${port}`, `localhost:${port}/db`]),
       "localhost/db?port=5432,6432", "localhost/db?Port=6543%2C5432",
       "db-pooler.example.invalid/db", "localhost/db?pool_mode=TRANSACTION", "localhost:6543/db", "localhost/db?pgbouncer=true"]) {
       vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://" + host);
-      await expect(PostgresPrintQueue.open()).rejects.toThrow(/Direct Postgres/);
+      // A failed guard must not reach a real connection during this test.
+      await expect(PostgresPrintQueue.open({ max: 0 })).rejects.toThrow(/Direct Postgres/);
+    }
+    vi.stubEnv("PGPORT", "6432");
+    vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://localhost/db");
+    await expect(PostgresPrintQueue.open({ max: 0 })).rejects.toThrow(/Direct Postgres/);
+    for (const direct of ["localhost:5432/db", "/db?host=%2Ftmp&port=5432", "localhost/db?port=5432,5433"]) {
+      vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://" + direct);
+      await expect(PostgresPrintQueue.open({ max: 0 })).rejects.toThrow(/Invalid print worker/);
     }
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("DATABASE_DIRECT_URL", undefined);

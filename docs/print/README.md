@@ -90,6 +90,14 @@ the two observations. Preserve the current record on conflicting evidence
 and arrange a fresh reconciliation in the private store integration. Preserve
 terminal states and escalate conflicting terminal evidence.
 
+After HTTP 400, 403, 404 or an unreadable reply, `recordOrder` receives
+the previously read record with `unknown_status` if no attention flag was
+already set. Update only the attention flag in that case. Preserve existing
+attention while waiting for a readable response. The window begins at
+`order()` and includes rate waits. To reconcile sooner while a poll is
+pending, call `cancel` and then `enqueue`. An active or retrying poll cannot
+be withdrawn.
+
 An external vendor can start printing before
 cancellation arrives. Never promise a recall without confirmation.
 
@@ -99,8 +107,10 @@ cancellation arrives. Never promise a recall without confirmation.
 and `type`. Highest priority first, the types are `print.cancel`,
 `print.vendor-deletion`, `print.submit`, `print.reconcile`.
 `QueuePort.enqueue(task)` and `schedule(task, date)` return false on a duplicate.
-`cancel(task)` returns true only for a pending job without a prior attempt or redrive. A false result is
-not proof the vendor received nothing. Enqueue cleanup for uncertain orders.
+`cancel(task)` returns true only for a pending job without a prior
+attempt or redrive. Once the worker admits a vendor request, a cooldown keeps the job in retry state, including
+between a cancellation POST and its confirming GET. A false result leaves
+vendor acceptance uncertain. Enqueue cleanup for uncertain orders.
 `stats()` reports disjoint pending, retrying, active and redrivable dead
 counts, stuck active work and oldest ready age in seconds. Inspect
 `redriveConflicts` separately for failed redrives blocked by another job.
@@ -141,9 +151,10 @@ The worker heartbeats every 15 seconds. The 30-second heartbeat timeout
 and job expiry are evaluated on supervisor passes.
 
 A 429 defers the recipient and other queued work for the same vendor for
-Retry-After, capped at one hour. Fractional seconds round up and past
-HTTP dates give zero delay. Negative, missing or malformed values use 60
-seconds. A 429 consumes no retry budget. A create with an unreadable success body retries as `uncertain_create`.
+Retry-After. Positive delays range from one second to one hour.
+Fractional seconds round up. Zero, negative, missing or malformed values
+and past HTTP dates use 60 seconds. A 429 consumes no retry budget.
+A create with an unreadable success body retries as `uncertain_create`.
 Both paths look up prior acceptance before another POST with the same key.
 An unreadable reference lookup also retries as `uncertain_create` without
 placing another order.
@@ -219,9 +230,10 @@ the vendor ID and flags attention. A retryable download warning sets
 `warning: "asset_download"`, alerts via `onError` and continues polling.
 A Complete order needs live shipped shipments. Detail errors require
 attention. Cancellation requires a matching GET showing Cancelled.
-Unreadable actions, cancellation or confirmation replies retry as
-`uncertain_cancel`. Each attempt rechecks availability before any new POST.
-Only record an outcome after confirmation.
+Even after an unreadable cancellation POST, a confirming GET can establish
+success. Otherwise an unreadable reply from actions, cancellation or
+confirmation retries as `uncertain_cancel`. Each attempt rechecks availability
+before any new POST. Only record an outcome after confirmation.
 
 Use `PRODIGI_API_KEY`. `PRODIGI_BASE_URL` must be the official sandbox
 (default) or production v4.0 HTTPS endpoint and agree with any explicit
