@@ -1782,6 +1782,112 @@ describe("takeover target authorization", () => {
     return { ...f, verify, now, choice, interrupt, revert, send, retry: coord.recoverOrEmergencyRollback.bind(coord) };
   }
 
+  it.each([
+    ["failed", false], ["failed", true], ["skipped", false], ["skipped", true], ["succeeded", true],
+  ] as const)("starts a new takeover after %s with reinstatement=%s", async (outcome, reinstate) => {
+    const f = await takeover();
+    f.provider.rollbackOutcome = outcome;
+    if (outcome === "succeeded") {
+      const write = f.logA.putIfMatch.bind(f.logA);
+      vi.spyOn(f.logA, "putIfMatch").mockImplementation(async (key, body, etag) => {
+        if (key === SHELL_LEASE_KEY && JSON.parse(body).state === "released") {
+          vi.mocked(f.logA.putIfMatch).mockRestore();
+          throw new Error("release interrupted");
+        }
+        return write(key, body, etag);
+      });
+      await expect(f.recover(f.primary)).rejects.toThrow("release interrupted");
+    } else {
+      await expect(f.recover(f.primary)).rejects.toThrow(`outcome=${outcome}`);
+    }
+    const live = outcome === "succeeded" ? "dpl-A" : "dpl-B";
+    expect(f.provider.productionDeploymentId).toBe(live);
+    expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe(outcome === "succeeded" ? "SETTLED" : "ACCEPTED");
+    if (reinstate) await reinstateEdition(f.ledger, 2);
+    f.provider.rollbackOutcome = "succeeded";
+    await expect(f.retry({
+      ...successor("dpl-C", f.primary), rollbackTargetShellVersion: reinstate ? "2.0.0" : "1.0.0",
+    })).resolves.toMatchObject({ status: "rolled_back", newEpoch: 3, productionDeploymentId: "dpl-C" });
+    expect(f.provider.rollbackCalls).toEqual(["dpl-A", "dpl-C"]);
+    expect(f.provider.lastAliasRequest).toMatchObject({ fromDeploymentId: live, toDeploymentId: "dpl-C" });
+    expect(f.revert.mock.calls).toEqual([[2], [3]]);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it.each(["pending", "absent"])("retains the lease when the prior job is %s and another target is requested", async status => {
+    const f = await takeover();
+    f.send.mockImplementationOnce(async (...args) => {
+      const result = await FakeVercelApiClient.prototype.rollback.call(f.provider, ...args);
+      if (status === "pending") f.provider.lastAliasRequest!.jobStatus = "pending";
+      else f.provider.lastAliasRequest = null;
+      return result;
+    });
+    await expect(f.recover(f.primary)).rejects.toThrow(/did not settle/);
+    const held = await f.coord.readLease();
+    expect(held?.lease.dispatch?.phase).toBe("ACCEPTED");
+    await expect(f.retry(successor("dpl-C", f.primary))).rejects.toThrow(/did not settle/);
+    expect(await f.coord.readLease()).toEqual(held);
+    expect(f.revert.mock.calls).toEqual([[2]]);
+    expect(f.send).toHaveBeenCalledOnce();
+    expect((await f.ledger.reconstruct()).epoch).toBe(2);
+  });
+
+  it.each(["promotion", "accepted rollback"])("refuses target authorization on a held %s", async phase => {
+    const f = await takeover();
+    if (phase === "accepted rollback") {
+      f.provider.rollbackOutcome = "failed";
+      await expect(f.recover(f.primary)).rejects.toThrow("outcome=failed");
+      f.provider.rollbackOutcome = "succeeded";
+    }
+    const held = await f.coord.readLease();
+    f.revert.mockClear();
+    f.send.mockClear();
+    await expect(f.retry(await f.choice())).rejects.toThrow(/No idle takeover/);
+    expect(await f.coord.readLease()).toEqual(held);
+    expect(f.revert).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("requires a primary adapter for an online replacement", async () => {
+    const f = await takeover();
+    await f.interrupt();
+    const held = await f.coord.readLease();
+    await expect(f.retry({ ...await f.choice(), primary: undefined })).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(await f.coord.readLease()).toEqual(held);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it("starts the replacement settlement clock at the new choice", async () => {
+    const f = await takeover();
+    await f.interrupt();
+    const first = (await f.coord.readLease())!.lease.intent;
+    f.now.setTime(Date.parse(first.started_at) + 240_000);
+    f.revert.mockImplementationOnce(async () => {
+      expect((await f.coord.readLease())!.lease.intent.started_at).toBe(f.now.toISOString());
+    });
+    f.send.mockImplementationOnce(async (...args) => {
+      f.provider.pendingReads = 1;
+      return FakeVercelApiClient.prototype.rollback.call(f.provider, ...args);
+    });
+    await expect(f.retry(await f.choice())).resolves.toMatchObject({ productionDeploymentId: "dpl-C" });
+    expect(f.revert).toHaveBeenCalledOnce();
+  });
+
+  it("leaves deferred pointers untouched when given a target authorization", async () => {
+    const f = await takeover();
+    await f.interrupt();
+    const request = await f.choice();
+    await expect(f.recover(undefined, false)).resolves.toMatchObject({ pointersPending: true });
+    const marker = await f.logA.get(SHELL_LEASE_KEY);
+    expect(JSON.parse(marker!.body)).toMatchObject({ pointers_pending_epoch: 2 });
+    await expect(f.retry(request)).rejects.toThrow(/No active external shell lease/);
+    expect(await f.logA.get(SHELL_LEASE_KEY)).toEqual(marker);
+    expect(f.revert).not.toHaveBeenCalled();
+    await expect(f.recover(f.primary)).rejects.toThrow(/No active external shell lease/);
+    expect(f.revert.mock.calls).toEqual([[2]]);
+    expect(JSON.parse((await f.logA.get(SHELL_LEASE_KEY))!.body)).not.toHaveProperty("pointers_pending_epoch");
+  });
+
   it.each(["pointers", "409", "restart"])("selects a compatible target after reinstatement during %s", async phase => {
     const f = await takeover();
     if (phase === "pointers") f.revert.mockImplementationOnce(epoch => reinstateEdition(f.ledger, epoch));

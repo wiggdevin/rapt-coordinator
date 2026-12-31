@@ -751,14 +751,9 @@ export class SerializedShellCoordinator {
     const { lease, etag } = existing;
     const { intent } = lease;
 
-    if (lease.dispatch?.context.kind === "takeover") {
-      if (lease.dispatch.phase === "EPOCH_WITNESSED" || lease.dispatch.phase === "REJECTED") {
-        return this.resumeTakeover(existing, params);
-      }
-      if (intent.target_deployment_id !== params.rollbackTargetDeploymentId ||
-          lease.dispatch.context.shell_version !== params.rollbackTargetShellVersion) {
-        throw new SettlementFreezeError("Rollback intent changed. Lease retained.");
-      }
+    if (lease.dispatch?.context.kind === "takeover" &&
+        (lease.dispatch.phase === "EPOCH_WITNESSED" || lease.dispatch.phase === "REJECTED")) {
+      return this.resumeTakeover(existing, params);
     }
     if (params.targetAuthorization !== undefined) {
       throw new SettlementFreezeError("No idle takeover for this authorization. Lease retained.");

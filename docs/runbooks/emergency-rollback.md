@@ -157,7 +157,7 @@ as a check of the whole ledger. A signed ledger still needs a full `audit()`.
 | `did not settle` or `stale threshold` **before** the rollback was sent | The old request has not settled. That does not prove it was never sent. Keep the lease and escalate: [stuck shell lease](stuck-shell-lease.md). |
 | `COMMIT not confirmed for this pointer. Lease retained.` | The run stopped before any rollback. The `COMMIT`'s witness, approval or pointer could not be confirmed. Do not put it down to a withdrawal. If `pendingLogACommits` holds the `op_id`, Witness B must be restored and the `COMMIT` witnessed before another run. Otherwise it is an evidence failure: freeze and escalate. |
 | Another error with the original `PROMOTE` intent still held | This run sent no rollback. Find the cause before another run. For `Stale epoch`, see [afterwards](#afterwards). |
-| An error with a `ROLLBACK` intent outside the [idle phases](#compatibility-retry) | **Do not run again on the error.** It does not say whether Vercel got the request. Read the lease again and query settlement for a [matching](stuck-shell-lease.md#what-a-protected-inspection-must-show) `rollback` to your target. The last request may still be the old `promote`. Succeeded, and production on the target: only the [release](stuck-shell-lease.md#manual-release-last-resort) is left. `failed` or `skipped`, and production unchanged: a new run is allowed. Pending, absent or disagreeing: keep the lease and escalate for human verification. |
+| An error with a `ROLLBACK` intent outside the [idle phases](#compatibility-retry) | **Do not run again on the error.** It does not say whether Vercel got the request. Read the lease again and query settlement for a [matching](stuck-shell-lease.md#what-a-protected-inspection-must-show) `rollback` to your target. The last request may still be the old `promote`. If the rollback succeeded and the live target is still compatible, only the [release](stuck-shell-lease.md#manual-release-last-resort) is left. For an incompatible live target or a failed or skipped rollback with unchanged production, see [compatibility retry](#compatibility-retry). Pending, absent or disagreeing: keep the lease and escalate for human verification. |
 | `Vercel rollback did not succeed (outcome=failed ...)` or `skipped` | Vercel ran it and it failed. Confirm that production is unchanged and fix the cause before another run. |
 
 #### Compatibility retry
@@ -178,11 +178,18 @@ on any uncertainty.
   target for a fresh takeover.
 - **Held `ROLLBACK` with `dispatch.context.kind` equal to `takeover`.** Match
   `dispatch.context.epoch_op_id` and `dispatch.epoch_seq` to that increment.
-  The ledger must still be at `intent.expected_epoch`. Production and the last
-  alias request must match the stored baseline. A replacement is possible at
-  `EPOCH_WITNESSED` or at `REJECTED` with only recorded 401, 403 or 409
-  refusals. Pointer reversion may already have run. It is idempotent at this
-  epoch. In any other phase keep the target fixed and require settlement.
+  The ledger must still be at `intent.expected_epoch`. For an idle replacement
+  at `EPOCH_WITNESSED` or at `REJECTED` with only recorded 401, 403 or 409
+  refusals, confirm production and the last alias request match the stored
+  baseline. Pointer reversion may already have run. It is idempotent at this
+  epoch.
+- **Rollback sent or delivery uncertain.** Require positive settlement of the
+  recorded request. Keep the lease if the job is pending, absent or inconsistent
+  with production. After `failed` or `skipped` with production unchanged, start
+  a normal takeover with a compatible target and omit `targetAuthorization`.
+  If the job succeeded and the live target is now incompatible, a normal
+  takeover to another compatible target also uses a new epoch. Omit
+  `targetAuthorization` for that call too.
 
 For the idle rollback, obtain a signed `targetAuthorization` with purpose
 `takeover-target`, the project, current held intent ID, previous live deployment,
@@ -197,6 +204,8 @@ The coordinator checks active minimums before reverting pointers and before
 each send, including after a 409. On another compatibility refusal, read the
 lease again and choose a compatible target under the same rules. With the
 primary down, keep publishing frozen until [pointer reconciliation](#afterwards).
+Omit `targetAuthorization` while pointers await reconciliation. A call with
+that argument leaves the pending marker in place and reports no active lease.
 
 ### No lease held
 
