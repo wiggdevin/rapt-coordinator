@@ -865,7 +865,7 @@ export class SerializedShellCoordinator {
     const claim = await writeLease(this.leaseStore, SHELL_LEASE_KEY, { ...nextLease, intent }, etag);
 
     const epoch_op_id = `epoch-inc-${newEpoch}-${intent.intent_id}`;
-    const epoch_seq = await this.witnessRollbackEpoch(newEpoch, epoch_op_id);
+    const epoch_seq = await this.witnessRollbackEpoch(newEpoch, epoch_op_id, params.primaryDbRecovered);
 
     if (unsealed) {
       const prior = await ledger.findSequencedDecisionForOp(intent.op_id);
@@ -892,13 +892,14 @@ export class SerializedShellCoordinator {
     return this.finishRollback(params, { lease: finalLease, etag: stored.etag }, newEpoch, intent.op_id);
   }
 
-  private async witnessRollbackEpoch(newEpoch: number, epochOpId: string) {
-    const epochRes = await this.ledger.recordRestriction({
-      epoch: newEpoch,
-      op_id: epochOpId,
-      op_type: "EPOCH_INCREMENT",
-      payload: { new_epoch: newEpoch, reason: "emergency_rollback" },
-    });
+  private async witnessRollbackEpoch(newEpoch: number, epochOpId: string, primaryDbRecovered: boolean) {
+    const request = { epoch: newEpoch, op_id: epochOpId };
+    const epochRes = primaryDbRecovered === false
+      ? await this.ledger.recordOfflineRollbackEpoch({ ...request, primaryDbRecovered })
+      : await this.ledger.recordRestriction({
+        ...request, op_type: "EPOCH_INCREMENT",
+        payload: { new_epoch: newEpoch, reason: "emergency_rollback" },
+      });
     if (!epochRes.witnessed) {
       throw new SettlementFreezeError(
         `EPOCH_INCREMENT to ${newEpoch} was NOT confirmed by Witness B; aborting rollback.`,
@@ -923,7 +924,7 @@ export class SerializedShellCoordinator {
       if (dispatch?.context.kind === "emergency") {
         await check(held.etag);
         held = await this.journal.advance(held, "EPOCH_PENDING");
-        const epoch_seq = await this.witnessRollbackEpoch(newEpoch, dispatch.context.epoch_op_id);
+        const epoch_seq = await this.witnessRollbackEpoch(newEpoch, dispatch.context.epoch_op_id, params.primaryDbRecovered);
         held = await this.journal.advance(held, "EPOCH_WITNESSED", { epoch_seq });
       }
 
