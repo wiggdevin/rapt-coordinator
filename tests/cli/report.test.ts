@@ -18,7 +18,9 @@ const ENVELOPE = [
   ".tool", ".command", ".environment", ".status", ".exit_code", ".data", ".findings", ".findings.total",
   ".findings.rows", ".unknowns", ".unknowns.total", ".unknowns.rows", ".unchecked", ".summary",
 ];
-const ROWS = [".findings.rows[].code", ".findings.rows[].seq", ".findings.rows[].count", ".unknowns.rows[].code"];
+const ROWS = [
+  ".findings.rows[].code", ".findings.rows[].seq", ".findings.rows[].count", ".unknowns.rows[].code", ".unknowns.rows[].seq",
+];
 
 function keys(report: Report) {
   return [...new Set(paths(report))].sort();
@@ -56,19 +58,21 @@ describe("a report", () => {
   it("has exactly these keys when something is wrong", () => {
     const out = new Collector();
     out.finding("log_gap", 4, 2);
-    out.unknown("storage_unavailable");
+    out.unknown("storage_unavailable", 5);
     out.unchecked.add("everything else");
     const report = out.report(null, "production");
     expect(keys(report)).toEqual([...ENVELOPE, ...ROWS].sort());
     expect(report).toMatchObject({ status: "finding", exit_code: 1, unchecked: ["everything else"] });
-    expect(report.summary.slice(2)).toEqual(["FINDING log_gap at seq 4 (2)", "UNKNOWN storage_unavailable"]);
+    expect(report.summary.slice(2)).toEqual(["FINDING log_gap at seq 4 (2)", "UNKNOWN storage_unavailable at seq 5"]);
   });
 
-  it("is unknown with an unknown alone, and takes a status that is forced", () => {
+  it("is unknown with an unknown alone, and says usage only where no finding was made", () => {
     const out = new Collector();
     out.unknown("no_ledger");
     expect(out.report(null, null)).toMatchObject({ status: "unknown", exit_code: 2 });
     expect(new Collector().report(null, null, { forced: "usage" })).toMatchObject({ status: "usage", exit_code: 64 });
+    out.finding("log_gap");
+    expect(out.report(null, null, { forced: "usage" })).toMatchObject({ status: "finding", exit_code: 1 });
   });
 
   it("stops every list at the row limit and gives the total", () => {
@@ -105,6 +109,10 @@ describe("a report", () => {
   });
 });
 
+const thrower = () => {
+  throw new Error(`connect failed: ${MARKER}`);
+};
+
 describe("what is not in shape", () => {
   it.each<[string, (data: Record<string, unknown>) => void]>([
     ["a key nobody named", (data) => void (data[MARKER] = 1)],
@@ -115,6 +123,74 @@ describe("what is not in shape", () => {
     out.say(`a line built from ${MARKER}`);
     spoil(out.data);
     expectWithheld(out.report("ledger head", "staging", { shape: SHAPE }));
+  });
+
+  it("is withheld together with what may have been built from it", () => {
+    const out = filled();
+    out.say(`a line built from ${MARKER}`);
+    out.unchecked.add(`object ${MARKER}`);
+    out.data[MARKER] = 1;
+    const report = out.report("ledger head", "staging", { shape: SHAPE });
+    expectWithheld(report);
+    expect(report).toMatchObject({ command: "ledger head", unchecked: ["what was read"] });
+    expect(report.summary.join("\n")).toContain("is withheld");
+    // The collector itself is left as it was.
+    expect(out.report("ledger head", "staging", { shape: SHAPE })).toEqual(report);
+  });
+
+  it("keeps the unknowns beside the one that says it was withheld", () => {
+    const out = new Collector();
+    out.unknown("unreadable", 2);
+    const report = out.report(`ledger head ${MARKER}`, "staging");
+    expectWithheld(report);
+    expect(report.command).toBeNull();
+    expect(report.unknowns.rows).toEqual([{ code: "unreadable", seq: 2 }, { code: "report_withheld" }]);
+    expect(report.summary.join("\n")).toContain("is withheld");
+  });
+
+  it.each<[string, (data: Record<string, unknown>) => void]>([
+    ["a getter that throws", (data) => void Object.defineProperty(data, "count", { get: thrower })],
+    ["a getter that throws inside a row", (data) => {
+      data.rows = [Object.defineProperty({}, "seq", { get: thrower, enumerable: true })];
+    }],
+    ["a promise look-alike", (data) => void (data.count = Object.defineProperty({}, "then", { get: thrower }))],
+    ["a proxy that was revoked", (data) => {
+      const { proxy, revoke } = Proxy.revocable([], {});
+      revoke();
+      data.rows = proxy;
+    }],
+    ["a key that cannot be removed", (data) => void Object.defineProperty(data, MARKER, { value: 1, enumerable: true })],
+  ])("never throws, and repeats nothing: %s", (_name, spoil) => {
+    const out = filled();
+    out.finding("log_gap", 4);
+    spoil(out.data);
+    const report = out.report("ledger head", "staging", { shape: SHAPE });
+    expectWithheld(report, "finding");
+    expect(report.findings.rows).toEqual([{ code: "log_gap", seq: 4 }]);
+  });
+
+  it("reads each row once, so that what is checked is what is printed", () => {
+    let reads = 0;
+    const out = new Collector();
+    out.findings.push({
+      code: "log_gap",
+      get seq() {
+        return reads++ ? (MARKER as never) : 1;
+      },
+    });
+    const report = out.report(null, null);
+    expect(report.findings.rows).toEqual([{ code: "log_gap", seq: 1 }]);
+    expect(report.summary).toContain("FINDING log_gap at seq 1");
+    expect(JSON.stringify(report)).not.toContain(MARKER);
+  });
+
+  it("keeps the rows of a very large run", () => {
+    const out = new Collector();
+    for (let seq = 1; seq <= 200_000; seq++) out.finding("log_gap", seq);
+    out.unknown("storage-unavailable");
+    const report = out.report("ledger head", "staging");
+    expectWithheld(report, "finding");
+    expect(report.findings.total).toBe(200_000);
   });
 
   it("is withheld when a command has no shape for its data", () => {
@@ -147,6 +223,10 @@ describe("what is not in shape", () => {
   it.each<[string, unknown, unknown]>([
     ["a command that is not a string", { toString: () => "ledger head", marker: MARKER }, "staging"],
     ["a command that is not a command's words", MARKER, "staging"],
+    ["a command with more after its words", `ledger head ${MARKER}`, "staging"],
+    ["a command that cannot be put into text", Symbol(MARKER), "staging"],
+    ["a command with no prototype", Object.create(null), "staging"],
+    ["a command that throws when put into text", { toString: thrower }, "staging"],
     ["another environment", "ledger head", MARKER],
     ["no environment at all", "ledger head", undefined],
   ])("is withheld from the envelope: %s", (_name, command, environment) => {
@@ -172,6 +252,16 @@ describe("what is not in shape", () => {
   it.each<[string, (out: Collector) => void]>([
     ["an unknown with another key", (out) => void out.unknowns.push({ code: "unreadable", holder: MARKER } as never)],
     ["a line that is not text", (out) => void out.say({ marker: MARKER } as never)],
+    ["a row that is nothing", (out) => void out.unknowns.push(undefined as never)],
+    ["a line that starts a CI command", (out) => void out.say(`::error::${MARKER}`)],
+    ["a line with a line break in it", (out) => void out.say(`x\n::error::${MARKER}`)],
+    ["a line too long to be a fixed one", (out) => void out.say(MARKER.repeat(30))],
+    ["more lines than a report has", (out) => {
+      for (let i = 0; i < 100; i++) out.say(MARKER);
+    }],
+    ["more unchecked entries than a report has", (out) => {
+      for (let i = 0; i <= ROW_LIMIT; i++) out.unchecked.add(`${MARKER} ${i}`);
+    }],
     ["an unchecked entry that is not text", (out) => void out.unchecked.add({ marker: MARKER } as never)],
   ])("is withheld from the envelope: %s", (_name, spoil) => {
     const out = filled();

@@ -35,6 +35,8 @@ const ISSUE = z.object({
 export type Issue = z.infer<typeof ISSUE>;
 
 const ISSUES = z.object({ total: z.number().int().nonnegative(), rows: z.array(ISSUE).max(ROW_LIMIT) }).strict();
+/** One line of printable ASCII that a CI log does not take for a command of its own. */
+const LINE = z.string().max(300).regex(/^(?!\s*::)[\x20-\x7e]*$/);
 /** Every key a report has. What `data` may hold is the command's own shape. */
 const REPORT = z.object({
   tool: z.literal("rapt-ops"),
@@ -45,8 +47,8 @@ const REPORT = z.object({
   data: z.record(z.unknown()),
   findings: ISSUES,
   unknowns: ISSUES,
-  unchecked: z.array(z.string()),
-  summary: z.array(z.string()),
+  unchecked: z.array(LINE).max(ROW_LIMIT),
+  summary: z.array(LINE).max(100),
 }).strict();
 export type Report = z.infer<typeof REPORT>;
 
@@ -68,8 +70,61 @@ function describe(label: string, issues: Issue[]) {
 export interface ReportOptions {
   /** The closed shape of this command's data. Without one, data must be empty. */
   shape?: z.ZodType<Record<string, unknown>>;
-  forced?: Status;
+  /** For a run that never started. A finding outranks it. */
+  forced?: "usage";
 }
+
+/** Everything a report is built from. */
+interface Parts {
+  command: string | null;
+  environment: string | null;
+  data: Record<string, unknown>;
+  findings: Issue[];
+  unknowns: Issue[];
+  unchecked: string[];
+  lines: string[];
+}
+
+/** `found` is whether a finding was made, which stands even where its row cannot be shown. */
+function build(parts: Parts, found: boolean, forced?: "usage") {
+  const { command, environment, data, findings, unknowns, unchecked, lines } = parts;
+  // A finding already made stands, whatever else could not be checked.
+  const status: Status = found ? "finding" : forced ?? (unknowns.length ? "unknown" : "ok");
+  return {
+    tool: "rapt-ops",
+    command,
+    environment,
+    status,
+    exit_code: EXIT_CODES[status],
+    data,
+    findings: rows(findings),
+    unknowns: rows(unknowns),
+    unchecked,
+    summary: [
+      `rapt-ops${command ? ` ${command}` : ""}${environment ? ` (${environment})` : ""}: ${status}`,
+      NOT_CLEARANCE,
+      ...lines,
+      ...describe("FINDING", findings),
+      ...describe("UNKNOWN", unknowns),
+    ],
+  };
+}
+
+/** Copies of the rows that are in shape, each read once. */
+function sound(all: Issue[]): Issue[] {
+  const kept: Issue[] = [];
+  for (const entry of all) {
+    try {
+      const parsed = ISSUE.safeParse(entry);
+      if (parsed.success) kept.push(parsed.data);
+    } catch {
+      // A row that cannot even be read is not in shape.
+    }
+  }
+  return kept;
+}
+
+const HEADER = REPORT.pick({ command: true, environment: true });
 
 export class Collector {
   readonly findings: Issue[] = [];
@@ -90,54 +145,40 @@ export class Collector {
     this.lines.push(line);
   }
 
-  private build(
-    command: string | null, environment: string | null, data: Record<string, unknown>, forced?: Status,
-  ) {
-    // A finding already made stands, whatever else could not be checked.
-    const status = forced ?? (this.findings.length ? "finding" : this.unknowns.length ? "unknown" : "ok");
-    return {
-      tool: "rapt-ops",
-      command,
-      environment,
-      status,
-      exit_code: EXIT_CODES[status],
-      data,
-      findings: rows(this.findings),
-      unknowns: rows(this.unknowns),
-      unchecked: [...this.unchecked],
-      summary: [
-        `rapt-ops${command ? ` ${command}` : ""}${environment ? ` (${environment})` : ""}: ${status}`,
-        NOT_CLEARANCE,
-        ...this.lines,
-        ...describe("FINDING", this.findings),
-        ...describe("UNKNOWN", this.unknowns),
-      ],
-    };
-  }
-
-  /** A copy of what was collected, holding nothing the shapes do not name. */
+  /** A copy of what was collected, holding nothing the shapes do not name. Never throws. */
   report(command: string | null, environment: string | null, { shape = NO_DATA, forced }: ReportOptions = {}): Report {
-    // The parsed data is a copy made of the shape's own keys.
-    const data = shape.safeParse(this.data);
-    if (!data.success) {
-      for (const key of Object.keys(this.data)) delete this.data[key];
-      this.lines.length = 0;
-      this.say(WITHHELD);
-      this.unknown("report_withheld");
+    try {
+      const findings = sound(this.findings);
+      const unknowns = sound(this.unknowns);
+      const rowsSound = findings.length === this.findings.length && unknowns.length === this.unknowns.length;
+      if (rowsSound && HEADER.safeParse({ command, environment }).success) {
+        // The parsed data is a copy made of the shape's own keys.
+        const data = shape.safeParse(this.data);
+        // Lines and unchecked entries may be built from what was read, so they go when the data does.
+        const parts: Parts = data.success
+          ? {
+            command, environment, data: data.data, findings, unknowns, unchecked: [...this.unchecked],
+            lines: this.lines,
+          }
+          : {
+            command, environment, data: {}, findings, unknowns: [...unknowns, { code: "report_withheld" }],
+            unchecked: ["what was read"], lines: [WITHHELD],
+          };
+        const whole = REPORT.safeParse(build(parts, findings.length > 0, forced));
+        if (whole.success) return whole.data;
+      }
+    } catch {
+      // What was thrown is not repeated: its message can carry what was read.
     }
-    const whole = REPORT.safeParse(this.build(command, environment, data.success ? data.data : {}, forced));
-    return whole.success ? whole.data : this.bare();
+    return this.bare();
   }
 
-  /** What is left when the report as a whole is not in shape: the issues that are, and nothing else. */
+  /** What is left when the report as a whole is not in shape: the rows that are, and nothing else. */
   private bare(): Report {
-    const clean = new Collector();
-    const sound = (all: Issue[]) => all.filter((entry) => ISSUE.safeParse(entry).success);
-    clean.findings.push(...sound(this.findings));
-    clean.unknowns.push(...sound(this.unknowns));
-    clean.say(WITHHELD);
-    clean.unknown("report_withheld");
-    // A finding was made even if its row cannot be shown, so the status still says so.
-    return REPORT.parse(clean.build(null, null, {}, this.findings.length ? "finding" : undefined));
+    return REPORT.parse(build({
+      command: null, environment: null, data: {}, findings: sound(this.findings),
+      unknowns: [...sound(this.unknowns), { code: "report_withheld" }], unchecked: ["what was read"],
+      lines: [WITHHELD],
+    }, this.findings.length > 0));
   }
 }
