@@ -10,7 +10,7 @@ const storage = [
 ];
 const vercel = ["VERCEL_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_PRODUCTION_PROJECT_ID"];
 const settings = [
-  ...storage, ...vercel, "VERCEL_TEAM_ID", "EDGE_MANIFEST_SIGNING_KEY", "R2_BUCKET_EDGE", "R2_BUCKET_MEDIA",
+  ...storage, ...vercel, "VERCEL_TEAM_ID", "EDGE_PUBLIC_BASE_URL", "R2_BUCKET_EDGE", "R2_BUCKET_MEDIA",
   "PRODIGI_API_KEY", "DATABASE_URL", "DATABASE_DIRECT_URL", "PRINT_CALLBACK_TOKEN_SECRET", "PRINT_CALLBACK_BASE_URL",
 ];
 
@@ -112,6 +112,13 @@ try {
     case "preflight": preflight(); break;
     case "scan-providers": scan(env.SUITE === "all"); break;
     case "preflight-providers":
+      if (env.GITHUB_ACTIONS === "true" || env.R2_BUCKET_EDGE !== undefined || env.EDGE_PUBLIC_BASE_URL !== undefined) {
+        if (!env.R2_BUCKET_EDGE?.trim() || env.R2_BUCKET_EDGE === env.R2_BUCKET_WAL) reject("R2_BUCKET_EDGE");
+        const base = URL.canParse(env.EDGE_PUBLIC_BASE_URL) && new URL(env.EDGE_PUBLIC_BASE_URL);
+        if (!base || base.protocol !== "https:" || base.username || base.password || /[?#]/.test(env.EDGE_PUBLIC_BASE_URL)) {
+          reject("EDGE_PUBLIC_BASE_URL");
+        }
+      }
       for (const name of [...vercel, "VERCEL_TEAM_ID"]) if (!env[name]?.trim()) reject(name);
       if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PROJECT_ID)) reject("VERCEL_PROJECT_ID");
       if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PRODUCTION_PROJECT_ID)) reject("VERCEL_PRODUCTION_PROJECT_ID");

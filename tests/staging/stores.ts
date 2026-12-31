@@ -18,8 +18,8 @@ export type Fault = {
 export let failedResponse = "";
 export function resetResponse() { failedResponse = ""; }
 
-export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0 };
-export const removed = { logA: 0, witnessB: 0 };
+export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0, edge: 0 };
+export const removed = { logA: 0, witnessB: 0, edge: 0 };
 export const started = Date.now();
 const child = process.argv[2] === "writer";
 const env = process.env;
@@ -43,7 +43,7 @@ function config(drill = "") {
 
 // Count every actual attempt including retries. The child emits one byte
 // synchronously per fetch so even a deliberate process exit preserves counts.
-function transport(provider: Provider, fault?: Fault, cleanup = false) {
+function transport(provider: Provider | "edge", fault?: Fault, cleanup = false) {
   return {
     fetch: async (request: Request) => {
       const match = fault && !fault.fired && fault.provider === provider && fault.method === request.method &&
@@ -92,6 +92,24 @@ async function clean(provider: Provider) {
   const { r2, b2 } = config();
   const versions = provider === "witnessB";
   const client = new S3Client(versions ? b2 : r2, transport(provider, undefined, true));
+  await clearPrefix(provider, client);
+}
+
+export function edgeStore(prefix: string) {
+  assert.equal(prefix, env.RAPT_STORE_PREFIX + "providers/drill-10/");
+  assert.match(env.R2_BUCKET_EDGE!, /-staging-[0-9a-f]{6,}$/);
+  assert.notEqual(env.R2_BUCKET_EDGE, env.R2_BUCKET_WAL);
+  const { r2 } = readStorageConfig({ ...env, RAPT_STORE_PREFIX: prefix, R2_BUCKET_WAL: env.R2_BUCKET_EDGE });
+  const runtime = transport("edge");
+  return {
+    store: new R2ObjectStore(r2, runtime),
+    fetch: runtime.fetch,
+    clear: () => clearPrefix("edge", new S3Client(r2, transport("edge", undefined, true))),
+  };
+}
+
+async function clearPrefix(provider: Provider | "edge", client: S3Client) {
+  const versions = provider === "witnessB";
   let lastError: unknown;
   for (let pass = 0; pass < 3; pass++) {
     const objects = await client.list("", versions);
