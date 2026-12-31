@@ -23,9 +23,10 @@ The Lead's rule for this case:
 **The code cannot do all of this yet**
 ([superseding the receipt](#superseding-the-receipt)). Checked on 2026-12-31
 against `rapt-private` `main` `0355e40`, PR 9 `b829cdf` (deletion fence), PR 4
-`e4ea318` (database rules) and PR 5 `3eccc4e` (mailer). **On this page every PR
-number is a `rapt-private` pull request.** None of the three had merged when
-checked. The fence on `main` has only in-memory stores, and nothing calls it.
+`e4ea318` (database rules), PR 5 `3eccc4e` (mailer) and PR 14 `6cf395f`
+(corrected receipt email). **On this page every PR number is a `rapt-private`
+pull request.** None of the four had merged when checked. The fence on `main`
+has only in-memory stores, and nothing calls it.
 
 ## How you notice
 
@@ -144,12 +145,17 @@ the owner decides.
 
 - A `FINAL` email that is still queued may go out anyway: reopening a receipt
   cancels nothing.
-- There is no corrected receipt yet. The template cannot say which receipt it
-  corrects.
-- Its idempotency key is the receipt ID and the status. A second `FINAL` has the
-  same key as the first: PR 4's outbox refuses a second row with it, and PR 5's
-  mailer does not send a key twice. A second `PROVISIONAL` collides with an
-  earlier one in the same way. Do not invent a key to get around this.
+- On `main` there is no corrected receipt. The template cannot say which receipt
+  it corrects, and its idempotency key is only the receipt ID and the status. So
+  a second `FINAL` has the same key as the first: PR 4's outbox refuses a second
+  row with it, and PR 5's mailer does not send a key twice. Do not invent a key
+  to get around this.
+- PR 14 adds a corrected receipt with its own key (confirm after merge). It is
+  off: it renders only if the send config sets `allowCorrectedReceipts: true`,
+  and turning that on is the owner's decision. Nothing sends it yet.
+- With PR 14, every revision sent after a `FINAL` must carry `revision` and
+  `correctsRevision`. Without `correctsRevision` it goes out as an ordinary
+  receipt, even while corrections are off, or is refused for reusing a key.
 - PR 4's notes have the customer erased once the receipt email has ended. The
   database then refuses any email for them, so there may be no address.
 
@@ -167,6 +173,7 @@ the owner decides.
 - Counting a confirmation given before the copy was found, or marking a line
   `confirmed` or `not_applicable` without new proof.
 - Copying the found media anywhere.
+- Sending a revision that follows a `FINAL` one without `correctsRevision`.
 - Writing to the customer without the owner's decision.
 
 ## Confirm recovery
