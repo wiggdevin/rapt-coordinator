@@ -22,7 +22,7 @@ let cwd: string;
 let fake: FakeS3;
 let shell: FakeShell;
 const prefix = "drills/123-2/providers/";
-let fail: "abort" | "cleanup" | undefined;
+let fail: "storage" | "abort" | "cleanup" | undefined;
 const server = createServer(async (req, res) => {
   if (req.headers["x-fixture-host"]) return shell.handle(req, res);
   const witness = req.url!.startsWith("/history-staging-abcdef");
@@ -34,7 +34,8 @@ const server = createServer(async (req, res) => {
     method: req.method, headers: req.headers as Record<string, string>,
     body: req.method === "PUT" ? Buffer.concat(bytes) : undefined,
   });
-  const reject = (fail === "abort" && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
+  const reject = (fail === "storage" && req.method === "PUT" && /drill-01.*(forward\/log|restore)/.test(path)) ||
+    (fail === "abort" && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
     (fail === "cleanup" && req.method === "DELETE" && witness);
   const reply = reject ? new Response("", { status: 403 }) : await fake.fetch(request);
   res.writeHead(reply.status, Object.fromEntries(reply.headers));
@@ -90,7 +91,10 @@ function verifyCleanup() {
 }
 
 it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", async initial => {
-  if (initial === "a") shell.delay = 5; // Four 750 ms intervals.
+  if (initial === "a") {
+    shell.delay = 11;
+    shell.staleReads = 2;
+  }
   if (initial === "b") shell.target = shell.served = "b";
   const { stdout, stderr } = await run();
   expect(stderr).toBe("");
@@ -133,6 +137,24 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   expect(result.accepted).toEqual(proofs.map(proof => proof.drill));
   expect(result.issues).toHaveLength(10 - proofs.length);
   for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
+}, 30_000);
+
+it.each(["GET", "POST"])("rejects an unrelated 403 for %s", async method => {
+  shell.missingInvalidToken = method;
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(shell.refused).toContain(method);
+  expect(shell.served).toBe("a");
+  verifyCleanup();
+});
+
+it("restores a without storage when forward and restore writes fail", async () => {
+  fail = "storage";
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(shell.alias?.fromDeploymentId).toBe("dpl_b");
+  expect(shell.served).toBe("a");
+  expect(shell.target).toBe("a");
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+  verifyCleanup();
 }, 30_000);
 
 it("requires a refusal and never retries a denial probe on conflict", async () => {

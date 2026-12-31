@@ -10,6 +10,8 @@ export class FakeShell {
   conflicts = 0;
   refused: string[] = [];
   refusal = 403;
+  missingInvalidToken?: string;
+  staleReads = 0;
   alias: Record<string, unknown> | null = null;
 
   async handle(req: IncomingMessage, res: ServerResponse) {
@@ -19,6 +21,10 @@ export class FakeShell {
     if (url.pathname === "/version.json") {
       const host = req.headers["x-fixture-host"];
       if (host !== "fixture.vercel.app") return res.writeHead(302).end();
+      if (this.served === "b" && this.staleReads > 0) {
+        this.staleReads--;
+        return json({ drill: "shell", version: "a" });
+      }
       return json({ drill: "shell", version: this.served });
     }
     if (url.searchParams.get("teamId") !== "team_fixture") return json({}, 403);
@@ -29,7 +35,9 @@ export class FakeShell {
     }
     if (req.headers["x-denied"]) {
       this.refused.push(req.method!);
-      return json({}, req.method === "POST" ? this.refusal : 401);
+      const invalidToken = req.method === this.missingInvalidToken ? undefined : true;
+      return json({ error: { code: "forbidden", message: "Not authorized", invalidToken } },
+        req.method === "POST" ? this.refusal : 403);
     }
     if (url.pathname === "/v9/projects/prj_fixture/domains") {
       return json({ domains: [{ verified: false }, { name: "fixture.vercel.app", verified: true }] });
