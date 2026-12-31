@@ -16,6 +16,8 @@ package exports, HTTP endpoints, the private store and process signals.
    `client_order_id` per generation. Pin the artwork digest, SKU, recipient
    and vendor. Use `defaultProdigiSku()` to populate the required SKU. Call
    `router.route(job)` and `router.quote(job)` before payment.
+   Cache quotes by (SKU, country, copies) within each vendor account. At
+   1,500 orders/hour, uncached quotes alone exceed Prodigi's hourly quota.
 2. Persist a trigger in the same transaction as the order change using a
    durable outbox. Acknowledge only after enqueue succeeds or reports an
    existing job. Never put customer fields, credentials, media or callback
@@ -40,16 +42,25 @@ await queue.work(printHandler(router, store, queue));
 All methods return promises. Reads honor the supplied abort signal. Writes
 must be idempotent and preserve the vendor reference even after a worker
 loses its lease. Use the pinned vendor and generation for every operation.
+Let transient errors propagate without wrapping them. Reserve `PrintFailure`
+for permanent errors. Never reuse an (order ID, generation) pair within a
+Prodigi account because its idempotency keys have no expiry.
 
 | PrintStore method | Required result and behavior |
 | --- | --- |
 | clientOrderId(task, signal) | Return the generation's immutable client reference even during deletion. |
-| loadForSubmission(task, signal) | Return a PrintJob with short-lived access to the pinned bytes, or null for deleted, unpaid or stale orders. Verify the SHA-256 at the asset source. |
-| canSubmit(task, signal) | Return a fresh boolean payment and deletion fence. The adapter checks again after waiting for capacity and immediately before POST. |
-| order(task, signal) | Return StoredOrder or null. Read the historical binding without loading media. |
-| recordOrder(task, order) | Atomically persist vendor acceptance including ID, attention and shipments. Return StoredOrder. Always journal stale or deleting generations and return cleanup. Reject identity changes and state regressions without losing the original binding. |
+| loadForSubmission(task, signal) | Return a PrintJob with an artwork URL valid throughout vendor download retries, or null for deleted, unpaid or stale orders. Verify the SHA-256 at the asset source. |
+| canSubmit(task, signal) | Read payment and deletion with strong consistency, ordered against the deletion transaction. Never read from a lagging replica. The adapter checks again after waiting for capacity and immediately before POST. |
+| order(task, signal) | Return StoredOrder or null. Return the current disposition with the historical binding without loading media. |
+| recordOrder(task, order) | Atomically persist vendor acceptance including ID, warning, attention and shipments. Resolve only after durable commit. Return StoredOrder. Always journal stale or deleting generations and return cleanup. Reject identity changes. Treat a state regression as a no-op and return the current record without throwing. |
 | recordCancellation(task, result) | Persist confirmation or refusal. Mark confirmed cancellations terminal and escalate refusals. |
 | recordDeletion(task, record) | Persist the vendor, vendor order ID, recordedAt, ticketId, expectedCompletionDays, proofReference, status and nextAction when applicable. Escalate manual requests. |
+
+The [Prodigi download guidance](https://www.prodigi.com/print-api/docs/v4/)
+lists ten attempts without giving their intervals. Require at least **24 hours**
+of artwork access after submission as an operating assumption. Extend access
+through any hold or remaining retries and until download succeeds or the
+vendor reports a final failure. Deletion still revokes access immediately.
 
 `StoredOrder` contains `order: PrintOrderResult`, immutable `acceptedAt: Date`
 and `disposition: "active" | "cleanup"`. Preserve the first acceptance time
@@ -65,18 +76,21 @@ cancellation arrives. Never promise a recall without confirmation.
 and `type`. Highest priority first, the types are `print.cancel`,
 `print.vendor-deletion`, `print.submit`, `print.reconcile`.
 `QueuePort.enqueue(task)` and `schedule(task, date)` return false on a duplicate.
-`cancel(task)` returns true only for a never-started job. A false result is
+`cancel(task)` returns true only for a pending job without a prior attempt or redrive. A false result is
 not proof the vendor received nothing. Enqueue cleanup for uncertain orders.
-`stats()` reports disjoint pending (created), retrying (including deferred),
-active and dead counts, stuck active work and oldest ready age in seconds.
+`stats()` reports disjoint pending, retrying, active and redrivable dead
+counts, stuck active work and oldest ready age in seconds. Inspect
+`redriveConflicts` separately for failed redrives blocked by another job.
 `MemoryPrintQueue.runDue(handler, now)` runs one deterministic test pass.
 
 The handler receives the task, stable key, abort signal and attempt context.
-The latter supplies a replay flag and an HTTP admission hook. When no order
+The latter supplies `replay`, optional `redriven` and `reportWarning()`,
+and HTTP admission hook `beforeRequest()`. When no order
 is stored, retries and dead-letter redrives look up the client reference
 before any submit. Cleanup does the same. A not-yet-visible acceptance
 defers cleanup with increasing waits for up to eight hours, then escalates
-as `unresolved_acceptance`. Reconciliation stops on terminal results or
+as `unresolved_acceptance`. For a stored `on_hold` order, cancellation
+retries a 404 until 21 days from original acceptance. Reconciliation stops on terminal results or
 after 21 days with `reconcile_horizon_exceeded`.
 
 ## Delivery and operations
@@ -99,16 +113,19 @@ creation settings. Migrate existing queues before starting a new policy.
 The worker heartbeats every 15 seconds. The 30-second heartbeat timeout
 and job expiry are evaluated on supervisor passes.
 
-Timeouts, network failures, HTTP 429 and 5xx back off with jitter from
+Timeouts, network failures, HTTP 429, 409 InProgress and 5xx back off with jitter from
 two seconds up to one hour. Twenty retries give a minimum nominal
 36,494 seconds of delay. Non-JSON 500 gets only one retry. Other HTTP
-failures (including 409), invalid responses, unqualified routes and
+failures, invalid responses, unqualified routes and
 missing configuration go straight to dead letters. A terminal refusal
-from the private store completes quietly. Map transient store timeouts
-to `PrintHttpError(0)`. Never include raw diagnostics in error codes.
+from the private store completes quietly. Unexpected errors retry as
+`internal`. They alert on the first occurrence and on exhaustion. Stopping
+a worker or losing a lease causes recovery without a false alert. Never
+include raw diagnostics in error codes.
 Alert on `onError`, any dead or stuck jobs and sustained oldest-ready age.
 Inspect `print_dead.source_output` on the job table, reconcile the vendor
 state, then call `queue.redrive(task)` for one exact task after remediation.
+A redriven submit with attention refreshes and saves vendor state first.
 Pending and unresolved dead jobs have one year of retention. Do not purge
 one-shot deduplication records. The queue uses pg-boss 12.43.0 job columns
 for scoped cancellation, stats and deferral. Retest those before upgrading.
@@ -120,7 +137,12 @@ worker defaults to 700/hour and four concurrent jobs. Cardly uses a
 provisional 500/hour and two. Configure `limits[vendor]` with concurrency
 and requestsPerHour. Four calls at full concurrency must fit in half a
 lease. A shared Retry-After blocks subsequent calls for at most one hour.
-A cooldown defers jobs in Postgres. No slot is requested for local-only
+A cooldown delays queued vendor jobs before loading media. A racing claim,
+a long clock displacement or a pending acceptance is deferred atomically
+under the same singleton key with a fresh physical ID. The new row preserves
+the deadline and retry count. The first row retains the deduplication key.
+A first submission deferred before any request remains cancellable.
+No slot is requested for local-only
 work. Budget quotes and callback reads separately. Allow headroom for
 cancellation (actions, possible POST, confirmation and sometimes lookup).
 
@@ -152,9 +174,13 @@ to the legacy event field. The shipment list accepts HTTP and HTTPS.
 The [Prodigi v4 reference](https://www.prodigi.com/print-api/docs/v4/)
 documents indefinite account-scoped idempotency, a 90-second create
 timeout, edit-window holds, split shipments and action outcomes. Use the
-same key after uncertainty. Check existing orders before redriving a 409.
+same key after uncertainty. A 409 with outcome InProgress retries with
+that key. Investigate any other conflict before redriving.
 Disable the edit window. OnHold can return only an ID and be invisible
 to lookup until released. The worker journals the ID and alerts.
+A create reply or matching reference lookup with unreadable state preserves
+the vendor ID and flags attention. A retryable download warning sets
+`warning: "asset_download"`, alerts via `onError` and continues polling.
 A Complete order needs live shipped shipments. Detail errors require
 attention. Cancellation requires a matching GET showing Cancelled.
 
@@ -164,7 +190,7 @@ sandbox setting. Set `PRINT_ASSET_ALLOWED_HOSTS` to comma-separated exact
 HTTPS asset hosts. Empty configuration refuses submission. The default
 `PRODIGI_DEFAULT_SKU` is GLOBAL-GRE-MOH-7X5-BLA for blank envelopes.
 Only GB with GLOBAL-GRE-MOH-7X5-DIR qualifies for Prodigi direct mail.
-Only the US sales-tax warning is tolerated on quotes. Non-zero tax or
+Only the US sales-tax warning is tolerated on quotes. Non-zero tax, branding or
 inconsistent totals require a pricing decision.
 
 Configure `PRINT_CALLBACK_BASE_URL` with the full HTTPS POST endpoint and
@@ -202,7 +228,9 @@ cover POST /orders/quote, POST /orders/place and GET /orders/{id}.
 All three are unverified live. Inject the key, immutable pre-uploaded
 artworkId resolver, private vendorOrderId resolver and contracted USD
 pricing function. The resolvers accept an abort signal. The published
-order status is a free string. Qualify the explicit mapping, WARN handling,
+order status is a free string. Unknown states preserve the placed order ID
+and raise attention. Held timings flag `on_hold`. Test responses are refused
+unless the adapter explicitly sets `testMode: true`. Qualify the explicit mapping, WARN handling,
 rates, delivery and artwork before use. Missing local ID mappings cannot
 prove absence at Cardly. Preserve identical bodies and idempotency keys
 and reconcile uncertain orders manually before late redrive. Cancellation

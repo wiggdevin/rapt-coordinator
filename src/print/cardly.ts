@@ -6,6 +6,7 @@ import { parse, PrintFailure, requestJson, type PrintRequest, type Transport } f
 
 export interface CardlyConfig extends Transport {
   apiKey: string;
+  testMode?: boolean;
   artworkId(job: PrintJob, signal?: AbortSignal): Promise<string>;
   vendorOrderId(clientOrderId: string, signal?: AbortSignal): Promise<string | null>;
   price(creditCost: number): Pick<PrintQuote, "unitCostCents" | "shippingCostCents" | "estimatedDispatchDays">;
@@ -14,7 +15,7 @@ export interface CardlyConfig extends Transport {
 const order = z.object({
   id: z.string().min(1), status: z.string(),
   items: z.array(z.object({
-    timings: z.object({ shipped: z.string().nullish(), lodged: z.string().nullish() }).nullish(),
+    timings: z.object({ held: z.string().nullish(), shipped: z.string().nullish(), lodged: z.string().nullish() }).nullish(),
   })).optional(),
 });
 
@@ -29,9 +30,9 @@ function result(data: z.infer<typeof order>, clientOrderId: string, warned: bool
     case "new": case "paid":
       status = timing?.shipped ? "shipped" : timing?.lodged ? "in_production" : "accepted";
       break;
-    default: throw new PrintFailure("unknown_status");
+    default: return { vendor: "cardly", clientOrderId, vendorOrderId: data.id, status: "accepted", attention: "unknown_status" };
   }
-  return { vendor: "cardly", clientOrderId, vendorOrderId: data.id, status, attention: warned ? "vendor_issues" : undefined };
+  return { vendor: "cardly", clientOrderId, vendorOrderId: data.id, status, attention: timing?.held ? "on_hold" : warned ? "vendor_issues" : undefined };
 }
 
 /** UNVERIFIED against a live Cardly account. Requires explicit qualification. */
@@ -44,7 +45,11 @@ export class CardlyFulfillmentAdapter implements PrintFulfillmentAdapter {
     const response = await requestJson(this.config, "https://api.card.ly/v2/orders" + path, {
       "API-Key": this.config.apiKey, "Content-Type": "text/json", ...(key && { "Idempotency-Key": key }),
     }, body, context, !!key);
-    return parse(z.object({ state: z.object({ status: z.enum(["OK", "WARN"]) }), data: z.unknown() }), response);
+    const reply = parse(z.object({
+      state: z.object({ status: z.enum(["OK", "WARN"]) }), testMode: z.boolean().optional(), data: z.unknown(),
+    }), response);
+    if (reply.testMode && !this.config.testMode) throw new PrintFailure("configuration");
+    return reply;
   }
 
   private async line(job: PrintJob, signal?: AbortSignal) {

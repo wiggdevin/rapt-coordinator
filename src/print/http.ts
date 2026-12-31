@@ -8,7 +8,7 @@ export class PrintFailure extends Error {
 
 export class PrintHttpError extends Error {
   constructor(readonly status: number, readonly retryAfterMs?: number,
-    readonly nonJson = false, readonly missingEntity = false) {
+    readonly nonJson = false, readonly missingEntity = false, readonly inProgress = false) {
     super(status ? `Print provider HTTP ${status}` : "Print provider timeout or network failure");
   }
 }
@@ -16,11 +16,12 @@ export class PrintHttpError extends Error {
 export function failure(error: unknown, retryCount: number) {
   if (error instanceof PrintHttpError) {
     const { status, nonJson } = error;
-    const retry = status === 0 || status === 429 ||
+    const retry = status === 0 || status === 429 || (status === 409 && error.inProgress) ||
       (status >= 500 && status < 600 && !(status === 500 && nonJson && retryCount > 0));
     return { code: status ? `http_${status}` : "timeout", retry };
   }
-  return { code: error instanceof PrintFailure ? error.code : "validation", retry: false };
+  if (error instanceof PrintFailure) return { code: error.code, retry: false };
+  return { code: "internal", retry: true };
 }
 
 function retryDelay(value: string | null) {
@@ -55,6 +56,7 @@ async function readBody(response: Response): Promise<unknown> {
     bytes += chunk.value.length;
     if (bytes > MAX_BODY) {
       void reader.cancel().catch(() => {});
+      if (!response.ok) return undefined;
       throw new PrintFailure("response_too_large");
     }
     text += decoder.decode(chunk.value, { stream: true });
@@ -80,8 +82,10 @@ export async function requestJson(config: Transport, url: string, headers: Recor
     });
     const data = await readBody(response);
     if (!response.ok) {
-      const missing = !!data && typeof data === "object" && "outcome" in data && data.outcome === "EntityNotFound";
-      throw new PrintHttpError(response.status, retryDelay(response.headers.get("Retry-After")), data === undefined, missing);
+      const outcome = data && typeof data === "object" && "outcome" in data && typeof data.outcome === "string"
+        ? data.outcome.toLowerCase() : undefined;
+      throw new PrintHttpError(response.status, retryDelay(response.headers.get("Retry-After")), data === undefined,
+        outcome === "entitynotfound", outcome === "inprogress");
     }
     if (data === undefined) throw new PrintFailure("invalid_response");
     return data;

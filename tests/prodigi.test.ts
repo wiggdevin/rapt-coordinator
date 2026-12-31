@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
+import { failure, requestJson } from "../src/print/http.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProdigiFulfillmentAdapter, prodigiStatus, usdCents } from "../src/print/prodigi.js";
 import { job, json } from "./print/fixtures.js";
@@ -273,5 +274,138 @@ describe("Prodigi REST v4", () => {
       });
       await adapter.lookup("fixture", { signal: controller.signal });
     } finally { timeout.mockRestore(); }
+  });
+
+  it("retries only InProgress conflicts with the original key and treats oversized 503 as transient", async () => {
+    const { adapter, fetchImpl } = setup(), key = randomUUID();
+    for (const [response, retry] of [[json({ outcome: "InProgress" }, 409), true], [json({ outcome: "Conflict" }, 409), false],
+      [new Response("x".repeat(1048577), { status: 503 }), true]] as const) {
+      fetchImpl.mockResolvedValueOnce(response);
+      const result = await adapter.submit(job, key, ctx).catch(error => failure(error, 0));
+      expect.soft(result).toMatchObject({ retry, code: "http_" + response.status });
+      expect(JSON.parse(String(fetchImpl.mock.lastCall?.[1]?.body)).idempotencyKey).toBe(key);
+    }
+  });
+
+  it("retains identity on unreadable recovery and create states", async () => {
+    const { adapter, fetchImpl } = setup();
+    for (const patch of [{ status: { stage: "Unknown" } }, { issues: null }, { shipments: null },
+      { status: { ...order.status, details: null } }, { status: { ...order.status, details: { shipping: "New" } } }]) {
+      fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", orders: [{ ...order, ...patch }] }));
+      await expect.soft(adapter.lookup(job.client_order_id)).resolves.toMatchObject({ vendorOrderId: order.id, attention: "unknown_status" });
+    }
+    for (const reply of [{ order: { id: "fixture.id" } }, { order: { id: "fixture+id" } }, { order }, { outcome: "Created", issues: null, order },
+      { outcome: "Created", order: { ...order, merchantReference: null } }, { outcome: "Created", issues: [{}], order },
+      { outcome: "Created", order: { ...order, status: null } }]) {
+      fetchImpl.mockResolvedValueOnce(json(reply));
+      await expect.soft(adapter.submit(job, randomUUID(), ctx)).resolves.toMatchObject({ vendorOrderId: reply.order.id, attention: "unknown_status" });
+    }
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Created", order: { ...order, merchantReference: "other" } }));
+    await expect(adapter.submit(job, randomUUID(), ctx)).rejects.toThrow("order_mismatch");
+  });
+
+  it("sends the checked artwork URL and enforces each gift pairing", async () => {
+    const { adapter, fetchImpl } = setup();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Created", order }));
+    await adapter.submit({ ...job, artwork_url: "https://example.invalid\\@evil.example/a" }, randomUUID(), ctx);
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body)).items[0].assets[0].url).toBe("https://example.invalid/@evil.example/a");
+    const direct = { ...job, sku: "GLOBAL-GRE-MOH-7X5-DIR" };
+    for (const invalid of [direct, { ...direct, fulfillment_mode: "direct_gift_mail" as const,
+      recipient: { ...direct.recipient, country_code: "CA" } }])
+      await expect(adapter.submit(invalid, randomUUID(), ctx)).rejects.toThrow("validation");
+  });
+
+  it("detects independent issue sources on creates and polls", async () => {
+    const { adapter, fetchImpl } = setup();
+    const issues = [{ errorCode: "PaymentRequired" }];
+    for (const current of [{ ...order, issues }, { ...order, status: { ...order.status, issues } },
+      { ...order, status: { ...order.status, details: { shipping: "Error" } } }]) {
+      fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", order: current }));
+      expect((await adapter.lookupByVendorId(order.id, job.client_order_id))?.attention).toBe("vendor_issues");
+      fetchImpl.mockResolvedValueOnce(json({ outcome: "Created", order: current }));
+      expect((await adapter.submit(job, randomUUID(), ctx)).attention).toBe("vendor_issues");
+    }
+    for (const reply of [{ outcome: "CreatedWithIssues", order }, { outcome: "Created", issues, order }]) {
+      fetchImpl.mockResolvedValueOnce(json(reply));
+      expect((await adapter.submit(job, randomUUID(), ctx)).attention).toBe("vendor_issues");
+    }
+  });
+
+  it("rejects inconsistent item totals, branding and unexplained quote issues", async () => {
+    const { adapter, fetchImpl } = setup();
+    const summary = { items: money("6.75"), shipping: money("5") };
+    for (const [outcome, costSummary] of [["Created", { ...summary, items: money("9") }],
+      ["Created", { ...summary, branding: money("1") }], ["CreatedWithIssues", summary]]) {
+      fetchImpl.mockResolvedValueOnce(json({ outcome, quotes: [{ costSummary, items: [{ unitCost: money("2.25") }] }] }));
+      await expect.soft(adapter.quote({ ...job, copies: 3 })).rejects.toThrow("vendor_attention");
+    }
+  });
+
+  it("confirms cancellation with new details and propagates a lost unconfirmed reply", async () => {
+    const { adapter, fetchImpl } = setup();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+      .mockRejectedValueOnce(new Error()).mockResolvedValueOnce(json({ outcome: "Ok", order }));
+    await expect(adapter.cancel(order.id)).rejects.toMatchObject({ status: 0 });
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }))
+      .mockResolvedValueOnce(json({ outcome: "Ok", order: { ...order, status: { stage: "Cancelled", details: { shipping: "New" } } } }));
+    expect(await adapter.cancel(order.id)).toEqual({ cancelled: true });
+  });
+
+  it("rejects invalid JSON directly and handles mixed-case missing entities", async () => {
+    await expect(requestJson({ fetchImpl: async () => new Response("<html>") }, "https://example.invalid", {})).rejects.toThrow("invalid_response");
+    const { adapter, fetchImpl } = setup();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "entityNotFound" }, 404));
+    expect(await adapter.lookupByVendorId(order.id, job.client_order_id)).toBeNull();
+  });
+
+  it("filters cancelled shipments and tracking userinfo and checks nonterminal shipment enums", async () => {
+    const { adapter, fetchImpl } = setup();
+    const read = () => adapter.lookupByVendorId(order.id, job.client_order_id);
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", order: { ...order, shipments: [
+      { status: "Processing", cancelled: true }, { status: "Shipped", tracking: { url: "https://example@tracking.invalid" } },
+    ] } })).mockResolvedValueOnce(json({ outcome: "Ok", order: { ...order, shipments: [{ status: "New" }] } }));
+    const result = await read();
+    expect(result?.shipments).toHaveLength(1);
+    expect(result?.shipments?.[0]?.trackingUrl).toBeUndefined();
+    await expect(read()).rejects.toThrow("invalid_response");
+  });
+
+  it("binds vendor in token, requires HTTPS and callback gate, sanitizes missing dates", async () => {
+    const webhookSecret = randomUUID(), fetchImpl = vi.fn<typeof fetch>();
+    const config = { apiKey: randomUUID(), webhookSecret, fetchImpl, callbackBinding: async () => ({ generation: 1, vendorOrderId: order.id }) };
+    const callbackToken = createHmac("sha256", webhookSecret).update(JSON.stringify(["prodigi", order.merchantReference, 1])).digest("hex");
+    const raw = JSON.stringify({ data: { order } });
+    await expect(new ProdigiFulfillmentAdapter({ ...config, callbackBaseUrl: "http://example.invalid" })
+      .submit(job, randomUUID(), ctx)).rejects.toThrow("configuration");
+    await expect(new ProdigiFulfillmentAdapter(config).verifyWebhook(raw, callbackToken)).rejects.toThrow("callback_throttled");
+    expect(fetchImpl).not.toHaveBeenCalled();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", order: { ...order, lastUpdated: null } }));
+    await expect(new ProdigiFulfillmentAdapter({ ...config, claimCallback: async () => true })
+      .verifyWebhook(raw, callbackToken)).rejects.toThrow("invalid_response");
+  });
+
+  it("validates ticket metadata and prevents a dispatcher overriding outstanding", async () => {
+    for (const [ticketId, expectedCompletionDays] of [["", 2], ["fixture", 0], ["fixture", 1.5], ["fixture", 2]] as const) {
+      const adapter = new ProdigiFulfillmentAdapter({ deletionDispatcher: { dispatchDeletionTicket: async () => ({
+        ticketId, expectedCompletionDays, status: "confirmed", vendorOrderId: "other",
+      }) } });
+      const request = adapter.requestDeletion(order.id);
+      if (ticketId && expectedCompletionDays === 2) await expect(request).resolves.toMatchObject({ status: "outstanding", vendorOrderId: order.id });
+      else await expect(request).rejects.toThrow("invalid_response");
+    }
+  });
+
+  it("validates ISO assignments, ZIP and control characters before trimming and omits blank email", async () => {
+    const { adapter, fetchImpl } = setup();
+    for (const patch of [{ postal_code: "ABC" }, { postal_code: "9021" }, { country_code: "UK" }, { country_code: "SU" },
+      { name: "\nfixture" }, { city: "fi\u202exture" }, { state: "\u0085CA" }]) {
+      await expect.soft(adapter.quote({ ...job, recipient: { ...job.recipient, ...patch } })).rejects.toThrow("validation");
+    }
+    expect.soft(fetchImpl).not.toHaveBeenCalled();
+    for (const patch of [{ postal_code: "00000-0000" }, { country_code: "GB", email: "" }]) {
+      fetchImpl.mockResolvedValueOnce(json({ outcome: "Created", order }));
+      await adapter.submit({ ...job, recipient: { ...job.recipient, ...patch } }, randomUUID(), ctx);
+      expect(JSON.parse(String(fetchImpl.mock.lastCall?.[1]?.body)).recipient.email).toBeUndefined();
+    }
   });
 });

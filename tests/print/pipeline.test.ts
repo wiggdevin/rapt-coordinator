@@ -12,11 +12,11 @@ const task: PrintTask = { type: "print.submit", generation: 1, orderId: "ref", v
 const order: PrintOrderResult = {
   vendor: "prodigi", vendorOrderId: "sample", clientOrderId: job.client_order_id, status: "accepted",
 };
-function setup() {
+function setup(testMode = false) {
   const fetchImpl = vi.fn<typeof fetch>();
   const primary = new ProdigiFulfillmentAdapter({ apiKey: randomUUID(), fetchImpl });
   const fallback = new CardlyFulfillmentAdapter({
-    apiKey: randomUUID(), fetchImpl, artworkId: async () => "sample-art", vendorOrderId: async () => "sample",
+    apiKey: randomUUID(), testMode, fetchImpl, artworkId: async () => "sample-art", vendorOrderId: async () => "sample",
     price: credits => ({ unitCostCents: credits * 100, shippingCostCents: 0, estimatedDispatchDays: 2 }),
   });
   const router = new PrintRouter(primary, fallback, "cardly");
@@ -38,9 +38,11 @@ describe("US direct gift mail", () => {
     expect(router.route(gift)).toBe("cardly");
     expect(router.route({ ...gift, sku: "GLOBAL-GRE-MOH-7X5-DIR", recipient: { ...gift.recipient, country_code: "GB" } })).toBe("prodigi");
     const disabled = new PrintRouter(primary, fallback, "");
-    expect(() => disabled.route(gift)).toThrow(/disabled/);
+    expect(() => disabled.route(gift)).toThrow(/configuration/);
+    expect(() => new PrintRouter(primary).adapter("cardly")).toThrow(/configuration/);
+    expect(() => router.route({ ...job, sku: "GLOBAL-GRE-MOH-7X5-DIR" })).toThrow(/validation/);
     expect(disabled.adapter("cardly")).toBe(fallback);
-    expect(() => new PrintRouter(primary, undefined, "cardly").route(gift)).toThrow(/disabled/);
+    expect(() => new PrintRouter(primary, undefined, "cardly").route(gift)).toThrow(/configuration/);
   });
 
   it("maps quote credits, submits a pre-uploaded artwork and polls the saved order", async () => {
@@ -169,14 +171,19 @@ describe("generation-fenced print worker", () => {
     expect(attempt.beforeRequest).not.toHaveBeenCalled();
     vi.stubEnv("PRINT_ASSET_ALLOWED_HOSTS", "example.invalid");
     try {
-      vi.spyOn(store, "canSubmit").mockResolvedValue(false);
+      const gate = vi.spyOn(store, "canSubmit").mockResolvedValueOnce(true).mockResolvedValueOnce(false);
       await run(task, printKey(task), controller.signal, attempt);
+      expect(gate).toHaveBeenCalledTimes(2);
+      expect(attempt.beforeRequest).toHaveBeenCalledOnce();
+      expect(fetchImpl).not.toHaveBeenCalled();
+      let seenSignal: AbortSignal | undefined;
       vi.spyOn(store, "loadForSubmission").mockImplementationOnce(async (_, signal) => {
-        expect(signal).toBe(controller.signal);
+        seenSignal = signal;
         controller.abort();
         return job;
       });
-      await expect(run(task, printKey(task), controller.signal, attempt)).rejects.toThrow();
+      await expect(run(task, printKey(task), controller.signal, attempt)).rejects.toThrow(/abort/i);
+      expect(seenSignal).toBe(controller.signal);
       expect(fetchImpl).not.toHaveBeenCalled();
     } finally { vi.unstubAllEnvs(); }
   });
@@ -210,16 +217,41 @@ describe("generation-fenced print worker", () => {
     } finally { vi.useRealTimers(); }
   });
 
-  it("accepts Cardly WARN with an order, rejects unknown states and respects abort after artwork lookup", async () => {
+  it("accepts Cardly WARN with an order, preserves unknown states and respects abort after artwork lookup", async () => {
     const { fallback, fetchImpl } = setup();
     const reply = (status: string) => json({ state: { status: "WARN" }, data: { order: { status, id: "sample" } } });
     fetchImpl.mockResolvedValueOnce(reply("paid")).mockResolvedValueOnce(reply("held"));
     expect(await fallback.submit(gift, printKey(task))).toMatchObject({ vendorOrderId: "sample", attention: "vendor_issues" });
-    await expect(fallback.submit(gift, printKey(task))).rejects.toThrow("unknown_status");
+    expect(await fallback.submit(gift, printKey(task))).toMatchObject({ vendorOrderId: "sample", attention: "unknown_status" });
     const controller = new AbortController();
     const waiting = fallback.submit(gift, printKey(task), { signal: controller.signal });
     controller.abort();
     await expect(waiting).rejects.toThrow();
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects Cardly test orders unless explicitly testing and flags held timings", async () => {
+    for (const testMode of [true, false]) {
+      const { fallback, fetchImpl } = setup(testMode);
+      fetchImpl.mockResolvedValueOnce(json({ state: { status: "OK" }, testMode: true,
+        data: { order: { id: "sample", status: "paid", items: [{ timings: { held: "fixture" } }] } } }));
+      const placed = fallback.submit(gift, printKey(task));
+      if (testMode) await expect.soft(placed).resolves.toMatchObject({ attention: "on_hold" });
+      else await expect(placed).rejects.toThrow("configuration");
+    }
+  });
+
+  it("retries an on-hold 404 only until the original acceptance horizon", async () => {
+    const { store, queue, router, fetchImpl } = setup();
+    const saved = await store.recordOrder(task, { ...order, attention: "on_hold" });
+    const run = () => printHandler(router, store, queue)({ ...task, type: "print.cancel" }, printKey(task),
+      new AbortController().signal, { replay: false, beforeRequest: vi.fn() });
+    fetchImpl.mockImplementation(async () => json({ outcome: "EntityNotFound" }, 404));
+    await expect(run()).rejects.toMatchObject({ deadline: saved.acceptedAt.getTime() + 21 * 86400000 });
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }));
+    await expect(run()).rejects.toMatchObject({ deadline: saved.acceptedAt.getTime() + 21 * 86400000 });
+    saved.acceptedAt = new Date(Date.now() - 22 * 86400000);
+    await expect(run()).rejects.toThrow("reconcile_horizon_exceeded");
+    expect(store.recordCancellation).not.toHaveBeenCalled();
   });
 });

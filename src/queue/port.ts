@@ -16,6 +16,7 @@ export interface QueueStats {
   active: number;
   retrying: number;
   dead: number;
+  redriveConflicts: number;
   stuck: number;
   oldestPendingSeconds: number;
 }
@@ -31,6 +32,8 @@ export interface QueuePort {
 
 export interface PrintAttempt {
   replay: boolean;
+  redriven?: boolean;
+  reportWarning?(): void;
   beforeRequest(): Promise<void>;
 }
 

@@ -2,7 +2,7 @@ import type { PrintJob } from "../contract/jan-v1-contract.js";
 import type { PrintHandler, PrintTask, QueuePort, Vendor } from "../queue/port.js";
 import type { PrintCancelResult, PrintFulfillmentAdapter, PrintOrderResult, PrintVendorDeletionResult } from "./adapter.js";
 
-import { PrintFailure, SubmissionRefused } from "./http.js";
+import { PrintFailure, PrintHttpError, SubmissionRefused } from "./http.js";
 import { prepareProdigi } from "./prodigi.js";
 
 export class PrintRouter {
@@ -12,7 +12,7 @@ export class PrintRouter {
     private readonly enabled = process.env.PRINT_FALLBACK_VENDOR,
   ) {
     if (primary.vendor !== "prodigi" || (fallback && fallback.vendor !== "cardly"))
-      throw new Error("Invalid print adapters");
+      throw new PrintFailure("configuration");
   }
 
   route(job: PrintJob): Vendor {
@@ -20,14 +20,14 @@ export class PrintRouter {
       prepareProdigi(job);
       return "prodigi";
     }
-    if (this.enabled !== "cardly" || !this.fallback) throw new Error("US direct gift mail disabled");
+    if (this.enabled !== "cardly" || !this.fallback) throw new PrintFailure("configuration");
     return "cardly";
   }
 
   /** Existing orders stay pinned, even after disabling new fallback submissions. */
   adapter(vendor: Vendor) {
     if (vendor === "prodigi") return this.primary;
-    if (!this.fallback) throw new Error("Missing fallback adapter");
+    if (!this.fallback) throw new PrintFailure("configuration");
     return this.fallback;
   }
 
@@ -73,7 +73,9 @@ function nextPoll(saved: StoredOrder, now: number) {
   return new Date(Math.min(start + HORIZON, now + interval));
 }
 
-export class AcceptancePending extends Error {}
+export class AcceptancePending extends Error {
+  constructor(readonly deadline?: number) { super("unresolved_acceptance"); }
+}
 
 export function printHandler(router: PrintRouter, store: PrintStore, queue: QueuePort): PrintHandler {
   return async (task, key, signal, attempt) => {
@@ -82,6 +84,16 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
     let saved = await store.order(task, signal);
     signal.throwIfAborted();
     if (saved && saved.order.vendor !== task.vendor) throw new PrintFailure("order_mismatch");
+    const refresh = async ({ vendorOrderId: id, clientOrderId }: PrintOrderResult) => {
+      const current = adapter.lookupByVendorId
+        ? await adapter.lookupByVendorId(id, clientOrderId, context) : await adapter.lookup(clientOrderId, context);
+      if (!current || current.vendorOrderId !== id) throw new PrintFailure("order_mismatch");
+      return store.recordOrder(task, current);
+    };
+    const checkAttention = (order: PrintOrderResult) => {
+      if (order.warning) attempt.reportWarning?.();
+      if (order.attention) throw new PrintFailure("vendor_attention");
+    };
     const cleanup = async () => {
       await Promise.all((["print.cancel", "print.vendor-deletion"] as const)
         .filter(type => type !== task.type).map(type => queue.enqueue({ ...task, type })));
@@ -115,9 +127,13 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
         saved = await store.recordOrder(task, order);
       }
       if (saved.disposition === "cleanup") return cleanup();
+      if (attempt.redriven && saved.order.attention) {
+        saved = await refresh(saved.order);
+        if (saved.disposition === "cleanup") return cleanup();
+      }
       if (pending(saved.order))
         await queue.schedule({ ...task, type: "print.reconcile" }, nextPoll(saved, Date.now()));
-      if (saved.order.attention) throw new PrintFailure("vendor_attention");
+      checkAttention(saved.order);
       return;
     }
     // Cleanup may run while the create request is still in flight.
@@ -127,23 +143,30 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
       if (task.type === "print.reconcile") return;
     }
     const { order } = saved;
-    const { vendorOrderId: id, clientOrderId } = order;
+    const { vendorOrderId: id } = order;
     switch (task.type) {
       case "print.reconcile": {
         if (!pending(order)) return;
         nextPoll(saved, Date.now());
-        const current = adapter.lookupByVendorId
-          ? await adapter.lookupByVendorId(id, clientOrderId, context) : await adapter.lookup(clientOrderId, context);
-        if (!current || current.vendorOrderId !== id) throw new PrintFailure("order_mismatch");
-        const updated = await store.recordOrder(task, current);
+        const updated = await refresh(order);
         if (updated.disposition === "cleanup") return cleanup();
-        if (current.attention) throw new PrintFailure("vendor_attention");
+        checkAttention(updated.order);
         if (pending(updated.order)) return nextPoll(updated, Date.now());
         return;
       }
-      case "print.cancel":
-        await store.recordCancellation(task, order.status === "cancelled" ? { cancelled: true } : await adapter.cancel(id, context));
+      case "print.cancel": {
+        let result: PrintCancelResult;
+        try {
+          result = order.status === "cancelled" ? { cancelled: true } : await adapter.cancel(id, context);
+        } catch (error) {
+          if (!(error instanceof PrintHttpError && error.status === 404 && order.attention === "on_hold")) throw error;
+          const deadline = saved.acceptedAt.getTime() + HORIZON;
+          if (!(Date.now() < deadline)) throw new PrintFailure("reconcile_horizon_exceeded");
+          throw new AcceptancePending(deadline);
+        }
+        await store.recordCancellation(task, result);
         return;
+      }
       case "print.vendor-deletion": {
         const deletion = await adapter.requestDeletion(id);
         if (deletion.vendorOrderId !== id || deletion.vendor !== task.vendor ||

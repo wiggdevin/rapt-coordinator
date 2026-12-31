@@ -11,6 +11,11 @@ const YEAR = 365 * 86400;
 class Cooldown extends Error {
   constructor(readonly delay: number) { super("cooldown"); }
 }
+function progress(job: JobWithMetadata<PrintTask>) {
+  const output = job.output as { deferrals?: number; internalAlerted?: boolean } | null;
+  return { deferrals: output?.deferrals ?? 0, internalAlerted: output?.internalAlerted === true };
+}
+
 type Limit = { concurrency: number; requestsPerHour: number };
 export interface PrintQueueOptions {
   schema?: string;
@@ -39,7 +44,7 @@ export class PostgresPrintQueue implements QueuePort {
     if (!url || !["postgres:", "postgresql:"].includes(url.protocol) ||
         (!direct && process.env.NODE_ENV === "production") || url.port === "6543" ||
         url.searchParams.get("port") === "6543" || /^(true|1)$/i.test(url.searchParams.get("pgbouncer") ?? "") ||
-        url.searchParams.get("pool_mode") === "transaction")
+        /^transaction$/i.test(url.searchParams.get("pool_mode") ?? ""))
       throw new Error("Direct Postgres connection required");
     this.schema = options.schema ?? "print_queue";
     if (!/^[a-z][a-z0-9_]{0,39}$/.test(this.schema)) throw new Error("Invalid queue schema");
@@ -52,11 +57,14 @@ export class PostgresPrintQueue implements QueuePort {
         throw new Error("Invalid vendor limits");
     }
     const expiry = options.expireSeconds ?? 300;
+    const timeout = options.stopTimeoutMs ?? 30000;
+    if (!Number.isSafeInteger(expiry) || expiry < 1 || !Number.isSafeInteger(timeout) || timeout < 1000)
+      throw new Error("Invalid print worker options");
     // The longest path is lookup + actions + cancel + confirmation.
     if (Object.values(this.limits).some(l => 4 * l.concurrency * 3600 / l.requestsPerHour >= expiry / 2))
       throw new Error("Vendor limits incompatible with job expiry");
     const { max = 10, schedule = false, reindex = false, superviseIntervalSeconds, monitorIntervalSeconds } = options;
-    if (!Number.isSafeInteger(max) || max < 1 || !Number.isFinite(options.stopTimeoutMs ?? 30000))
+    if (!Number.isSafeInteger(max) || max < 1)
       throw new Error("Invalid print worker options");
     try {
       this.boss = new PgBoss({ connectionString, schema: this.schema, max, schedule, reindex,
@@ -132,7 +140,8 @@ export class PostgresPrintQueue implements QueuePort {
   async cancel(task: PrintTask) {
     return this.transaction(async db => {
       const { rows } = await db.executeSql(`SELECT id FROM ${this.schema}.job
-        WHERE name=$1 AND singleton_key=$2 AND state='created' AND started_on IS NULL AND source_root_id IS NULL FOR UPDATE`, [WORK, printKey(task)]);
+        WHERE name=$1 AND singleton_key=$2 AND state='created' AND started_on IS NULL
+          AND retry_count=0 AND source_root_id IS NULL FOR UPDATE`, [WORK, printKey(task)]);
       return rows.length > 0 && (await this.boss.cancel(WORK, rows[0].id, { db })).affected === 1;
     });
   }
@@ -142,13 +151,15 @@ export class PostgresPrintQueue implements QueuePort {
       SELECT count(*) FILTER (WHERE name=$1 AND state='created')::int pending,
         count(*) FILTER (WHERE name=$1 AND state='active')::int active,
         count(*) FILTER (WHERE name=$1 AND state='retry')::int retrying,
-        count(*) FILTER (WHERE name=$2)::int dead,
+        count(*) FILTER (WHERE name=$2 AND state<'active' AND source_name=$1)::int dead,
+        count(*) FILTER (WHERE name=$2 AND state='failed' AND output->>'reason'='redrive_conflict')::int "redriveConflicts",
         count(*) FILTER (WHERE name=$1 AND state='active' AND
           (started_on + expire_seconds * interval '1 second' < now()
            OR heartbeat_on + heartbeat_seconds * interval '1 second' < now()))::int stuck,
         greatest(0, extract(epoch FROM now() - min(start_after)
           FILTER (WHERE name=$1 AND state<'active')))::int "oldestPendingSeconds"
-      FROM ${this.schema}.job WHERE name=$2 OR (name=$1 AND state<='active')`, [WORK, DEAD]);
+      FROM ${this.schema}.job WHERE name IN ($1,$2)
+        AND state IN ('created','retry','active','failed')`, [WORK, DEAD]);
     return rows[0];
   }
 
@@ -156,6 +167,8 @@ export class PostgresPrintQueue implements QueuePort {
   async claimCallback(vendorOrderId: string): Promise<boolean> {
     const digest = createHash("sha256").update(vendorOrderId).digest("hex");
     const result = await this.boss.getDb().executeSql(`
+      WITH prune AS (DELETE FROM ${this.schema}.vendor_rate
+        WHERE vendor LIKE 'callback-%' AND vendor<>$1 AND available_at <= now())
       INSERT INTO ${this.schema}.vendor_rate AS r (vendor, available_at)
       VALUES ($1, clock_timestamp() + interval '30 seconds')
       ON CONFLICT (vendor) DO UPDATE SET available_at=excluded.available_at
@@ -168,55 +181,90 @@ export class PostgresPrintQueue implements QueuePort {
     return this.boss.redrive(DEAD, { sourceName: WORK, data: task, limit: 1 });
   }
 
+  private async checkBlock(vendor: Vendor) {
+    const { rows } = await this.boss.getDb().executeSql(`SELECT
+      extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked
+      FROM ${this.schema}.vendor_rate WHERE vendor=$1`, [vendor]);
+    const blocked = Number(rows[0]?.blocked ?? 0);
+    if (blocked > 0) throw new Cooldown(Math.ceil(blocked));
+  }
+
   // Only reserve at the HTTP boundary. Recheck a shared cooldown after sleeping
   // so a concurrent 429 also stops requests already waiting for a slot.
-  private async throttle({ data, signal }: JobWithMetadata<PrintTask>) {
+  private async throttle({ data, signal, expireInSeconds }: JobWithMetadata<PrintTask>) {
     const waitSignal = AbortSignal.any([signal, this.stopping.signal]);
     waitSignal.throwIfAborted();
+    const maxWait = expireInSeconds * 1000 / 8;
     const interval = 3600000 / this.limits[data.vendor].requestsPerHour;
     const db = this.boss.getDb();
     const { rows } = await db.executeSql(`
       INSERT INTO ${this.schema}.vendor_rate AS r (vendor, available_at)
       VALUES ($1, clock_timestamp() + $2 * interval '1 ms')
       ON CONFLICT (vendor) DO UPDATE SET available_at = CASE
-        WHEN r.blocked_until > clock_timestamp() THEN r.available_at
+        WHEN r.blocked_until > clock_timestamp()
+          OR r.available_at > clock_timestamp() + ($3::double precision - $2) * interval '1 ms' THEN r.available_at
         ELSE greatest(r.available_at, clock_timestamp()) + $2 * interval '1 ms' END
       RETURNING extract(epoch FROM available_at - clock_timestamp()) * 1000 - $2 AS wait,
-        extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked`,
-      [data.vendor, interval]);
-    if (rows[0].blocked > 0) throw new Cooldown(Math.ceil(rows[0].blocked));
+        extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked,
+        extract(epoch FROM available_at - clock_timestamp()) * 1000 AS available`,
+      [data.vendor, interval, maxWait]);
+    const blocked = Number(rows[0].blocked);
+    if (blocked > 0) throw new Cooldown(Math.ceil(blocked));
+    if (Number(rows[0].available) > maxWait)
+      throw new Cooldown(Math.min(3600000, Math.ceil(Number(rows[0].available))));
     const delay = Math.ceil(Number(rows[0].wait));
     if (delay > 0) {
       await sleep(delay, undefined, { signal: waitSignal });
-      const result = await db.executeSql(`SELECT extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked
-        FROM ${this.schema}.vendor_rate WHERE vendor=$1`, [data.vendor]);
-      if (result.rows[0].blocked > 0) throw new Cooldown(Math.ceil(result.rows[0].blocked));
+      await this.checkBlock(data.vendor);
     }
     waitSignal.throwIfAborted();
   }
 
   private async block(vendor: Vendor, delay: number) {
-    await this.boss.getDb().executeSql(`INSERT INTO ${this.schema}.vendor_rate AS r (vendor, available_at, blocked_until)
+    await this.boss.getDb().executeSql(`WITH cooldown AS (
+      INSERT INTO ${this.schema}.vendor_rate AS r (vendor, available_at, blocked_until)
       VALUES ($1, clock_timestamp(), clock_timestamp() + $2 * interval '1 ms')
-      ON CONFLICT (vendor) DO UPDATE SET blocked_until=greatest(r.blocked_until, excluded.blocked_until)`,
-      [vendor, Math.min(3600000, delay)]);
+      ON CONFLICT (vendor) DO UPDATE SET blocked_until=greatest(r.blocked_until, excluded.blocked_until)
+      RETURNING blocked_until)
+      UPDATE ${this.schema}.job SET start_after=cooldown.blocked_until FROM cooldown
+      WHERE name=$3 AND group_id=$1 AND state<'active' AND start_after<cooldown.blocked_until`,
+      [vendor, Math.min(3600000, delay), WORK]);
   }
 
-  // A blocked job has not failed. Release this claim without spending retry
-  // budget. Keep started_on so pg-boss fences the old attempt on the next fetch.
-  private async defer(job: JobWithMetadata<PrintTask>, delay: number) {
-    await this.boss.getDb().executeSql(`UPDATE ${this.schema}.job
-      SET state='retry', start_after=clock_timestamp() + $4 * interval '1 ms',
-          retry_limit=retry_limit+1
-      WHERE name=$1 AND id=$2 AND state='active' AND retry_count=$3`,
-      [WORK, job.id, job.retryCount, delay]);
+  // Use a new physical id so a late acknowledgement for the old claim cannot
+  // complete the next one. The first row remains the one-shot tombstone.
+  private async defer(job: JobWithMetadata<PrintTask>, delay: number, pending = false) {
+    await this.transaction(async db => {
+      const result = await this.boss.complete(WORK, job, null, { db });
+      if (!result.affected) return;
+      const { data, retryCount, sourceRootId, createdOn } = job;
+      const id = await this.boss.send(WORK, data, {
+        db, priority: priority[data.type], singletonKey: printKey(data),
+        group: { id: data.vendor, tier: data.vendor },
+      });
+      if (!id) throw new Error("Deferral conflict");
+      const { deferrals, internalAlerted } = progress(job);
+      const state = pending || retryCount || this.stopping.signal.aborted ? "retry" : "created";
+      await db.executeSql(`UPDATE ${this.schema}.job SET state=$3, created_on=$4, retry_count=$5,
+        source_root_id=$6, start_after=clock_timestamp()+$7*interval '1 ms',
+        output=$8::jsonb WHERE name=$1 AND id=$2`,
+        [WORK, id, state, createdOn, retryCount, sourceRootId, delay,
+          JSON.stringify({ internalAlerted, deferrals: deferrals + 1 })]);
+    });
+  }
+
+  private report(code: string) {
+    try { this.options.onError?.(new Error(code)); } catch { /* Reporting cannot undo settlement. */ }
   }
 
   private async process(job: JobWithMetadata<PrintTask>, handle: PrintHandler): Promise<JobResult> {
     const { id } = job;
     try {
+      // Also cover new arrivals and claims racing the bulk hold in block().
+      await this.checkBlock(job.data.vendor);
       const next = await handle(job.data, printKey(job.data), job.signal, {
-        replay: job.retryCount > 0 || !!job.sourceRootId, beforeRequest: () => this.throttle(job),
+        replay: job.retryCount > 0 || !!job.sourceRootId, redriven: !!job.sourceRootId,
+        beforeRequest: () => this.throttle(job), reportWarning: () => this.report("vendor_attention"),
       });
       if (next) {
         if (job.data.type !== "print.reconcile") throw new Error("Only polls can repeat");
@@ -227,7 +275,9 @@ export class PostgresPrintQueue implements QueuePort {
       }
       return { id, status: "completed" };
     } catch (error) {
-      if (error instanceof Cooldown || this.stopping.signal.aborted && !job.signal.aborted && error instanceof Error && error.name === "AbortError") {
+      // pg-boss already owns recovery when it aborts an expired or stopped lease.
+      if (job.signal.aborted) return { id, status: "failed" };
+      if (error instanceof Cooldown || this.stopping.signal.aborted && error instanceof Error && error.name === "AbortError") {
         await this.defer(job, error instanceof Cooldown ? error.delay : 0);
         return { id, status: "completed" };
       }
@@ -235,17 +285,19 @@ export class PostgresPrintQueue implements QueuePort {
         await this.block(job.data.vendor, error.retryAfterMs ?? 60000);
       // A cleanup task may beat the in-flight create. Await the binding
       // without consuming the vendor error budget or declaring false success.
-      if (error instanceof AcceptancePending && Date.now() - job.createdOn.getTime() < 8 * 3600000) {
-        await this.defer(job, Math.min(300000, 2000 * 2 ** Math.min(8, job.retryCount)));
+      const deadline = error instanceof AcceptancePending && error.deadline !== undefined
+        ? error.deadline : job.createdOn.getTime() + 8 * 3600000;
+      if (error instanceof AcceptancePending && Date.now() < deadline) {
+        await this.defer(job, Math.min(deadline - Date.now(), 300000, 2000 * 2 ** Math.min(8, progress(job).deferrals)), true);
         return { id, status: "completed" };
       }
       const { code, retry } = error instanceof AcceptancePending
         ? { code: "unresolved_acceptance", retry: false } : failure(error, job.retryCount);
       const terminal = !retry || job.retryCount >= job.retryLimit;
-      if (terminal) {
-        try { this.options.onError?.(new Error(code)); } catch { /* Reporting cannot undo settlement. */ }
-      }
-      return { id, status: terminal ? "deadletter" : "failed", output: { code } };
+      const { internalAlerted: alerted } = progress(job);
+      if (terminal || (code === "internal" && !alerted)) this.report(code);
+      const output = { code, ...(!terminal && (alerted || code === "internal") && { internalAlerted: true }) };
+      return { id, status: terminal ? "deadletter" : "failed", output };
     }
   }
 

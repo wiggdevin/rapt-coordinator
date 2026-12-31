@@ -29,7 +29,7 @@ export class MemoryPrintQueue implements QueuePort {
     const now = Date.now();
     const retrying = [...this.pending.keys()].filter(k => this.started.has(k)).length;
     const oldest = Math.min(now, ...Array.from(this.pending.values(), j => j.at));
-    return { pending: this.pending.size - retrying, active: this.active.size, retrying, dead: 0,
+    return { pending: this.pending.size - retrying, active: this.active.size, retrying, dead: 0, redriveConflicts: 0,
       stuck: 0, oldestPendingSeconds: Math.floor((now - oldest) / 1000) };
   }
 

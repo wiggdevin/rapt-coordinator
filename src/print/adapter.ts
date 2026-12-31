@@ -19,6 +19,7 @@ export interface Shipment {
 }
 
 export interface PrintOrderResult {
+  warning?: "asset_download";
   attention?: "on_hold" | "vendor_issues" | "unknown_status";
   shipments?: Shipment[];
   vendor: "prodigi" | "truesense" | "cardly";
@@ -48,6 +49,6 @@ export interface PrintFulfillmentAdapter {
   lookup(clientOrderId: string, context?: PrintRequest): Promise<PrintOrderResult | null>;
   lookupByVendorId?(vendorOrderId: string, clientOrderId: string, context?: PrintRequest): Promise<PrintOrderResult | null>;
   cancel(vendorOrderId: string, context?: PrintRequest): Promise<PrintCancelResult>;
-  verifyWebhook(rawBody: string, callbackToken: string | null): Promise<PrintEvent & Pick<PrintOrderResult, "shipments" | "attention">>;
+  verifyWebhook(rawBody: string, callbackToken: string | null): Promise<PrintEvent & Pick<PrintOrderResult, "shipments" | "attention" | "warning">>;
   requestDeletion(vendorOrderId: string): Promise<PrintVendorDeletionResult>;
 }

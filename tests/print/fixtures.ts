@@ -5,7 +5,7 @@ export const job: PrintJob = {
   client_order_id: "sample", edition_id: "edition", copies: 1,
   fulfillment_mode: "ship_to_buyer_blank_envelope", sku: PRODIGI_SKU_US_BLANK_ENVELOPE,
   artwork_url: "https://example.invalid/art", artwork_sha256: "0".repeat(64),
-  recipient: { name: "fixture", city: "fixture", line1: "fixture", state: "CA", postal_code: "fixture", country_code: "US" },
+  recipient: { name: "fixture", city: "fixture", line1: "fixture", state: "CA", postal_code: "00000", country_code: "US" },
 };
 
 export function json(data: unknown, status = 200) {

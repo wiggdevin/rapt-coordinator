@@ -255,13 +255,13 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     const start = Date.now();
     await q.stop();
     queues.pop();
-    expect(Date.now() - start).toBeLessThan(3000);
+    expect(Date.now() - start).toBeLessThan(2000);
     expect(await (await open()).stats()).toMatchObject({ dead: 0, retrying: 1 });
   });
 
   it("interrupts throttle waits without discarding the job", async () => {
     freshSchema();
-    const q = await open({ limits: { prodigi: { concurrency: 1, requestsPerHour: 360 } }, stopTimeoutMs: 1200 });
+    const q = await open({ limits: { prodigi: { concurrency: 1, requestsPerHour: 360 } }, stopTimeoutMs: 5000 });
     await q.enqueue(task);
     const waiting = Promise.withResolvers<void>();
     await q.work(async (_, _key, _signal, attempt) => {
@@ -270,10 +270,11 @@ describe.skipIf(!url)("pg-boss print queue", () => {
       await attempt.beforeRequest();
     });
     await waiting.promise;
+    await vi.waitFor(async () => expect((await query(`SELECT 1 FROM ${schema}.vendor_rate WHERE available_at>now()+interval '12 seconds'`)).length).toBe(1));
     const start = Date.now();
     await q.stop();
     queues.pop();
-    expect(Date.now() - start).toBeLessThan(3000);
+    expect(Date.now() - start).toBeLessThan(2000);
     expect(await (await open()).stats()).toMatchObject({ dead: 0, retrying: 1 });
   });
 });
@@ -282,7 +283,9 @@ it("rejects livelocking limits, transaction poolers and production fallback", as
   try {
     vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://localhost/db");
     await expect(PostgresPrintQueue.open({ limits: { prodigi: { concurrency: 4, requestsPerHour: 60 } } })).rejects.toThrow(/expiry/);
-    for (const host of ["localhost:6543/db", "localhost/db?pgbouncer=true"]) {
+    for (const options of [{ expireSeconds: NaN }, { stopTimeoutMs: -5 }, { stopTimeoutMs: 999 }])
+      await expect.soft(PostgresPrintQueue.open(options)).rejects.toThrow(/Invalid print worker/);
+    for (const host of ["localhost/db?pool_mode=TRANSACTION", "localhost:6543/db", "localhost/db?pgbouncer=true"]) {
       vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://" + host);
       await expect(PostgresPrintQueue.open()).rejects.toThrow(/Direct Postgres/);
     }
