@@ -190,6 +190,7 @@ export interface ReconstructedLedgerState {
 export class TwoPhaseLedger {
   private readonly reader: LogReader;
   private readonly checkpoints?: Checkpoints;
+  private auditRequired = false;
   private audited?: { boundary: LogAEntry; base: Checkpoint };
   private active?: { boundary: LogAEntry; operations: Set<string> };
 
@@ -218,6 +219,7 @@ export class TwoPhaseLedger {
   }
 
   private async preflight(opId: string, restricting = false, ref = Infinity) {
+    if (this.auditRequired) await this.audit();
     const base = this.active;
     if (!base || base.operations.has(opId) || ref <= base.boundary.seq) {
       return this.reader.read(true, restricting, ref);
@@ -228,6 +230,16 @@ export class TwoPhaseLedger {
       if (!restricting || !(error instanceof StorageUnavailableError)) throw error;
       return this.reader.read(false, true);
     }
+  }
+
+  private advance(prefix: Prefix, through: number, operations: Set<string>) {
+    const boundary = atSeq(prefix, through);
+    if (!boundary || through <= (this.active?.boundary.seq ?? 0)) return;
+    for (const entry of prefix.entries) {
+      if (entry.seq > through) break;
+      operations.add(entry.op_id);
+    }
+    this.active = { boundary, operations };
   }
 
   private async retire(entry: LogAEntry) {
@@ -343,6 +355,8 @@ export class TwoPhaseLedger {
       if (prefix.unavailable) return { entry: structuredClone(entry), witnessed: false };
       const witnessHead = await this.cover(entry, prefix);
       await this.retire(entry);
+      const active = this.active;
+      if (active && prefix.boundary === active.boundary) this.advance(prefix, entry.seq, active.operations);
       return { entry: structuredClone(entry), witnessed: true, witnessHead };
     } catch (error) {
       if (!(error instanceof StorageUnavailableError)) throw error;
@@ -667,14 +681,14 @@ export class TwoPhaseLedger {
 
   private async readLedger(audit = false, reconciling = false) {
     if (this.checkpoints) {
-      if (!audit) {
+      if (!audit && !this.auditRequired) {
         let sequence = 0;
         try {
           const window = await this.signedPrefix();
           if (window) {
             sequence = window.proposal.seq;
             const result = await this.replay(false, window);
-            this.active = { boundary: window.prefix.boundary!, operations: window.base.operations };
+            this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
             return result;
           }
           // Before the first published checkpoint, repair can start at
@@ -690,13 +704,18 @@ export class TwoPhaseLedger {
           this.reader.cache.report({ kind: "read", sequence, size: 0 });
         }
       }
+      // After seeing a damaged historical record, never resume from a
+      // later signed boundary until a complete audit succeeds again.
       this.active = undefined;
+      this.audited = undefined;
+      this.auditRequired = true;
       const result = await this.replay();
+      this.auditRequired = false;
       const boundary = result.entries.at(-1);
       if (boundary && boundary.seq === result.state.witnessedSeq && !result.state.orphanedDecisions.size) {
         const base = capture(structuredClone(serialize(result.state)), result.entries);
         this.audited = { boundary, base };
-      } else this.audited = undefined;
+      }
       return result;
     }
     const { cache } = this.reader;

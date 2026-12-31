@@ -28,14 +28,21 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   fake.pageSize = 1000;
   let prev_hash = "0".repeat(64);
   for (let seq = 1; seq <= n; seq++) {
-    const fields = { ...restrict, seq, prev_hash, op_id: String(seq), payload: { copy_id: String(seq) },
-      kind: "RESTRICT" as const, ts: runtime.now().toISOString() };
+    // Include enough immutable historical mutexes to expose a full decision scan.
+    const op_id = String(seq);
+    const ts = runtime.now().toISOString();
+    const common = { seq, prev_hash, op_id, ts, epoch: 1 };
+    const body = canonicalJson({ op_id, ref_intent_id: op_id, decision: "ABORT", decided_at: ts });
+    const fields = seq % 5 === 0
+      ? { ...common, kind: "ABORT" as const, ref_intent_id: op_id, decision_hash: sha256Hex(body) }
+      : { ...common, kind: "RESTRICT" as const, op_type: restrict.op_type, payload: { copy_id: op_id } };
+    if (fields.kind === "ABORT") fake.r2.set("run/" + decisionKey(op_id), { body, etag: '"' + seq + '"' });
     const entry = { ...fields, entry_hash: sha256Hex(canonicalJson(fields)) };
     fake.r2.set("run/" + entryKey(seq), { body: canonicalJson(entry), etag: '"' + seq + '"' });
     fake.addVersion("run/witness/" + String(seq).padStart(20, "0") + ".json", canonicalJson(toWitness(entry)));
     prev_hash = entry.entry_hash;
   }
-  expect((await ledger.audit()).withdrawnCopies.size).toBe(n);
+  expect((await ledger.audit()).withdrawnCopies.size).toBe(n * 4 / 5);
   fake.requests.length = 0;
   await ledger.proposeGrant({ ...grant, payload: { copy_id: "1" } });
   await ledger.commitGrant({ op_id: "allow", epoch: 1, ref_seq: n + 1 });
@@ -52,7 +59,7 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   const state = await cold.reconstruct();
   const recovery = fake.requests.length;
   expect(state.logASeq).toBe(n + 5);
-  expect(state.withdrawnCopies.size).toBe(n);
+  expect(state.withdrawnCopies.size).toBe(n * 4 / 5);
   expect(state.withdrawnCopies.has("1")).toBe(false);
   expect(state.withdrawnCopies.has("c")).toBe(true);
   expect(recovery).toBeLessThanOrEqual(24);
@@ -219,5 +226,24 @@ it("checks pre-boundary history in a full audit and before signing a new checkpo
   await warm.reconstruct();
   fake.addVersion(fake.versions.at(-1)!.key, "fork");
   await expect(warm.audit()).rejects.toThrow("fork");
+  await expect(warm.reconstruct()).rejects.toThrow("fork");
+  await expect(warm.proposeGrant(grant)).rejects.toThrow("fork");
   await expect(warm.writeBaselineCheckpoint(1, "next")).rejects.toThrow("fork");
+});
+
+it("advances the warm overlap after signed recovery without losing operation idempotency", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const warm = open().ledger;
+  await warm.reconstruct();
+  for (let i = 0; i < 12; i++) {
+    fake.requests.length = 0;
+    const op_id = "grant-" + i;
+    const { entry } = await warm.proposeGrant({ ...grant, op_id });
+    await warm.commitGrant({ op_id, epoch: 1, ref_seq: entry.seq });
+    expect(fake.requests.length).toBeLessThanOrEqual(20);
+  }
+  expect((await warm.proposeGrant({ ...grant, op_id: "grant-0" })).entry.seq).toBe(4);
+  expect(await warm.reconstruct()).toEqual(await warm.audit());
 });
