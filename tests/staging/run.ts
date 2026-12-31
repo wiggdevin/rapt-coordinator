@@ -6,11 +6,12 @@ import { join } from "node:path";
 import { StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError } from "../../src/ledger/errors.js";
 import { failedResponse, resetResponse } from "./stores.js";
 import { cleanup, guard, removed, requests, started } from "./stores.js";
-import { databaseDrills, guardPostgres } from "./postgres.js";
+import { databaseDrills, guardPostgres, scan } from "./postgres.js";
+import { isolation, isolationName, isolationConfigured } from "./isolation.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
-const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", edge: "edge-delivery" };
+const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", media: "r2-media", edgeStorage: "r2-edge", edge: "edge-delivery" };
 let stage = "preflight";
 function report(error: unknown) {
   const classes = [AssertionError, StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError];
@@ -27,7 +28,15 @@ async function run() {
   mkdirSync(dir);
   const proofs = [];
   try {
-    for (const [drill, execute] of Object.entries({ ...drills, ...databaseDrills })) {
+    for (const [drill, execute] of Object.entries({ ...drills, ...databaseDrills, [isolationName]: isolation })) {
+      // Missing drill-specific settings leave a hole in the manifest. The gate
+      // blocks deployment but can retain the remaining validated proofs.
+      if (drill === isolationName && !isolationConfigured()) continue;
+      if (drill === scan) {
+        const missing = ["R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL"].filter(key => !env[key]?.trim());
+        for (const key of missing) console.error("Provider drill failed: " + drill + " missing " + key);
+        if (missing.length) continue;
+      }
       stage = drill;
       resetResponse();
       const started_at = new Date().toISOString();
@@ -57,6 +66,9 @@ async function run() {
   resetResponse();
   // The gate hashes proofs in manifest order, independent of execution order.
   proofs.sort((a, b) => a.drill < b.drill ? -1 : a.drill > b.drill ? 1 : 0);
+  execFileSync(process.execPath, ["docs/ops/staging-guard.mjs", "screen"], {
+    input: JSON.stringify(proofs), stdio: ["pipe", "ignore", "ignore"],
+  });
   for (const proof of proofs) {
     writeFileSync(join(dir, proof.drill + ".json"), JSON.stringify(proof), { flag: "wx" });
   }

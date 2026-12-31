@@ -1,4 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -64,4 +66,31 @@ it("rejects a zero exit and ends the group if a descendant holds stdout past the
   await new Promise(resolve => timer(resolve, 500));
   expect(existsSync("rapt-private/escaped")).toBe(false);
   expect(counters).toEqual({});
+});
+
+it.each([false, true])("counts one extra public read on a 429 (persistent=%s)", async persistent => {
+  let calls = 0;
+  const server = createServer((_req, res) => {
+    calls++;
+    res.writeHead(calls === 1 || persistent ? 429 : 200, { "retry-after": "0" }).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing address");
+    vi.stubEnv("EDGE_PUBLIC_BASE_URL", "http://127.0.0.1:" + address.port);
+    writeFileSync("rapt-private/dist/drills/edge.js", `
+      require("node:fs").readFileSync(0);
+      fetch(process.env.EDGE_PUBLIC_BASE_URL).then(response =>
+        console.log(JSON.stringify({ requests: 1, result: { status: response.status } })));
+    `);
+    const counters = { edge: 0 };
+    expect(await privateDrill("edge", {}, counters)).toEqual({ status: persistent ? 429 : 200 });
+    expect(calls).toBe(2);
+    expect(counters.edge).toBe(2);
+  } finally {
+    server.close();
+    await once(server, "close");
+  }
 });

@@ -10,7 +10,7 @@ import { open, requests, started } from "./stores.js";
 
 const race = "drill-03-concurrent-withdraw";
 const loss = "drill-05-primary-destruction-baseline";
-const scan = "drill-10-scan-matrix-dr-restore";
+export const scan = "drill-10-scan-matrix-dr-restore";
 const env = process.env;
 const table = "pg_temp.editions";
 
@@ -244,4 +244,4 @@ export async function publishRestoredCards() {
 // omit Postgres, in which case they produce no database evidence.
 export const databaseDrills = env.GITHUB_ACTIONS === "true" || env.PGHOST !== undefined
   ? { [race]: concurrentWithdraw, [loss]: restore,
-    ...(env.GITHUB_ACTIONS === "true" || env.R2_BUCKET_EDGE !== undefined ? { [scan]: publishRestoredCards } : {}) } : {};
+    ...(env.GITHUB_ACTIONS === "true" || env.EDGE_PUBLIC_BASE_URL !== undefined ? { [scan]: publishRestoredCards } : {}) } : {};

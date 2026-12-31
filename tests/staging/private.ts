@@ -19,12 +19,12 @@ export async function privateDrill(task: keyof typeof scripts, input: object, co
   }
   if (process.env.RAPT_ENVIRONMENT !== "staging" || process.env.SUITE !== "all") throw new Error("Private drill disabled");
   try {
-    const stdout = await runChild(task, env, JSON.stringify(input));
+    const { stdout, retries } = await runChild(task, env, JSON.stringify(input));
     const reply = z.object({
       requests: z.number().int().positive().safe(),
       result: z.record(z.unknown()),
     }).strict().parse(JSON.parse(stdout));
-    const total = (counters[provider] ?? 0) + reply.requests;
+    const total = (counters[provider] ?? 0) + reply.requests + retries;
     if (!Number.isSafeInteger(total)) throw new Error();
     counters[provider] = total;
     return reply.result;
@@ -35,13 +35,21 @@ export async function privateDrill(task: keyof typeof scripts, input: object, co
 
 // The deadline covers the pipes as well as the direct process. A descendant
 // holding stdout open must never turn an expired call into a valid result.
-function runChild(task: keyof typeof scripts, env: NodeJS.ProcessEnv, input: string): Promise<string> {
+function runChild(task: keyof typeof scripts, env: NodeJS.ProcessEnv, input: string): Promise<{ stdout: string; retries: number }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["dist/drills/" + task + ".js"], {
-      cwd: "rapt-private", env, detached: true, stdio: ["pipe", "pipe", "ignore"],
+    const args = task === "edge" ? ["--import", new URL("./edge-retry.mjs", import.meta.url).href] : [];
+    const child = spawn(process.execPath, [...args, "dist/drills/" + task + ".js"], {
+      cwd: "rapt-private", env, detached: true, stdio: ["pipe", "pipe", "ignore", task === "edge" ? "pipe" : "ignore"],
     });
     let done = false;
     let size = 0;
+    let retries = 0;
+    const extra = child.stdio[3];
+    extra?.on("error", () => finish(false));
+    extra?.on("data", (bytes: Buffer) => {
+      retries += bytes.length;
+      if (retries > 4 || bytes.some(byte => byte !== 82)) finish(false);
+    });
     const chunks: Buffer[] = [];
     const deadline = setTimeout(() => finish(false), 60_000);
     function finish(ok: boolean) {
@@ -52,20 +60,21 @@ function runChild(task: keyof typeof scripts, env: NodeJS.ProcessEnv, input: str
         try { process.kill(-child.pid, "SIGKILL"); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") ok = false; }
       }
-      child.stdin.destroy();
-      child.stdout.destroy();
-      if (ok) resolve(Buffer.concat(chunks).toString("utf8"));
+      child.stdin!.destroy();
+      child.stdout!.destroy();
+      extra?.destroy();
+      if (ok) resolve({ stdout: Buffer.concat(chunks).toString("utf8"), retries });
       else reject(new Error("Private drill failed"));
     }
     child.on("error", () => finish(false));
-    child.stdin.on("error", () => finish(false));
-    child.stdout.on("error", () => finish(false));
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdin!.on("error", () => finish(false));
+    child.stdout!.on("error", () => finish(false));
+    child.stdout!.on("data", (chunk: Buffer) => {
       size += chunk.length;
       if (size > 65536) finish(false);
       else chunks.push(chunk);
     });
     child.once("close", (code, signal) => finish(code === 0 && signal === null));
-    child.stdin.end(input);
+    child.stdin!.end(input);
   });
 }

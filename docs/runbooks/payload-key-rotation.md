@@ -3,7 +3,7 @@
 For `WAL_AES_GCM_KEY_HEX`, the AES-256-GCM key that encrypts ledger payloads,
 its label `WAL_AES_GCM_KEY_ID` (`default` when unset), and the earlier keys in
 `WAL_AES_GCM_HISTORICAL_KEYS_JSON` (a secret JSON object of label to hex key).
-Checked against `main` at `2e1e823`.
+Checked against `main` at `7df7d2d`.
 
 Live values and live operations stay inside a protected GitHub Actions
 environment (see [who runs live operations](README.md#who-runs-live-operations)).

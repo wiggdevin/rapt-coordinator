@@ -10,7 +10,7 @@ For the R2 (Log A) and B2 (Witness B) keys. Not the ledger payload key.
 | Witness B | `WITNESS_B_ACCESS_KEY_ID`, `WITNESS_B_SECRET_ACCESS_KEY` |
 | Also needed to run | `RAPT_ENVIRONMENT`, `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_WAL`, `WITNESS_B_ENDPOINT`, `WITNESS_B_BUCKET`, `WITNESS_B_REGION`, `WAL_AES_GCM_KEY_HEX`, optional `RAPT_STORE_PREFIX` |
 | Payload key settings, if the runtime sets them (use the same values) | `WAL_AES_GCM_KEY_ID`, `WAL_AES_GCM_HISTORICAL_KEYS_JSON` (secret) |
-| Checkpoint settings | `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, needed in `staging` and `production` and unchanged by a storage rotation. `WAL_CHECKPOINT_PRIVATE_KEY_PEM` (secret), for the checkpoint issuer only |
+| Checkpoint settings | `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, needed in every environment, `local` included, and unchanged by a storage rotation. `WAL_CHECKPOINT_PRIVATE_KEY_PEM` (secret), only for the checkpoint issuer and the authorized processes that write a COMMIT or ABORT |
 
 After a key change, restart every process that builds the stores.
 
@@ -152,9 +152,8 @@ Do not take a `live` drill as proof of a runtime key. Never add `deleteFiles`
 to a runtime key, and never put a runtime key in the drill settings. Run the
 drill only to check a rotated `staging` drill key, once that key is confirmed
 to reach staging only ([drill page](failed-staging-drill.md)). Run it with
-`-f suite=live`. As the workflow stands, the `live` drill fails before any
-request. It cannot check a key until the workflow changes, and the failure says
-nothing about the key.
+`-f suite=live`. Only a green job shows that the drill key works. Do not take a
+red job as proof that the key is bad.
 
 ## Never safe
 
