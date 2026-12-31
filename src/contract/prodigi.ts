@@ -120,11 +120,6 @@ const Quotes = z.array(z.object({
   costSummary: Summary,
   items: optionalField(z.array(QuoteItem.catch(() => ({}))).max(256)),
   issues: Issues.nullish(),
-}).transform(quote => {
-  for (const item of quote.items ?? []) {
-    if (item.unitCost?.currency !== quote.costSummary.items.currency) delete item.unitCost;
-  }
-  return omitUndefined(quote);
 })).max(256);
 
 /** @provisional unverified-live — a warning can leave no usable quote. */
@@ -136,7 +131,8 @@ export const ProdigiQuoteResponseSchema = z.discriminatedUnion("outcome", [
     issues: Issues.nullish().transform(value => value ?? []) as z.ZodType<z.infer<typeof Issues>>,
     quotes: Quotes,
   }),
-]).superRefine(({ outcome, issues, quotes }, ctx) => {
+]).transform((response, ctx) => {
+  const { outcome, issues, quotes } = response;
   if ((outcome === "CreatedWithIssues" || outcome === "createdWithIssues") &&
       !issues?.length && !quotes.some(quote => quote.issues?.length)) {
     ctx.addIssue({ code: "custom", message: "CreatedWithIssues requires at least one warning" });
@@ -146,6 +142,13 @@ export const ProdigiQuoteResponseSchema = z.discriminatedUnion("outcome", [
     Object.values(costSummary).some(money => money && money.currency !== currency))) {
     ctx.addIssue({ code: "custom", message: "Mixed quote currencies" });
   }
+  for (const quote of quotes) {
+    for (const item of quote.items ?? []) {
+      if (item.unitCost?.currency !== quote.costSummary.items.currency) delete item.unitCost;
+    }
+    omitUndefined(quote);
+  }
+  return response;
 });
 export type ProdigiQuoteResponse = z.infer<typeof ProdigiQuoteResponseSchema>;
 

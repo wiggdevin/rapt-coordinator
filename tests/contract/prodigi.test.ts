@@ -85,7 +85,18 @@ it("preserves 1.0.0 Zod object methods and quote options", () => {
   expect(extended.parse({ ...order, extra: true }).extra).toBe(true);
   expect(identity.parse(order)).toEqual({ id: order.id });
   expect(cancelled.parse(fixtures.cancel.order.status)).toEqual(fixtures.cancel.order.status);
-  expect(options).toHaveLength(2);
+  const held = ProdigiOrderResponseSchema.options[1].shape.order;
+  const failed = ProdigiCancelResponseSchema.options[1].shape.order.unwrap().unwrap();
+  expect(held.shape.status.isOptional()).toBe(true);
+  expect(failed.shape.status.parse(order.status)).toEqual(order.status);
+  const quote = options[0].shape.quotes.element;
+  expect(quote.shape.costSummary.parse(costSummary)).toEqual(costSummary);
+  expect(quote.pick({ costSummary: true }).parse({ costSummary })).toEqual({ costSummary });
+  expect(quote.extend({ extra: z.boolean() }).parse({ costSummary, extra: true }).extra).toBe(true);
+  expect(quote.partial().parse({})).toEqual({});
+  expect(quote.strict().safeParse({ costSummary, extra: true }).success).toBe(false);
+  expect(quote.passthrough().parse({ costSummary, extra: true }).extra).toBe(true);
+  expect(options[1].shape.quotes.element.shape.costSummary.parse(costSummary)).toEqual(costSummary);
 });
 
 it("accepts all four generic Zod response schemas and a literal contract version", () => {

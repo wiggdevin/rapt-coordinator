@@ -10,6 +10,13 @@ date keys and an empty shipment list. Populated shipments, date values,
 order warnings, pagination and quote-only warnings still need live checks.
 The core records are unchanged.
 
+The 1.1.0 Prodigi schemas preserve 1.0.0 schema access with one exception.
+The top-level `issues` field on the `CreatedWithIssues` quote branch converts
+a missing or null list to `[]`. This makes `options[1].shape.issues` a
+transform, so array schema methods such as `.min(1)` and the `.element`
+property are unavailable there. Preserving them would require changing Zod
+internals. Parsed callers still receive an array.
+
 The parser keeps each well-formed new field and treats malformed or
 oversized additions as absent or `undefined`, preserving replies accepted by 1.0.0.
 An absent `hasMore` does not prove the last page, and an absent `issues` list
@@ -256,21 +263,24 @@ Type-only
 
 Runtime
 
-- `AesGcmPayloadCipher`, `HttpVercelApiClient`, `InMemoryObjectStore`
-- `InMemoryWitnessStore`, `IncompatibleShellError`, `MAX_OBJECT_BYTES`
-- `PRODIGI_SKU_US_BLANK_ENVELOPE`, `PayloadDecryptionError`, `PlaintextTestCipher`
+- `AesGcmPayloadCipher`, `ConditionalRequestConflictError`, `HttpVercelApiClient`
+- `InMemoryObjectStore`, `InMemoryWitnessStore`, `IncompatibleShellError`
+- `LedgerIntegrityError`, `MAX_OBJECT_BYTES`
+- `PRODIGI_SKU_US_BLANK_ENVELOPE`, `PayloadDecryptionError`
 - `PreconditionFailedError`, `PrimaryHookError`, `ProdigiFulfillmentAdapter`
 - `PublicationRejectedError`, `ReconcileBusyError`, `RecoveryFailClosedError`
 - `RevokedTokenError`, `SHELL_LEASE_KEY`, `SerializedShellCoordinator`
-- `SettlementFreezeError`, `StorageAuthError`, `StorageSizeError`
-- `StorageUnavailableError`, `TwoPhaseLedger`, `VERCEL_STALE_JOB_MS`
+- `SettlementFreezeError`, `StorageAuthError`, `StorageResponseError`
+- `StorageSizeError`, `StorageUnavailableError`, `TwoPhaseLedger`
+- `UnsupportedConditionalError`, `VERCEL_STALE_JOB_MS`, `WitnessForkError`
+- `WitnessReadError`, `WitnessRegressionError`
 - `canonicalJson`, `checkSize`, `compareSemver`
 - `decisionKey`, `defaultProdigiSku`, `prepareProdigi`
 - `prodigiStatus`, `sha256Hex`, `usdCents`
 
 Type-only
 
-- `CacheEvent`, `ConditionalObjectStore`, `PayloadCipher`
+- `CacheEvent`, `CheckpointKeys`, `ConditionalObjectStore`, `PayloadCipher`
 - `PayloadContext`, `PrimaryDurableHook`, `PrimaryPublicationAdapter`
 - `PrintCancelResult`, `PrintFulfillmentAdapter`, `PrintOrderResult`
 - `PrintQuote`, `PrintVendorDeletionResult`, `ProdigiAdapterConfig`
