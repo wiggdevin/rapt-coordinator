@@ -153,11 +153,15 @@ Run it with `-f suite=live`.
   storage key. Replacing it on its own makes the ledger unreadable, and old
   payloads cannot be re-encrypted because their digests are in the hash chain.
   Changing the payload key is a separate, owner-approved change with no protected
-  workflow either, so escalate. That workflow must stop every process; set the
-  new key with a new label in `WAL_AES_GCM_KEY_ID`; add the old key under its old
-  label (`default` if none was set) to `WAL_AES_GCM_HISTORICAL_KEYS_JSON`, a
-  secret JSON object of label to hex key; give every process all three before any
-  write; and keep old keys for good.
+  workflow either, so escalate. That workflow must stop every process, then save
+  in this order: first the old key, under its old label (`default` if none was
+  set), added to `WAL_AES_GCM_HISTORICAL_KEYS_JSON`, a secret JSON object of
+  label to hex key; then the new key; then its new label in
+  `WAL_AES_GCM_KEY_ID`. A saved GitHub secret cannot be read back, so saving the
+  new key first can destroy the only copy of the old one. The new JSON must also
+  keep every key it already held. A half-done change refuses to start with
+  `Invalid WAL_AES_GCM_HISTORICAL_KEYS_JSON`. Give every process all three before
+  any write, and keep old keys for good.
 - Changing `RAPT_ENVIRONMENT` for an existing ledger. Payloads are bound to it
   and fail with `Payload authentication failed`.
 - Changing a bucket, endpoint or `RAPT_STORE_PREFIX` as part of a rotation. An
