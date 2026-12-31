@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { type ConditionalObjectStore, PreconditionFailedError, RecoveryFailClosedError, StorageUnavailableError } from "../ledger/wal.js";
+import { type ConditionalObjectStore, PreconditionFailedError, StorageResponseError, StorageUnavailableError } from "../ledger/wal.js";
 import { ConditionalRequestConflictError, S3Client, type S3Options, type StorageRuntime } from "./s3.js";
 
-export class InvalidEtagError extends RecoveryFailClosedError { override name = "InvalidEtagError"; }
+export class InvalidEtagError extends StorageResponseError { override name = "InvalidEtagError"; }
 
 function etag(value: string | null): string {
   if (!value || !/^"[^"\s]+"$/.test(value)) throw new InvalidEtagError("Missing or invalid S3 ETag");

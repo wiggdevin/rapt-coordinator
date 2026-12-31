@@ -1,4 +1,4 @@
-import { ConditionalRequestConflictError, StorageResponseError } from "../../src/storage/index.js";
+import { ConditionalRequestConflictError, StorageResponseError, UnsupportedConditionalError } from "../../src/storage/index.js";
 import { StorageAuthError, StorageUnavailableError } from "../../src/ledger/errors.js";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { expect, it, vi } from "vitest";
@@ -613,8 +613,9 @@ it("checks a valid signature against the audited Log A head (M28)", async () => 
   await expect(ledger.audit()).rejects.toThrow(/Signed baseline hash mismatch/);
 });
 
-it("falls back when a delayed genesis snapshot commits past a newer boundary (M29)", async () => {
-  const { ledger, open, fake, events } = setup();
+async function delayedBaseline() {
+  const fixture = setup();
+  const { ledger, open, fake } = fixture;
   const held = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const original = Checkpoints.prototype.prepare;
@@ -628,11 +629,16 @@ it("falls back when a delayed genesis snapshot commits past a newer boundary (M2
   const fast = open().ledger;
   await fast.recordRestriction(restrict);
   await fast.recordRestriction({ ...restrict, op_id: "two" });
-  await fast.writeBaselineCheckpoint(1, "fast");
+  await fast.writeBaselineCheckpoint(1, "cp1");
   const old = fake.r2.get("run/" + hint)!;
   resume.resolve();
   try { await slow; } finally { prepare.mockRestore(); }
   fake.r2.set("run/" + hint, old);
+  return fixture;
+}
+
+it("falls back when a delayed genesis snapshot commits past a newer boundary (M29)", async () => {
+  const { open, events } = await delayedBaseline();
   expect((await open().ledger.reconstruct()).withdrawnCopies.has("c")).toBe(true);
   expect(events.at(-1)?.kind).toBe("read");
 });
@@ -745,3 +751,96 @@ it.each(["outage", "conflict"])("keeps local refusal and retries fence persisten
   expect(fake.r2.has("run/audit/fence.json")).toBe(mode === "conflict");
   expect((await ledger.recordRestriction({ ...restrict, op_id: "safe" })).witnessed).toBe(false);
 });
+
+async function checkpointFixture() {
+  const fixture = setup();
+  await fixture.ledger.recordRestriction(restrict);
+  await fixture.ledger.writeBaselineCheckpoint(1, "cp1");
+  return fixture;
+}
+
+function changeHint(fake: ReturnType<typeof setup>["fake"], fields: object) {
+  const obj = fake.r2.get("run/" + hint)!;
+  obj.body = canonicalJson({ ...JSON.parse(obj.body), ...fields });
+}
+
+const operations = {
+  restrict: (ledger: TwoPhaseLedger) => ledger.recordRestriction({ ...restrict, op_id: "withdraw" }).then(r => r.entry.kind),
+  propose: (ledger: TwoPhaseLedger) => ledger.proposeGrant({ ...grant, op_id: "new" }).then(r => r.entry.kind),
+  commit: (ledger: TwoPhaseLedger, ref_seq: number) => ledger.commitGrant({ epoch: 1, op_id: "allow", ref_seq }).then(r => r.entry.kind),
+  abort: (ledger: TwoPhaseLedger, ref_seq: number) => ledger.abortGrant({ epoch: 1, op_id: "allow", ref_seq }).then(r => r.entry.kind),
+  proposal: (ledger: TwoPhaseLedger) => ledger.findProposalForOp("allow").then(r => r?.kind),
+  decision: (ledger: TwoPhaseLedger) => ledger.findSequencedDecisionForOp("cp1").then(r => r?.kind),
+};
+const expected = { restrict: "RESTRICT", propose: "PROPOSE", commit: "COMMIT", abort: "ABORT", proposal: "PROPOSE", decision: "COMMIT" };
+
+for (const fault of ["wrong hash", "absent sequences", "older baseline", "damaged segment"]) {
+  it.each(Object.keys(operations) as (keyof typeof operations)[])(
+    "uses verified recovery for %s with " + fault, async operation => {
+      const { ledger, fake, open, events } = fault === "older baseline" ? await delayedBaseline() : await checkpointFixture();
+      const { entry } = await ledger.proposeGrant(grant);
+      if (fault === "wrong hash") changeHint(fake, { hash: sha256Hex("wrong") });
+      if (fault === "absent sequences") changeHint(fake, { proposal: 999, commit: 1000 });
+      if (fault === "damaged segment") fake.r2.get([...fake.r2.keys()].find(k => k.includes("checkpoint-segments/"))!)!.body += "!";
+      events.length = 0;
+      const result = operations[operation](open().ledger, entry.seq);
+      if (fault === "damaged segment" && operation !== "restrict") {
+        await expect(result).rejects.toThrow(/checkpoint/);
+        expect(fake.r2.has("run/audit/fence.json")).toBe(true);
+      } else {
+        await expect(result).resolves.toBe(expected[operation]);
+        expect(fake.r2.has("run/audit/fence.json")).toBe(false);
+      }
+      expect(events).toContainEqual(expect.objectContaining({ kind: "read" }));
+    });
+}
+
+it("sequences an orphaned COMMIT despite a bad locator", async () => {
+  const { ledger, fake, open, events } = await checkpointFixture();
+  const { entry } = await ledger.proposeGrant({ ...grant, op_id: "g1" });
+  await ledger.writeAtomicDecision({ op_id: "g1", decision: "COMMIT", ref_seq: entry.seq });
+  changeHint(fake, { proposal: 999, commit: 1000 });
+  expect((await open().ledger.reconcilePendingDecisions(1)).drivenCommits).toEqual(["g1"]);
+  expect((await open().ledger.findSequencedDecisionForOp("g1"))?.kind).toBe("COMMIT");
+  expect(events.some(e => e.kind === "read")).toBe(true);
+});
+
+it.each(["missing segment", "damaged segment", "checkpoint payload", "suffix decision", "suffix payload", "pending marker", "403"])(
+  "records a cold withdrawal in Log A despite %s", async fault => {
+    const { ledger, fake, open, events } = await checkpointFixture();
+    const { entry } = await ledger.proposeGrant(grant);
+    await ledger.commitGrant({ epoch: 1, op_id: grant.op_id, ref_seq: entry.seq });
+    const segment = [...fake.r2.keys()].find(k => k.includes("checkpoint-segments/"))!;
+    if (fault === "missing segment") fake.r2.delete(segment);
+    if (fault === "damaged segment") fake.r2.get(segment)!.body += "!";
+    if (fault === "checkpoint payload") fake.r2.delete([...fake.r2.keys()].find(k => k.includes("payloads/cp1-"))!);
+    if (fault === "suffix decision") fake.r2.delete("run/" + decisionKey(grant.op_id));
+    if (fault === "suffix payload") fake.r2.delete("run/" + entry.payload_blob_key);
+    if (fault === "pending marker") fake.r2.set("run/pending/bad", { body: "", etag: '"bad"' });
+    if (fault === "403") {
+      const fetch = fake.fetch;
+      fake.fetch = req => new URL(req.url).pathname.endsWith(segment)
+        ? Promise.resolve(new Response(null, { status: 403 })) : fetch(req);
+    }
+    events.length = 0;
+    const result = await open().ledger.recordRestriction({ ...restrict, op_id: "new" });
+    expect(result.witnessed).toBe(true);
+    expect(JSON.parse(fake.r2.get("run/" + entryKey(6))!.body)).toMatchObject({ kind: "RESTRICT", op_id: "new" });
+    expect(events).toEqual([{ kind: "read", sequence: 0, size: 0 }]);
+  });
+
+it.each([StorageAuthError, StorageResponseError, UnsupportedConditionalError, StorageUnavailableError])(
+  "does not retry terminal storage errors via full replay %#", async Failure => {
+    const { open, events } = await checkpointFixture();
+    for (const operation of ["grant", "reconcile"]) {
+      const { logA, ledger, witnessB } = open();
+      const get = logA.get.bind(logA);
+      const history = vi.spyOn(witnessB, "getHistory");
+      vi.spyOn(logA, "get").mockImplementation(key => key.startsWith("checkpoint-segments/")
+        ? Promise.reject(new Failure()) : get(key));
+      await expect(operation === "grant" ? ledger.proposeGrant(grant) : ledger.reconcilePendingDecisions(1))
+        .rejects.toBeInstanceOf(Failure);
+      expect(history).not.toHaveBeenCalled();
+    }
+    expect(events).toEqual([]);
+  });

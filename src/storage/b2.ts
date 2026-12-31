@@ -1,4 +1,4 @@
-import { LedgerIntegrityError, RecoveryFailClosedError } from "../ledger/wal.js";
+import { LedgerIntegrityError, RecoveryFailClosedError, StorageResponseError } from "../ledger/wal.js";
 import { mapReads } from "../ledger/parallel.js";
 import { VersionedWitnessStore, type WitnessVersion } from "../ledger/witness.js";
 import { S3Client, type S3Options, type StorageRuntime } from "./s3.js";
@@ -48,7 +48,7 @@ export class B2WitnessStore extends VersionedWitnessStore {
           fetched = true;
           const res = await this.client.request("GET", key, { query: { versionId }, signal });
           if (res.headers.get("x-amz-version-id") !== versionId || res.headers.has("x-amz-delete-marker")) {
-            throw new RecoveryFailClosedError("Missing or hidden Witness B version");
+            throw new StorageResponseError("Missing or hidden Witness B version");
           }
           body = res.body;
           this.#cache.set(token, body);

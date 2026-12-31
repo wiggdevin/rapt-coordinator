@@ -12,7 +12,10 @@ import {
   WitnessHead,
 } from "../contract/jan-v1-contract.js";
 
-import { LedgerIntegrityError, WitnessReadError, StorageAuthError, checkSize, RecoveryFailClosedError, StorageUnavailableError, PrimaryHookError } from "./errors.js";
+import {
+  LedgerIntegrityError, WitnessReadError, StorageAuthError, checkSize, RecoveryFailClosedError,
+  StorageUnavailableError, PrimaryHookError, StorageResponseError, UnsupportedConditionalError,
+} from "./errors.js";
 import type { PayloadCipher } from "./cipher.js";
 import { acquireReconcileLock } from "./lease.js";
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
@@ -147,6 +150,11 @@ function parseDecision(body: string) {
   }
 }
 
+function canReplay(error: unknown) {
+  return !(error instanceof StorageAuthError || error instanceof StorageResponseError ||
+    error instanceof UnsupportedConditionalError || error instanceof StorageUnavailableError);
+}
+
 export interface PrimaryDurableHook {
   /** Called BEFORE writing a restriction to Log A to immediately block playback as PENDING_DURABLE. */
   markPendingDurable(opType: RestrictingOpType, payload: Record<string, unknown>): Promise<void>;
@@ -233,10 +241,17 @@ export class TwoPhaseLedger {
         if (window) {
           const result = await this.replay(false, window);
           this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
+        } else if (!signal) {
+          // A missing locator cannot establish that no checkpoint exists.
+          return this.readLedger(true);
         }
       } catch (error) {
-        if (!signal || !(error instanceof StorageUnavailableError)) throw error;
-        offline = true;
+        if (!signal && !canReplay(error)) throw error;
+        this.reader.cache.missing(0);
+        if (!signal) return this.readLedger(true);
+        // A withdrawal needs verified chain continuity, not a working
+        // accelerator or replayable grants. Let the direct read decide.
+        offline = error instanceof StorageUnavailableError;
       }
     }
     const base = this.active;
@@ -685,7 +700,7 @@ export class TwoPhaseLedger {
           ref_intent_id: dec.ref_intent_id, decision_hash: stored.hash,
         });
       }
-      const prefix = initial.state.orphanedDecisions.size ? await this.readLedger() : initial;
+      const prefix = initial.state.orphanedDecisions.size ? await this.readLedger(false, true) : initial;
       const pending = prefix.entries.slice(height(prefix.history) - (prefix.boundary?.seq ?? 0));
       if (pending.length) {
         lock.check();
@@ -728,12 +743,13 @@ export class TwoPhaseLedger {
     return (await this.readLedger(true)).state;
   }
 
-  private async signedPrefix(signal?: AbortSignal) {
+  private async signedPrefix(signal?: AbortSignal, reconstructing = false) {
     const checkpoints = this.checkpoints!;
-    // Only the discovery object is optional. Reads of either authority
-    // below must propagate authentication and availability failures.
-    const hint = await checkpoints.latest().catch(() => {
-      this.reader.cache.report({ kind: "read", sequence: 0, size: 0 });
+    const hint = await checkpoints.latest().catch(error => {
+      // Standalone reconstruction can still discover baselines by inventory
+      // when only the optional locator is unavailable.
+      if (!reconstructing || !(error instanceof StorageUnavailableError)) throw error;
+      this.reader.cache.missing(0);
       return undefined;
     });
     if (!hint) return;
@@ -768,7 +784,7 @@ export class TwoPhaseLedger {
       if (!audit) {
         let sequence = 0;
         try {
-          const window = await this.signedPrefix();
+          const window = await this.signedPrefix(undefined, !reconciling);
           if (window) {
             sequence = window.proposal.seq;
             const result = await this.replay(false, window);
@@ -780,12 +796,11 @@ export class TwoPhaseLedger {
           const prior = this.audited;
           if (reconciling && prior) {
             const prefix = await this.reader.suffix(prior.boundary);
-            return this.replay(false, { base: prior.base, prefix });
+            return await this.replay(false, { base: prior.base, prefix });
           }
         } catch (error) {
-          if (!(error instanceof RecoveryFailClosedError) || error instanceof StorageAuthError ||
-              error instanceof StorageUnavailableError) throw error;
-          this.reader.cache.report({ kind: "read", sequence, size: 0 });
+          if (!canReplay(error)) throw error;
+          this.reader.cache.missing(sequence);
         }
       }
       // Keep the last verified overlap available to concurrent withdrawals.

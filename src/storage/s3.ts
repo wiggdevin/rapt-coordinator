@@ -1,9 +1,9 @@
 import { AwsClient } from "aws4fetch";
 import { setTimeout as delay } from "node:timers/promises";
 import { PreconditionFailedError, RecoveryFailClosedError, sha256Hex } from "../ledger/wal.js";
-import { checkSize, MAX_OBJECT_BYTES, ConditionalRequestConflictError, StorageAuthError, StorageUnavailableError } from "../ledger/errors.js";
+import { checkSize, MAX_OBJECT_BYTES, ConditionalRequestConflictError, StorageAuthError, StorageUnavailableError, StorageResponseError, UnsupportedConditionalError } from "../ledger/errors.js";
 import { errorCode, parsePage, type ListedObject } from "./listing.js";
-export { ConditionalRequestConflictError, StorageAuthError, StorageUnavailableError };
+export { ConditionalRequestConflictError, StorageAuthError, StorageUnavailableError, StorageResponseError, UnsupportedConditionalError };
 
 export interface S3Options {
   endpoint: string;
@@ -22,13 +22,6 @@ export interface StorageRuntime {
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   timeoutMs?: number;
-}
-
-export class StorageResponseError extends RecoveryFailClosedError {
-  override name = "StorageResponseError";
-}
-export class UnsupportedConditionalError extends RecoveryFailClosedError {
-  override name = "UnsupportedConditionalError";
 }
 
 export function validatePath(path: string) {
@@ -131,14 +124,14 @@ export class S3Client {
       }
       if (status === 404 && options.allowMissing && errorCode(new TextDecoder().decode(bytes)) === "NoSuchKey") return { status, headers, body: "" };
       if (status !== 200 && !(method === "DELETE" && status === 204)) {
-        throw new RecoveryFailClosedError(`Unexpected S3 status ${status}`);
+        throw new StorageResponseError(`Unexpected S3 status ${status}`);
       }
       if (method !== "GET" && bytes.length) throw new StorageResponseError("Unexpected S3 write response body");
       try {
         const body = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
         return { status, headers, body };
       } catch {
-        throw new RecoveryFailClosedError("Invalid S3 object encoding");
+        throw new StorageResponseError("Invalid S3 object encoding");
       }
     }
     throw new StorageUnavailableError("S3 unavailable", retryAfter);
@@ -156,7 +149,7 @@ export class S3Client {
       const { body } = await this.request("GET", null, { query, signal });
       const { items, next } = parsePage(body, versions);
       for (const item of items) {
-        if (!item.key.startsWith(fullPrefix)) throw new RecoveryFailClosedError("S3 listing outside prefix");
+        if (!item.key.startsWith(fullPrefix)) throw new StorageResponseError("S3 listing outside prefix");
         // Some version listings include the original marker, possibly over
         // several pages. Do not filter against a later version cursor.
         if (versions && startAfter && item.key <= this.#prefix + startAfter) continue;
@@ -164,7 +157,7 @@ export class S3Client {
       }
       if (!next) return result;
       const cursor = JSON.stringify(next);
-      if (seen.has(cursor)) throw new RecoveryFailClosedError("S3 pagination loop");
+      if (seen.has(cursor)) throw new StorageResponseError("S3 pagination loop");
       seen.add(cursor);
       Object.assign(query, next);
     }

@@ -41,3 +41,10 @@ export class ConditionalRequestConflictError extends RecoveryFailClosedError {
   readonly status = 409;
   readonly retryable = true;
 }
+
+export class StorageResponseError extends RecoveryFailClosedError {
+  override name = "StorageResponseError";
+}
+export class UnsupportedConditionalError extends RecoveryFailClosedError {
+  override name = "UnsupportedConditionalError";
+}
