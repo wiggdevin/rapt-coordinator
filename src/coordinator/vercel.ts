@@ -46,11 +46,13 @@ export interface VercelProjectSettlementInfo {
   lastAliasRequest: VercelAliasRequest | null;
 }
 
+type MutationReply = { status: number; alreadyCurrent?: true };
+
 export interface VercelApiClient {
   /** POST /v10/projects/{projectId}/promote/{deploymentId} — accepts 201 or 202; may return 409. */
-  promote(projectId: string, deploymentId: string, token: string): Promise<{ status: number }>;
+  promote(projectId: string, deploymentId: string, token: string): Promise<MutationReply>;
   /** POST /v1/projects/{projectId}/rollback/{deploymentId} — may return 409 while alias drains. */
-  rollback(projectId: string, deploymentId: string, token: string): Promise<{ status: number }>;
+  rollback(projectId: string, deploymentId: string, token: string): Promise<MutationReply>;
   /** GET /v9/projects/{projectId}?rollbackInfo=true — REQUIRED query param for lastAliasRequest. */
   getSettlementInfo(projectId: string, token: string): Promise<VercelProjectSettlementInfo>;
 }
@@ -67,35 +69,51 @@ export class HttpVercelApiClient implements VercelApiClient {
 
   private checkAuthError(status: number, body: string): void {
     if (status === 401) {
-      throw new RevokedTokenError(401, `Vercel rejected token (401): ${body.slice(0, 200)}`);
+      throw new RevokedTokenError(401, `Vercel rejected token (401)`);
     }
     if (status === 403) {
       const lower = body.toLowerCase();
       if (lower.includes("invalidtoken") || lower.includes("invalid_token")) {
-        throw new RevokedTokenError(403, `Vercel invalidToken (403): ${body.slice(0, 200)}`);
+        throw new RevokedTokenError(403, `Vercel invalidToken (403)`);
       }
-      throw new Error(`Vercel forbidden (403): ${body.slice(0, 200)}`);
+      throw new Error(`Vercel forbidden (403)`);
     }
   }
 
-  async promote(projectId: string, deploymentId: string, token: string): Promise<{ status: number }> {
+  private async mutationReply(res: Response, action: "promote" | "rollback"): Promise<MutationReply> {
+    const { status } = res;
+    if (res.ok) return { status }; // Both endpoints normally return an empty 201.
+    const body = await res.text();
+    this.checkAuthError(status, body);
+    if (status === (action === "promote" ? 409 : 422)) {
+      try {
+        const error = JSON.parse(body)?.error;
+        const alreadyCurrent = action === "promote"
+          ? error?.code === "conflict" && typeof error.message === "string" &&
+            error.message.includes("is already the current production deployment")
+          : error?.code === "unprocessable_entity";
+        if (alreadyCurrent) return { status, alreadyCurrent: true };
+      } catch {
+        // Keep unrecognized errors on the ordinary status handling path.
+      }
+    }
+    return { status };
+  }
+
+  async promote(projectId: string, deploymentId: string, token: string): Promise<MutationReply> {
     const res = await fetch(
       `${this.baseUrl}/v10/projects/${encodeURIComponent(projectId)}/promote/${encodeURIComponent(deploymentId)}`,
       { method: "POST", headers: this.authHeaders(token) },
     );
-    const body = await res.text();
-    this.checkAuthError(res.status, body);
-    return { status: res.status };
+    return this.mutationReply(res, "promote");
   }
 
-  async rollback(projectId: string, deploymentId: string, token: string): Promise<{ status: number }> {
+  async rollback(projectId: string, deploymentId: string, token: string): Promise<MutationReply> {
     const res = await fetch(
       `${this.baseUrl}/v1/projects/${encodeURIComponent(projectId)}/rollback/${encodeURIComponent(deploymentId)}`,
       { method: "POST", headers: this.authHeaders(token) },
     );
-    const body = await res.text();
-    this.checkAuthError(res.status, body);
-    return { status: res.status };
+    return this.mutationReply(res, "rollback");
   }
 
   async getSettlementInfo(projectId: string, token: string): Promise<VercelProjectSettlementInfo> {
@@ -106,17 +124,22 @@ export class HttpVercelApiClient implements VercelApiClient {
     const body = await res.text();
     this.checkAuthError(res.status, body);
     if (!res.ok) {
-      throw new Error(`Vercel getSettlementInfo failed (${res.status}): ${body.slice(0, 200)}`);
+      throw new Error(`Vercel getSettlementInfo failed (${res.status})`);
     }
-    const json = JSON.parse(body) as {
-      targets?: { production?: { id?: string } };
-      lastAliasRequest?: unknown;
-    };
-    const lastAliasRequest = json.lastAliasRequest ? VercelAliasRequestSchema.parse(json.lastAliasRequest) : null;
-    return {
-      productionDeploymentId: json.targets?.production?.id ?? null,
-      lastAliasRequest,
-    };
+    try {
+      const json = JSON.parse(body) as {
+        targets?: { production?: { id?: string } };
+        lastAliasRequest?: unknown;
+      };
+      const lastAliasRequest = json.lastAliasRequest ? VercelAliasRequestSchema.parse(json.lastAliasRequest) : null;
+      return {
+        productionDeploymentId: json.targets?.production?.id ?? null,
+        lastAliasRequest,
+      };
+    } catch {
+      // JSON and schema errors can include excerpts of the provider response.
+      throw new Error("Invalid Vercel settlement response");
+    }
   }
 }
 
@@ -243,8 +266,9 @@ export class SerializedShellCoordinator {
     maxPolls?: number;
     pollIntervalMs?: number;
   }): Promise<SettlementResult> {
-    const maxPolls = params.maxPolls ?? 10;
-    const pollIntervalMs = params.pollIntervalMs ?? 250;
+    // The production pointer may lead the public alias by about three seconds.
+    const maxPolls = params.maxPolls ?? 60;
+    const pollIntervalMs = params.pollIntervalMs ?? 500;
     const expectedType = params.intent.action === "PROMOTE" ? "promote" : "rollback";
     const prevReqAt = params.intent.prev_last_alias_request?.requestedAt ?? 0;
     const startedMs = Date.parse(params.intent.started_at);
@@ -307,6 +331,8 @@ export class SerializedShellCoordinator {
         params.action === "PROMOTE"
           ? await this.vercel.promote(this.projectId, params.targetDeploymentId, params.token)
           : await this.vercel.rollback(this.projectId, params.targetDeploymentId, params.token);
+      // Stop sending. The caller still requires a newer, matching terminal alias job.
+      if (res.alreadyCurrent) return;
       if (params.action === "PROMOTE" && (res.status === 201 || res.status === 202)) return;
       if (params.action === "ROLLBACK" && res.status >= 200 && res.status < 300) return;
       if (res.status === 409) {
@@ -713,11 +739,30 @@ export class SerializedShellCoordinator {
       }
     }
 
-    const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, claim.etag);
+    // A failed promotion can leave the requested previous deployment live.
+    // Preserve the original identity for recovery because there is no new POST.
+    const unchanged = intent.action === "PROMOTE" && priorSettlement.outcome !== "succeeded" &&
+      priorSettlement.productionDeploymentId === intent.prev_deployment_id &&
+      params.rollbackTargetDeploymentId === intent.prev_deployment_id;
+    const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY,
+      unchanged ? { ...nextLease, intent } : nextLease, claim.etag);
 
     // Step 7: Rollback order = pointers first (when primary is up), then shell!
     if (params.primaryDbRecovered && params.primary) {
+      // This narrows the race. Ownership can still change between this read and the primary write.
+      if ((await this.readLease())?.etag !== updatedStored.etag) {
+        throw new SettlementFreezeError("Lease changed before pointer reversion");
+      }
       await params.primary.revertEditionPointersBeforeShellRollback(newEpoch);
+    }
+
+    if (unchanged) {
+      const confirmed = await this.waitForPositiveSettlement({ intent, token: params.newToken, maxPolls: 1 });
+      if (confirmed.outcome === "succeeded" || confirmed.productionDeploymentId !== intent.prev_deployment_id) {
+        throw new SettlementFreezeError("Previous deployment no longer confirmed. Lease retained.");
+      }
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, nextLease.lease_generation, updatedStored.etag);
+      return { status: "rolled_back", opId: intent.op_id, newEpoch, productionDeploymentId: intent.prev_deployment_id };
     }
 
     // Step 8: Execute Vercel Instant Rollback (POST /v1) with 409 backoff + positive settlement check
