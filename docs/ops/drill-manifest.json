@@ -3,7 +3,7 @@
     "expected_passed": 80
   },
   "tests/chaos/drill-02-wal-takeover-crash.test.ts": {
-    "expected_passed": 32
+    "expected_passed": 41
   },
   "tests/chaos/drill-03-concurrent-withdraw.test.ts": {
     "expected_passed": 34
@@ -18,7 +18,7 @@
     "expected_passed": 29
   },
   "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": {
-    "expected_passed": 33
+    "expected_passed": 37
   },
   "tests/chaos/drill-08-deletion-active-worker.test.ts": {
     "expected_passed": 22
