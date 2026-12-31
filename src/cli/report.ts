@@ -30,12 +30,14 @@ export function rows<T>(all: T[]): Rows<T> {
 const counter = z.number().int().nonnegative().max(MAX_COUNTER);
 /** `code` is a fixed word from this source tree, never text read from a store. */
 const ISSUE = z.object({
-  code: z.string().regex(/^[a-z][a-z0-9_]*$/), seq: counter.optional(), count: counter.optional(),
+  code: z.string().max(64).regex(/^[a-z][a-z0-9_]*$/), seq: counter.optional(), count: counter.optional(),
 }).strict();
 export type Issue = z.infer<typeof ISSUE>;
 
 const ISSUES = z.object({ total: z.number().int().nonnegative(), rows: z.array(ISSUE).max(ROW_LIMIT) }).strict();
-/** One line of printable ASCII that a CI log does not take for a command of its own. */
+/** A CI runner takes this for a command wherever it stands in a line, inside a JSON string too. */
+const ANYWHERE_COMMAND = "##[";
+/** One line of printable ASCII that a CI log does not take for a command from its first characters. */
 const LINE = z.string().max(300).regex(/^(?!\s*::)[\x20-\x7e]*$/);
 /** Every key a report has. What `data` may hold is the command's own shape. */
 const REPORT = z.object({
@@ -165,7 +167,7 @@ export class Collector {
             unchecked: ["what was read"], lines: [WITHHELD],
           };
         const whole = REPORT.safeParse(build(parts, findings.length > 0, forced));
-        if (whole.success) return whole.data;
+        if (whole.success && !JSON.stringify(whole.data).includes(ANYWHERE_COMMAND)) return whole.data;
       }
     } catch {
       // What was thrown is not repeated: its message can carry what was read.

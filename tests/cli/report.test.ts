@@ -211,6 +211,22 @@ describe("what is not in shape", () => {
     expect(report.data.rows).toEqual([{ seq: 1 }]);
   });
 
+  it("is withheld when a shape lets a CI command into the data", () => {
+    const out = new Collector();
+    out.data.note = `##[add-mask]${MARKER}`;
+    expectWithheld(out.report("ledger head", "staging", { shape: z.object({ note: z.string() }).strict() }));
+  });
+
+  it("drops a code too long for a summary line, and does not throw", () => {
+    const out = new Collector();
+    out.finding("a".repeat(300));
+    out.unknown("b".repeat(65));
+    const report = out.report("ledger head", "staging");
+    expectWithheld(report, "finding");
+    expect(report.findings.total).toBe(0);
+    expect(report.unknowns.rows).toEqual([{ code: "report_withheld" }]);
+  });
+
   it("keeps a finding that was made when the data is withheld", () => {
     const out = filled();
     out.finding("log_gap", 4);
@@ -254,6 +270,8 @@ describe("what is not in shape", () => {
     ["a line that is not text", (out) => void out.say({ marker: MARKER } as never)],
     ["a row that is nothing", (out) => void out.unknowns.push(undefined as never)],
     ["a line that starts a CI command", (out) => void out.say(`::error::${MARKER}`)],
+    ["a line that holds a CI command further in", (out) => void out.say(`x ##[error]${MARKER}`)],
+    ["an unchecked entry that holds a CI command", (out) => void out.unchecked.add(`##[group]${MARKER}`)],
     ["a line with a line break in it", (out) => void out.say(`x\n::error::${MARKER}`)],
     ["a line too long to be a fixed one", (out) => void out.say(MARKER.repeat(30))],
     ["more lines than a report has", (out) => {
