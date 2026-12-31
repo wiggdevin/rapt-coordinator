@@ -36,8 +36,8 @@ async function noGrant(w: ChaosWorld) {
   expect(w.primary.consumedApprovals.size).toBe(0);
 }
 async function frozen(w: ChaosWorld) {
-  await held(w);
   await noGrant(w);
+  return held(w);
 }
 const baseline: VercelAliasRequest = { fromDeploymentId: "dpl-0", toDeploymentId: previous,
   jobStatus: "succeeded", requestedAt: 1000, type: "promote" };
@@ -59,7 +59,12 @@ export function defineDrill01(stores: StoreFactory): void {
     "provider settlement, public alias propagation, conflicts, timeouts and token rotation on isolated staging",
     "lease and WAL runs over real R2/B2 under a per-case prefix",
   ]);
-  const world = () => makeWorld({ stores });
+  type Script = Partial<Pick<ChaosWorld["vercel"], "promoteStatuses" | "rollbackStatuses" | "settleAfterPolls" | "hangJobs">>;
+  function world(script: Script = {}) {
+    const w = makeWorld({ stores });
+    Object.assign(w.vercel, script);
+    return w;
+  }
   afterEach(() => {
     counts.scenarios++;
     vi.useRealTimers();
@@ -91,12 +96,19 @@ export function defineDrill01(stores: StoreFactory): void {
     }));
   }
   function takeover(w: ChaosWorld, token: string = TOKENS.takeover, holder = successor, timed = false) {
-    return track(w, w.newCoordinator().recoverOrEmergencyRollback({
+    const fresh = new SerializedShellCoordinator(PROJECT_ID, w.vercel, w.logA, w.newLedger(), w.clock.now);
+    return track(w, fresh.recoverOrEmergencyRollback({
       newHolderId: holder, newTokenId: "token-id-takeover", newToken: token,
       rollbackTargetDeploymentId: previous, rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: true,
       primary: w.primary, activeEditionMinShellVersions: ["1.0.0"],
       pollIntervalMs: timed ? 250 : 0, retryBackoffMs: timed ? 1000 : 0,
     }));
+  }
+  async function confirmRollback(w: ChaosWorld, work = takeover(w)) {
+    await expect(work).resolves.toMatchObject(rolledBack);
+    expect(w.vercel.productionDeploymentId).toBe(previous);
+    expect((await w.ledger.reconstruct()).epoch).toBe(2);
+    await released(w, recovered);
   }
   function rotate(w: ChaosWorld) {
     const token = "fixture-takeover-token-rotated";
@@ -104,25 +116,28 @@ export function defineDrill01(stores: StoreFactory): void {
     return token;
   }
   const retry = (w: ChaosWorld) => takeover(w, rotate(w), "holder-takeover-retry");
-  async function stranded(w = world()) {
-    let checks = 0;
-    w.primary.onValidate = () => {
-      if (++checks === 2) throw new SimulatedCrash("after settlement, before PROPOSE");
+  async function rollbackFrozen(w: ChaosWorld) {
+    expect(w.vercel.productionDeploymentId).toBe(target);
+    await clean(w, recovered);
+    return held(w, 2);
+  }
+  async function stranded(script: Script = {}, w = world()) {
+    const afterSettlement = w.primary.validateCalls + 2;
+    w.primary.onValidate = (_, call) => {
+      if (call === afterSettlement) throw new SimulatedCrash("after settlement, before PROPOSE");
       return undefined;
     };
     await expect(publish(w, { opId: "op-stranded" })).rejects.toBeInstanceOf(SimulatedCrash);
     w.primary.onValidate = null;
     expect(w.vercel.productionDeploymentId).toBe(target);
     await held(w);
+    Object.assign(w.vercel, script);
     return w;
   }
   async function failure(work: Promise<unknown>, type: new (...args: never[]) => Error = Error) {
-    try { await work; } catch (err) {
-      expect(err).toBeInstanceOf(type);
-      if (err instanceof Error) return err;
-      throw err;
-    }
-    throw new Error("Expected a rejection");
+    const error = await work.then(() => null, (e: unknown) => e);
+    expect(error).toBeInstanceOf(type);
+    return error as Error;
   }
   async function denied(work: Promise<unknown>, status: number) {
     const err = await failure(work, RevokedTokenError);
@@ -133,22 +148,19 @@ export function defineDrill01(stores: StoreFactory): void {
 
   describe("Drill 1: asynchronous promotion", () => {
     it.each([201, 202])("promote %i commits and activates once and releases the lease", async status => {
-      const w = world(), approval = makeApproval();
-      w.vercel.promoteStatuses = [status];
+      const w = world({ promoteStatuses: [status] }), approval = makeApproval();
       await expect(publish(w, { approval })).resolves.toMatchObject({
         status: "LIVE_VERIFIED", productionDeploymentId: target, ledgerSeq: 2,
       });
       expect(w.vercel.productionDeploymentId).toBe(target);
-      expect(results(w, "promote")).toEqual([String(status)]);
-      expect(results(w, "rollback")).toEqual([]);
+      expect(w.vercel.mutationCalls().map(describeCall)).toEqual([`promote:${status}`]);
       await released(w, { proposals: 1, commits: 1, aborts: 0 });
       expect(w.primary.pointers.get(approval.edition_id)?.approvalId).toBe(approval.approval_id);
       expect(w.primary.consumedApprovals.has(approval.approval_id)).toBe(true);
       expect(w.primary.trace.filter(t => t === "activate")).toHaveLength(1);
     });
     it.each([200, 500, 404])("rejects HTTP %i without retry or grant and retains the lease", async status => {
-      const w = world();
-      w.vercel.promoteStatuses = [status, 202];
+      const w = world({ promoteStatuses: [status, 202] });
       const err = await failure(publish(w));
       expect(err).not.toBeInstanceOf(SettlementFreezeError);
       expect(err).not.toBeInstanceOf(PublicationRejectedError);
@@ -161,8 +173,7 @@ export function defineDrill01(stores: StoreFactory): void {
       await frozen(w);
     });
     it("writes no proposal or decision before reading positive alias settlement", async () => {
-      const w = world(), v = w.vercel;
-      v.settleAfterPolls = 4;
+      const w = world({ settleAfterPolls: 4 }), v = w.vercel;
       let settled = false;
       w.logA.inject({ op: "putIfAbsent", times: Infinity, match: key => {
         if (key.startsWith("log/seq-") || key.startsWith("decisions/")) expect(settled).toBe(true);
@@ -185,26 +196,19 @@ export function defineDrill01(stores: StoreFactory): void {
       await released(w, { proposals: 1, commits: 1 });
     });
     it("settles at poll 60 and retains the lease at 61 until takeover", async () => {
-      const onTime = world(), late = world();
-      onTime.vercel.settleAfterPolls = 59;
-      late.vercel.settleAfterPolls = 60;
+      const onTime = world({ settleAfterPolls: 59 }), late = world({ settleAfterPolls: 60 });
       await expect(publish(onTime)).resolves.toMatchObject({ status: "LIVE_VERIFIED" });
       await expect(publish(late)).rejects.toThrow(SettlementFreezeError);
       for (const w of [onTime, late]) expect(results(w, "getSettlementInfo")).toHaveLength(61);
-      expect((await held(late)).intent.action).toBe("PROMOTE");
-      await noGrant(late);
+      expect((await frozen(late)).intent.action).toBe("PROMOTE");
       late.vercel.settleAfterPolls = 0;
-      await expect(takeover(late)).resolves.toMatchObject(rolledBack);
-      await released(late, recovered);
+      await confirmRollback(late);
     });
     it.each(failures)("a %s job on the previous deployment releases and allows retry", async outcome => {
-      const w = world(), v = w.vercel;
+      const w = world({ settleAfterPolls: 2 }), v = w.vercel;
       v.jobOutcome.promote = outcome;
-      v.settleAfterPolls = 2;
-      const err = await failure(publish(w), PublicationRejectedError);
-      expect(err.message).toContain(`outcome=${outcome}`);
-      expect(v.productionDeploymentId).toBe(previous);
-      expect(v.lastAliasRequest?.jobStatus).toBe(outcome);
+      expect((await failure(publish(w), PublicationRejectedError)).message).toContain(`outcome=${outcome}`);
+      expect(v).toMatchObject({ productionDeploymentId: previous, lastAliasRequest: { jobStatus: outcome } });
       expect(await rawLease(w)).toBeNull();
       await noGrant(w);
       expect(w.primary.trace).not.toContain("activate");
@@ -248,23 +252,19 @@ export function defineDrill01(stores: StoreFactory): void {
         : ["read@0", "read@0", "rollback@0", "rollback@1000", "read@1000", "read@1250"]);
     });
     it("promotes on the fifth attempt after four conflicts", async () => {
-      const w = world();
-      w.vercel.promoteStatuses = [409, 409, 409, 409, 202];
+      const w = world({ promoteStatuses: [409, 409, 409, 409, 202] });
       await expect(publish(w)).resolves.toMatchObject({ status: "LIVE_VERIFIED" });
       expect(results(w, "promote")).toEqual(["409", "409", "409", "409", "202"]);
       expect(accepted(w)).toHaveLength(1);
       await released(w);
     });
     it("five conflicts freeze promotion and block a second publisher", async () => {
-      const w = world();
-      w.vercel.promoteStatuses = Array(7).fill(409);
-      const err = await failure(publish(w), SettlementFreezeError);
-      expect(err.message).toMatch(/repeatedly returned 409/);
+      const w = world({ promoteStatuses: Array(7).fill(409) });
+      expect((await failure(publish(w), SettlementFreezeError)).message).toMatch(/repeatedly returned 409/);
       expect(results(w, "promote")).toEqual(Array(5).fill("409"));
       expect(accepted(w)).toHaveLength(0);
       expect(w.vercel.productionDeploymentId).toBe(previous);
-      expect((await held(w)).intent).toMatchObject({ action: "PROMOTE", prev_deployment_id: previous, target_deployment_id: target });
-      await noGrant(w);
+      expect((await frozen(w)).intent).toMatchObject({ action: "PROMOTE", prev_deployment_id: previous, target_deployment_id: target });
       expect(results(w, "getSettlementInfo")).toHaveLength(1);
       await expect(publish(w, { opId: "op-second", holderId: "second" })).rejects.toBeInstanceOf(PreconditionFailedError);
       expect(results(w, "promote")).toHaveLength(5);
@@ -272,12 +272,17 @@ export function defineDrill01(stores: StoreFactory): void {
   });
 
   describe("Drill 1: lost responses and stale jobs", () => {
+    async function stillFrozen(w: ChaosWorld) {
+      const before = w.vercel.mutationCalls();
+      await expect(takeover(w)).rejects.toBeInstanceOf(SettlementFreezeError);
+      expect(w.vercel.mutationCalls()).toEqual(before);
+      await frozen(w);
+    }
     async function lost(applied = false) {
-      const w = world();
-      if (applied) w.vercel.settleAfterPolls = 2;
+      const w = world({ settleAfterPolls: applied ? 2 : 0 });
       w.vercel.timeoutNext("promote", 1, applied);
       await expect(publish(w)).rejects.toBeInstanceOf(InjectedFault);
-      expect(results(w, "promote")).toEqual([applied ? "timeout-applied" : "timeout"]);
+      expect(w.vercel.mutationCalls().map(describeCall)).toEqual([applied ? "promote:timeout-applied" : "promote:timeout"]);
       await frozen(w);
       return w;
     }
@@ -299,9 +304,7 @@ export function defineDrill01(stores: StoreFactory): void {
       const w = await lost();
       expect(w.vercel.productionDeploymentId).toBe(previous);
       expect(accepted(w)).toEqual([]);
-      await expect(takeover(w)).rejects.toBeInstanceOf(SettlementFreezeError);
-      expect(w.vercel.mutationCalls().map(c => c.result)).toEqual(["timeout"]);
-      await frozen(w);
+      await stillFrozen(w);
     });
     it("stays frozen across two stale takeovers until a simulated operator abort and conditional release", async () => {
       const w = await lost(), stored = (await rawLease(w))!;
@@ -327,12 +330,10 @@ export function defineDrill01(stores: StoreFactory): void {
       await expect(publish(w)).rejects.toBeInstanceOf(InjectedFault);
       expect(w.vercel.productionDeploymentId).toBe(target);
       await frozen(w);
-      await expect(takeover(w)).resolves.toMatchObject(rolledBack);
-      await released(w);
+      await confirmRollback(w);
     });
     it("freezes a hanging job after three minutes until the provider confirms it", async () => {
-      const w = world(), v = w.vercel;
-      v.hangJobs = true;
+      const w = world({ hangJobs: true }), v = w.vercel;
       v.onPoll = () => w.clock.advance(60_000);
       const err = await failure(publish(w), SettlementFreezeError);
       v.onPoll = null;
@@ -340,17 +341,12 @@ export function defineDrill01(stores: StoreFactory): void {
       expect(results(w, "getSettlementInfo")).toHaveLength(4);
       expect(v.lastAliasRequest?.jobStatus).toBe("in-progress");
       await frozen(w);
-      const before = v.mutationCalls();
-      await expect(takeover(w)).rejects.toBeInstanceOf(SettlementFreezeError);
-      expect(v.mutationCalls()).toEqual(before);
-      await frozen(w);
+      await stillFrozen(w);
       v.hangJobs = false;
-      await expect(takeover(w)).resolves.toMatchObject(rolledBack);
-      await released(w, recovered);
+      await confirmRollback(w);
     });
     it("switches from poll exhaustion to stale escalation at exactly 180000 ms", async () => {
-      const w = world(), intent = intentFor(w);
-      w.vercel.hangJobs = true;
+      const w = world({ hangJobs: true }), intent = intentFor(w);
       await w.vercel.promote(PROJECT_ID, target, TOKENS.release);
       w.clock.advance(179999);
       await expect(poll(w, intent, 2)).rejects.toThrow(/did not settle within 2 polls/);
@@ -362,9 +358,7 @@ export function defineDrill01(stores: StoreFactory): void {
       const w = await lost();
       w.vercel.productionDeploymentId = target;
       w.vercel.lastAliasRequest = { ...ours, fromDeploymentId: "dpl-X", requestedAt: 9000 };
-      await expect(takeover(w)).rejects.toBeInstanceOf(SettlementFreezeError);
-      expect(w.vercel.mutationCalls().map(c => c.result)).toEqual(["timeout"]);
-      await frozen(w);
+      await stillFrozen(w);
     });
   });
 
@@ -386,15 +380,13 @@ export function defineDrill01(stores: StoreFactory): void {
     ];
     it.each(impostors)("rejects %s", async (_, production, request) => {
       const w = world();
-      w.vercel.productionDeploymentId = production;
-      w.vercel.lastAliasRequest = request;
+      Object.assign(w.vercel, { productionDeploymentId: production, lastAliasRequest: request });
       await expect(poll(w)).rejects.toThrow(SettlementFreezeError);
       expect(results(w, "getSettlementInfo")).toHaveLength(3);
     });
     it.each(["succeeded", ...failures] as const)("settles a matching %s job immediately", async jobStatus => {
       const w = world(), productionDeploymentId = jobStatus === "succeeded" ? target : previous;
-      w.vercel.productionDeploymentId = productionDeploymentId;
-      w.vercel.lastAliasRequest = { ...ours, jobStatus };
+      Object.assign(w.vercel, { productionDeploymentId, lastAliasRequest: { ...ours, jobStatus } });
       await expect(poll(w)).resolves.toEqual({ settled: true, outcome: jobStatus, productionDeploymentId });
       expect(results(w, "getSettlementInfo")).toHaveLength(1);
     });
@@ -411,6 +403,9 @@ export function defineDrill01(stores: StoreFactory): void {
 
   describe("Drill 1: token revocation", () => {
     const codes = [401, 403] as const;
+    function revokeAfter(w: ChaosWorld, reads: number, token: string, code: 401 | 403) {
+      w.vercel.onPoll = () => { if (--reads === 0) w.vercel.revokeToken(token, code); };
+    }
     it.each(codes)("denied baseline (%i) creates no lease", async status => {
       const w = world();
       w.vercel.revokeToken(TOKENS.release, status);
@@ -422,32 +417,25 @@ export function defineDrill01(stores: StoreFactory): void {
     });
     it.each(codes)("denied promote (%i) retains the lease without moving the alias", async status => {
       const w = world(), v = w.vercel;
-      v.onPoll = () => v.revokeToken(TOKENS.release, status);
+      revokeAfter(w, 1, TOKENS.release, status);
       await denied(publish(w), status);
-      v.onPoll = null;
       expect(v.mutationCalls().map(describeCall)).toEqual([`promote:denied-${status}`]);
       expect(accepted(w)).toEqual([]);
-      expect(v.productionDeploymentId).toBe(previous);
-      expect(v.lastAliasRequest?.requestedAt).toBe(1000);
-      expect((await held(w)).dispatch).toMatchObject({ phase: "REJECTED", refusals: [status] });
-      await noGrant(w);
+      expect(v).toMatchObject({ productionDeploymentId: previous, lastAliasRequest: baseline });
+      expect((await frozen(w)).dispatch).toMatchObject({ phase: "REJECTED", refusals: [status] });
       await denied(publish(w, { opId: "op-retry" }), status);
       expect(accepted(w)).toEqual([]);
     });
     it.each(codes)("revocation during settlement (%i) allows a valid takeover", async status => {
-      const w = world(), v = w.vercel;
-      v.settleAfterPolls = 3;
-      let polls = 0;
-      v.onPoll = () => { if (++polls === 2) v.revokeToken(TOKENS.release, status); };
+      const w = world({ settleAfterPolls: 3 }), v = w.vercel;
+      revokeAfter(w, 2, TOKENS.release, status);
       await denied(publish(w), status);
-      v.onPoll = null;
       expect(v.calls.filter(c => c.tokenLabel === "release").map(describeCall)).toEqual([
         "getSettlementInfo:succeeded", "promote:202", "getSettlementInfo:in-progress", `getSettlementInfo:denied-${status}`,
       ]);
       await frozen(w);
-      await expect(takeover(w)).resolves.toMatchObject(rolledBack);
+      await confirmRollback(w);
       expect(accepted(w).map(c => `${c.tokenLabel}:${c.method}`)).toEqual(["release:promote", "takeover:rollback"]);
-      await released(w, recovered);
       expect(w.primary.pointers.size).toBe(0);
     });
     it.each(codes)("revoked takeover (%i) changes nothing before rotation", async status => {
@@ -459,21 +447,17 @@ export function defineDrill01(stores: StoreFactory): void {
       expect(await rawLease(w)).toEqual(before);
       await noGrant(w);
       expect(w.vercel.productionDeploymentId).toBe(target);
-      await expect(takeover(w, rotate(w))).resolves.toMatchObject(rolledBack);
+      await confirmRollback(w, takeover(w, rotate(w)));
       expect(calls(w, "rollback").map(c => c.tokenLabel)).toEqual(["takeover-rotated"]);
-      await released(w);
     });
     it.each(codes)("denied rollback POST (%i) retains the epoch and takeover lease", async status => {
       const w = await stranded();
-      let polls = 0;
-      w.vercel.onPoll = () => { if (++polls === 2) w.vercel.revokeToken(TOKENS.takeover, status); };
+      revokeAfter(w, 2, TOKENS.takeover, status);
       await denied(takeover(w), status);
       expect(results(w, "rollback")).toEqual([`denied-${status}`]);
       expect(accepted(w).map(c => c.method)).toEqual(["promote"]);
-      expect(w.vercel.productionDeploymentId).toBe(target);
-      expect(await held(w, 2)).toMatchObject({ dispatch: { phase: "REJECTED", refusals: [status] },
+      expect(await rollbackFrozen(w)).toMatchObject({ dispatch: { phase: "REJECTED", refusals: [status] },
         intent: { action: "ROLLBACK", prev_deployment_id: target, target_deployment_id: previous, expected_epoch: 2 } });
-      await clean(w, recovered);
       expect((await w.ledger.reconstruct()).epoch).toBe(2);
       expect(w.primary.revertCalls).toEqual([2]);
     });
@@ -481,7 +465,7 @@ export function defineDrill01(stores: StoreFactory): void {
       const w = world();
       await denied(publish(w, { token: TOKENS.agent }), 403);
       expect(await rawLease(w)).toBeNull();
-      await stranded(w);
+      await stranded({}, w);
       const before = accepted(w);
       await denied(takeover(w, TOKENS.agent), 403);
       expect(accepted(w)).toEqual(before);
@@ -498,9 +482,7 @@ export function defineDrill01(stores: StoreFactory): void {
       await noGrant(w);
     });
     it.each([200, 201, 202])("accepts rollback %i and releases after settlement", async status => {
-      const w = await stranded();
-      w.vercel.rollbackStatuses = [status];
-      w.vercel.settleAfterPolls = 3;
+      const w = await stranded({ rollbackStatuses: [status], settleAfterPolls: 3 });
       await expect(takeover(w)).resolves.toEqual({ ...rolledBack, opId: "op-stranded" });
       expect(results(w, "rollback")).toEqual([String(status)]);
       expect(w.vercel.lastAliasRequest).toMatchObject({ type: "rollback", fromDeploymentId: target,
@@ -508,22 +490,16 @@ export function defineDrill01(stores: StoreFactory): void {
       await released(w, recovered);
     });
     it("retries three conflicts and rolls back within one epoch", async () => {
-      const w = await stranded();
-      w.vercel.rollbackStatuses = [409, 409, 409, 201];
-      await expect(takeover(w)).resolves.toMatchObject(rolledBack);
+      const w = await stranded({ rollbackStatuses: [409, 409, 409, 201] });
+      await confirmRollback(w);
       expect(results(w, "rollback")).toEqual(["409", "409", "409", "201"]);
-      await released(w, recovered);
     });
     async function conflicts(total: number) {
-      const w = await stranded();
-      w.vercel.rollbackStatuses = Array(total).fill(409);
-      const err = await failure(takeover(w), SettlementFreezeError);
-      expect(err.message).toMatch(/ROLLBACK to dpl-A repeatedly returned 409/);
+      const w = await stranded({ rollbackStatuses: Array(total).fill(409) });
+      expect((await failure(takeover(w), SettlementFreezeError)).message).toMatch(/ROLLBACK to dpl-A repeatedly returned 409/);
       expect(results(w, "rollback")).toEqual(Array(5).fill("409"));
-      expect(w.vercel.productionDeploymentId).toBe(target);
-      expect(await held(w, 2)).toMatchObject({ intent: { action: "ROLLBACK" },
+      expect(await rollbackFrozen(w)).toMatchObject({ intent: { action: "ROLLBACK" },
         dispatch: { phase: "REJECTED", refusals: Array(5).fill(409) } });
-      await clean(w, recovered);
       return w;
     }
     it("stops after five conflicts even when the alias stays busy", async () => {
@@ -532,53 +508,40 @@ export function defineDrill01(stores: StoreFactory): void {
     it("guarantee: a fresh takeover completes a rollback on persisted proof that every POST was rejected, not on elapsed time", async () => {
       const w = await conflicts(5);
       expect(w.vercel.rollbackStatuses).toEqual([]);
-      await expect(retry(w)).resolves.toMatchObject(rolledBack);
-      expect(w.vercel.productionDeploymentId).toBe(previous);
+      await confirmRollback(w, retry(w));
       expect(results(w, "rollback")).toEqual([...Array(5).fill("409"), "201"]);
-      await released(w, recovered);
     });
     it("a timed out rollback without proof stays frozen past the stale window", async () => {
       const w = await stranded();
       w.vercel.timeoutNext("rollback", 1, false);
       await expect(takeover(w)).rejects.toBeInstanceOf(InjectedFault);
       const before = await rawLease(w);
-      expect((await held(w, 2)).dispatch?.phase).toBe("DISPATCHING");
+      expect((await rollbackFrozen(w)).dispatch?.phase).toBe("DISPATCHING");
       w.clock.advance(VERCEL_STALE_JOB_MS * 2);
       await expect(retry(w)).rejects.toBeInstanceOf(SettlementFreezeError);
       expect(await rawLease(w)).toEqual(before);
       expect(results(w, "rollback")).toEqual(["timeout"]);
     });
     it("rollback 500 retains the advanced epoch and lease without retry", async () => {
-      const w = await stranded();
-      w.vercel.rollbackStatuses = [500, 201];
+      const w = await stranded({ rollbackStatuses: [500, 201] });
       await expect(takeover(w)).rejects.toThrow(/ROLLBACK rejected \(500\)/);
       expect(results(w, "rollback")).toEqual(["500"]);
-      expect(w.vercel.productionDeploymentId).toBe(target);
-      await held(w, 2);
-      await clean(w);
+      await rollbackFrozen(w);
       expect((await w.ledger.reconstruct()).epoch).toBe(2);
     });
     it.each(failures)("a %s rollback freezes and excludes other publishers", async outcome => {
-      const w = await stranded();
+      const w = await stranded({ settleAfterPolls: 1 });
       w.vercel.jobOutcome.rollback = outcome;
-      w.vercel.settleAfterPolls = 1;
-      const err = await failure(takeover(w), SettlementFreezeError);
-      expect(err.message).toContain(`outcome=${outcome}`);
-      expect(w.vercel.productionDeploymentId).toBe(target);
-      expect(w.vercel.lastAliasRequest).toMatchObject({ type: "rollback", jobStatus: outcome });
-      await held(w, 2);
-      await clean(w, recovered);
+      expect((await failure(takeover(w), SettlementFreezeError)).message).toContain(`outcome=${outcome}`);
+      expect(w.vercel).toMatchObject({ productionDeploymentId: target, lastAliasRequest: { type: "rollback", jobStatus: outcome } });
+      await rollbackFrozen(w);
       await expect(publish(w, { opId: "op-during-freeze" })).rejects.toBeInstanceOf(PreconditionFailedError);
     });
     it("escalates a stale rollback and retains the takeover lease", async () => {
-      const w = await stranded();
+      const w = await stranded({ hangJobs: true });
       w.vercel.onPoll = () => w.clock.advance(90_000);
-      w.vercel.hangJobs = true;
-      const err = await failure(takeover(w), SettlementFreezeError);
-      expect(err.message).toMatch(/3-min stale threshold/);
-      expect(w.vercel.productionDeploymentId).toBe(target);
-      await held(w, 2);
-      await clean(w);
+      expect((await failure(takeover(w), SettlementFreezeError)).message).toMatch(/3-min stale threshold/);
+      await rollbackFrozen(w);
     });
     it("finishes a confirmed rollback after timeout without resending or advancing the epoch again", async () => {
       const w = await stranded();
@@ -586,11 +549,8 @@ export function defineDrill01(stores: StoreFactory): void {
       await expect(takeover(w)).rejects.toBeInstanceOf(InjectedFault);
       expect(w.vercel.productionDeploymentId).toBe(previous);
       await held(w, 2);
-      await expect(takeover(w, TOKENS.takeover, "second")).resolves.toMatchObject(rolledBack);
-      expect(w.vercel.productionDeploymentId).toBe(previous);
+      await confirmRollback(w, takeover(w, TOKENS.takeover, "second"));
       expect(results(w, "rollback")).toEqual(["timeout-applied"]);
-      expect((await w.ledger.reconstruct()).epoch).toBe(2);
-      await released(w, recovered);
     });
     it.each(["succeeded", ...failures] as const)("concurrent withdrawal causes reversion, rollback %s", async outcome => {
       const w = world(), ok = outcome === "succeeded";
@@ -627,8 +587,7 @@ export function defineDrill01(stores: StoreFactory): void {
       await noGrant(w);
     });
     it("concurrent publishers produce one promotion, one COMMIT and one 412", async () => {
-      const w = world();
-      w.vercel.settleAfterPolls = 2;
+      const w = world({ settleAfterPolls: 2 });
       const attempts = await Promise.allSettled([publish(w), publish(w, second())]);
       expect(attempts.filter(r => r.status === "fulfilled")).toHaveLength(1);
       conflict(attempts.find(r => r.status === "rejected")?.reason);
