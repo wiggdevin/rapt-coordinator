@@ -272,7 +272,7 @@ describe("Vercel alias settlement", () => {
     provider.lastAliasRequest!.jobStatus = "failed";
     provider.productionDeploymentId = "dpl-A";
     provider.rollbackOutcome = "failed";
-    const target = action === "PROMOTE" ? "dpl-C" : "dpl-A";
+    const target = action === "PROMOTE" ? "dpl-C" : "dpl-B";
     await expect(coord.recoverOrEmergencyRollback({
       newHolderId: "operator", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: target,
       rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: false, activeEditionMinShellVersions: [],
@@ -1619,11 +1619,14 @@ it.each(["outcome", "target", "height", "epoch"])("checks rollback %s before fin
   const state = await ledger.reconstruct();
   vi.spyOn(ledger, "reconstruct").mockResolvedValue({ ...state, epoch: fault === "epoch" ? 0 : 1,
     logASeq: fault === "height" ? 1 : 0 });
-  if (fault === "outcome") provider.lastAliasRequest!.jobStatus = "failed";
+  if (fault === "outcome") {
+    provider.lastAliasRequest!.jobStatus = "failed";
+    provider.productionDeploymentId = "dpl-A";
+  }
   const abort = vi.spyOn(ledger, "tryAbortGrant").mockRejectedValue(new Error("new takeover"));
-  const retry = fault === "outcome" || fault === "target";
+  const retry = fault === "outcome";
   await expect(coord.recoverOrEmergencyRollback(successor(fault === "target" ? "dpl-C" : "dpl-B")))
-    .rejects.toThrow(retry ? /new takeover/ : /epoch not witnessed/);
+    .rejects.toThrow(retry ? /new takeover/ : fault === "target" ? /Signed takeover target required/ : /epoch not witnessed/);
   expect(abort).toHaveBeenCalledTimes(retry ? 1 : 0);
   expect(await coord.readLease()).toEqual(held);
   expect(provider.rollbackCalls).toEqual([]);
@@ -1678,6 +1681,33 @@ async function reinstateEdition(ledger: TwoPhaseLedger, epoch: number) {
   await ledger.commitGrant({ op_id: "restore", epoch, ref_seq: entry.seq });
 }
 
+it.each(["REINSTATE_EDITION", "REINSTATE_COPY"] as const)("guards %s with the coordinator's shell store", async op_type => {
+  const f = publication();
+  const shell = new InMemoryObjectStore();
+  const coord = new SerializedShellCoordinator("fixture", f.provider, shell, f.ledger);
+  const payload = op_type === "REINSTATE_EDITION" ? { edition_id: "ed" } : { copy_id: "copy" };
+  const { entry } = await f.ledger.proposeGrant({ op_id: "restore", op_type, epoch: 1, payload });
+  const request = { op_id: "restore", ref_seq: entry.seq, epoch: 1 };
+  const { etag } = await coord.acquireLease({ holderId: "publisher", tokenId: "release", intent: {
+    intent_id: "held", op_id: "held-op", publication_rev: 1, expected_epoch: 1, action: "PROMOTE",
+    prev_deployment_id: "dpl-A", target_deployment_id: "dpl-B",
+    prev_last_alias_request: null, started_at: new Date().toISOString(),
+  } });
+  await expect(coord.commitReinstatement(request)).rejects.toThrow(/Shell lease held/);
+  expect(await f.ledger.getDecision("restore")).toBeNull();
+  const pending = await writeLease(shell, SHELL_LEASE_KEY, { state: "released", generation: 1, pointers_pending_epoch: 1 }, etag);
+  await expect(coord.commitReinstatement(request)).rejects.toThrow(/pointer reconciliation required/);
+  expect(await f.ledger.getDecision("restore")).toBeNull();
+  await releaseLease(shell, SHELL_LEASE_KEY, 1, pending.etag);
+  await expect(coord.commitReinstatement(request)).resolves.toMatchObject({ witnessed: true });
+});
+
+it("refuses a pointer proposal through the reinstatement entry point", async () => {
+  const f = publication();
+  await expect(f.coord.commitReinstatement(await proposeEdition(f.ledger))).rejects.toBeInstanceOf(PreconditionFailedError);
+  expect(await f.ledger.getDecision("edition")).toBeNull();
+});
+
 function reinstateBeforeEpoch(ledger: TwoPhaseLedger) {
   const record = ledger.recordRestriction.bind(ledger);
   vi.spyOn(ledger, "recordRestriction").mockImplementationOnce(async request => {
@@ -1721,7 +1751,10 @@ it("checks the edition minimum of a COMMIT completed during reconciliation", asy
 it.each(["match", "other target", "failed", "promote"])("settles only a matching completed rollback (%s)", async mode => {
   const f = await heldMutation(mode === "promote" ? "PROMOTE" : "ROLLBACK");
   await f.ledger.commitGrant(await proposeEdition(f.ledger));
-  if (mode === "failed") f.provider.lastAliasRequest!.jobStatus = "failed";
+  if (mode === "failed") {
+    f.provider.lastAliasRequest!.jobStatus = "failed";
+    f.provider.productionDeploymentId = "dpl-A";
+  }
   const held = await f.coord.readLease();
   f.fake.requests.length = 0;
   const recovery = f.coord.recoverOrEmergencyRollback({
@@ -1765,8 +1798,8 @@ describe("takeover target authorization", () => {
         ...successor(target, online ? f.primary : undefined), rollbackTargetShellVersion: "2.0.0",
         targetAuthorization: {
           purpose: "takeover-target" as const, intent_id: lease.intent.intent_id, project_id: "fixture",
-          source_deployment_id: "dpl-B", target_deployment_id: target, target_shell_version: "2.0.0",
-          expected_epoch: 2, lease_generation: lease.lease_generation + 1, primary_available: online,
+          source_deployment_id: f.provider.productionDeploymentId!, target_deployment_id: target, target_shell_version: "2.0.0",
+          expected_epoch: lease.intent.expected_epoch, lease_generation: lease.lease_generation + 1, primary_available: online,
           expires_at: new Date(now.getTime() + 60000).toISOString(), nonce: "choice", signature: "fixture",
         },
       };
@@ -1805,9 +1838,19 @@ describe("takeover target authorization", () => {
     expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe(outcome === "succeeded" ? "SETTLED" : "ACCEPTED");
     if (reinstate) await reinstateEdition(f.ledger, 2);
     f.provider.rollbackOutcome = "succeeded";
-    await expect(f.retry({
-      ...successor("dpl-C", f.primary), rollbackTargetShellVersion: reinstate ? "2.0.0" : "1.0.0",
-    })).resolves.toMatchObject({ status: "rolled_back", newEpoch: 3, productionDeploymentId: "dpl-C" });
+    if (outcome === "succeeded" && reinstate) {
+      await expect(f.recover(f.primary)).rejects.toBeInstanceOf(IncompatibleShellError);
+    }
+    const request = await f.choice();
+    if (!reinstate) request.rollbackTargetShellVersion = request.targetAuthorization.target_shell_version = "1.0.0";
+    const held = await f.coord.readLease();
+    await expect(f.retry({ ...request, targetAuthorization: undefined })).rejects.toThrow(/Signed takeover target required/);
+    expect(await f.coord.readLease()).toEqual(held);
+    expect((await f.ledger.reconstruct()).epoch).toBe(2);
+    await expect(f.retry(request)).resolves.toMatchObject({
+      status: "rolled_back", newEpoch: 3, productionDeploymentId: "dpl-C",
+    });
+    expect(f.verify).toHaveBeenCalledExactlyOnceWith(request.targetAuthorization);
     expect(f.provider.rollbackCalls).toEqual(["dpl-A", "dpl-C"]);
     expect(f.provider.lastAliasRequest).toMatchObject({ fromDeploymentId: live, toDeploymentId: "dpl-C" });
     expect(f.revert.mock.calls).toEqual([[2], [3]]);
@@ -1832,17 +1875,54 @@ describe("takeover target authorization", () => {
     expect((await f.ledger.reconstruct()).epoch).toBe(2);
   });
 
-  it.each(["promotion", "accepted rollback"])("refuses target authorization on a held %s", async phase => {
-    const f = await takeover();
-    if (phase === "accepted rollback") {
+  it.each(["missing verifier", "bad signature", "source", "version", "generation", "production", "alias drift"])(
+    "refuses a post-settlement replacement with %s", async fault => {
+      const f = await takeover();
       f.provider.rollbackOutcome = "failed";
       await expect(f.recover(f.primary)).rejects.toThrow("outcome=failed");
-      f.provider.rollbackOutcome = "succeeded";
-    }
+      const held = await f.coord.readLease();
+      const before = await f.ledger.reconstruct();
+      const request = await f.choice();
+      if (fault === "bad signature") f.verify.mockResolvedValueOnce(false);
+      if (fault === "source") request.targetAuthorization.source_deployment_id = "other";
+      if (fault === "version") request.targetAuthorization.target_shell_version = "3.0.0";
+      if (fault === "generation") request.targetAuthorization.lease_generation++;
+      if (fault === "production") f.provider.productionDeploymentId = request.targetAuthorization.source_deployment_id = "other";
+      if (fault === "alias drift") f.verify.mockImplementationOnce(async () => {
+        f.provider.lastAliasRequest!.requestedAt++;
+        return true;
+      });
+      const retry = fault === "missing verifier" ? f.coord.recoverOrEmergencyRollback.bind(f.coord) : f.retry;
+      const error = fault === "production" ? /settlement disagrees/ :
+        fault === "alias drift" ? /baseline changed/ : /authorization rejected/;
+      await expect(retry(request)).rejects.toThrow(error);
+      expect(await f.coord.readLease()).toEqual(held);
+      expect((await f.ledger.reconstruct()).epoch).toBe(before.epoch);
+      expect(f.revert).toHaveBeenCalledOnce();
+      expect(f.send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("requires renewal if a post-settlement choice expires during pointer reversion", async () => {
+    const f = await takeover();
+    f.provider.rollbackOutcome = "skipped";
+    await expect(f.recover(f.primary)).rejects.toThrow("outcome=skipped");
+    const request = await f.choice();
+    f.revert.mockImplementationOnce(async () => { f.now.setTime(Date.parse(request.targetAuthorization.expires_at)); });
+    await expect(f.retry(request)).rejects.toThrow(/expired/);
+    expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("EPOCH_WITNESSED");
+    await expect(f.retry({ ...request, targetAuthorization: undefined })).rejects.toThrow(/Signed takeover target required/);
+    expect(f.send).toHaveBeenCalledOnce();
+    f.provider.rollbackOutcome = "succeeded";
+    await expect(f.retry(await f.choice())).resolves.toMatchObject({ newEpoch: 3, productionDeploymentId: "dpl-C" });
+  });
+
+  it("refuses target authorization on a held promotion", async () => {
+    const f = await takeover();
     const held = await f.coord.readLease();
     f.revert.mockClear();
     f.send.mockClear();
-    await expect(f.retry(await f.choice())).rejects.toThrow(/No idle takeover/);
+    await expect(f.retry(await f.choice())).rejects.toThrow(/No eligible takeover/);
     expect(await f.coord.readLease()).toEqual(held);
     expect(f.revert).not.toHaveBeenCalled();
     expect(f.send).not.toHaveBeenCalled();
@@ -1927,6 +2007,45 @@ describe("takeover target authorization", () => {
     expect(after.logASeq).toBe(state.logASeq);
     expect(after.withdrawnEditions.has("ed")).toBe(false);
     expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it.each(["claim", "dispatch"])("reconstructs after the final provider read before %s", async phase => {
+    const f = await takeover();
+    await f.interrupt();
+    const held = await f.coord.readLease();
+    const request = await f.choice();
+    request.rollbackTargetShellVersion = request.targetAuthorization.target_shell_version = "1.5.0";
+    const read = f.provider.getSettlementInfo.bind(f.provider);
+    const schedule = () => {
+      vi.spyOn(f.provider, "getSettlementInfo").mockImplementationOnce(async (...args) => {
+        await reinstateEdition(f.ledger, 2);
+        return read(...args);
+      });
+    };
+    if (phase === "claim") schedule();
+    else f.revert.mockImplementationOnce(async () => schedule());
+    await expect(f.retry(request)).rejects.toBeInstanceOf(IncompatibleShellError);
+    if (phase === "claim") expect(await f.coord.readLease()).toEqual(held);
+    else expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("EPOCH_WITNESSED");
+    expect(f.send).not.toHaveBeenCalled();
+    await expect(f.retry(await f.choice("dpl-D"))).resolves.toMatchObject({ productionDeploymentId: "dpl-D", newEpoch: 2 });
+  });
+
+  it("holds a dispatch write lost before the HTTP call even with a signed replacement", async () => {
+    const f = await takeover();
+    const write = f.logA.putIfMatch.bind(f.logA);
+    vi.spyOn(f.logA, "putIfMatch").mockImplementation(async (key, body, etag) => {
+      const result = await write(key, body, etag);
+      if (key === SHELL_LEASE_KEY && JSON.parse(body).dispatch?.phase === "DISPATCHING") throw new Error("interrupted");
+      return result;
+    });
+    await expect(f.recover(f.primary)).rejects.toThrow("interrupted");
+    const held = await f.coord.readLease();
+    expect(held?.lease.dispatch?.phase).toBe("DISPATCHING");
+    await expect(f.retry(await f.choice())).rejects.toThrow(/did not settle/);
+    await expect(f.recover(f.primary)).rejects.toThrow(/did not settle/);
+    expect(await f.coord.readLease()).toEqual(held);
+    expect(f.send).not.toHaveBeenCalled();
   });
 
   it("checks compatibility after a new claim before reverting pointers", async () => {
