@@ -120,7 +120,8 @@ the requirement on that operation. All of these come before the call:
   project itself. If it does not, keep frozen and escalate.
 - The leased request has
   [positively settled](stuck-shell-lease.md#what-a-protected-inspection-must-show).
-  If delivery cannot be established, keep the lease and escalate.
+  For an idle takeover, verify the [dispatch evidence](#compatibility-retry)
+  instead. If neither can be established, keep the lease and escalate.
 - For a `COMMIT`,
   [complete it](stuck-shell-lease.md#a-commit-the-primary-has-not-activated)
   first. For an absent decision on a `PROMOTE`, seal and verify the `ABORT`. A
@@ -138,6 +139,7 @@ The call is `coordinator.recoverOrEmergencyRollback`:
 | --- | --- |
 | `newHolderId`, `newTokenId`, `newToken` | The new holder and its new token, injected in the protected environment. |
 | `rollbackTargetDeploymentId`, `rollbackTargetShellVersion` | The chosen target. |
+| `targetAuthorization` | Only for an idle takeover choosing or renewing a replacement. See [compatibility retry](#compatibility-retry). |
 | `activeEditionMinShellVersions` | Every active edition, each with its minimum shell version. |
 | `primaryDbRecovered`, `primary` | Primary down: `false`, no `primary`, and a ledger built **without** `primaryHook`. Primary up: `true` and a real adapter. |
 | `primaryPointerActivatedAndApprovalConsumed` | Only what a real adapter has confirmed. |
@@ -151,23 +153,50 @@ as a check of the whole ledger. A signed ledger still needs a full `audit()`.
 | --- | --- |
 | `status: "rolled_back"` | Done. [Confirm](#confirm-recovery). |
 | `status: "blocked_pending_primary_activation"` | A `COMMIT` exists and the primary has not confirmed it. Nothing was rolled back. The lease now carries the new holder and token. [Complete the COMMIT](stuck-shell-lease.md#a-commit-the-primary-has-not-activated). Then choose the target again from a new edition set. A rollback after that is a separate authorized run. |
-| `IncompatibleShellError` | The shell is unchanged and the lease is still held. The epoch may have risen and the holder may have changed. Read both again. Choose a newer compatible target with valid signed authorization and repeat all takeover checks. If the epoch is higher, follow [compatibility retry](#compatibility-retry). If no target fits, keep frozen and escalate. Never withdraw an edition to roll back. |
+| `IncompatibleShellError` | The shell is unchanged and the lease is still held. The epoch may have risen and the holder may have changed. Read both again. Choose a newer compatible target with valid signed authorization and repeat all takeover checks. Follow [compatibility retry](#compatibility-retry) for the recorded intent and phase. If no target fits, keep frozen and escalate. Never withdraw an edition to roll back. |
 | `did not settle` or `stale threshold` **before** the rollback was sent | The old request has not settled. That does not prove it was never sent. Keep the lease and escalate: [stuck shell lease](stuck-shell-lease.md). |
 | `COMMIT not confirmed for this pointer. Lease retained.` | The run stopped before any rollback. The `COMMIT`'s witness, approval or pointer could not be confirmed. Do not put it down to a withdrawal. If `pendingLogACommits` holds the `op_id`, Witness B must be restored and the `COMMIT` witnessed before another run. Otherwise it is an evidence failure: freeze and escalate. |
-| Another error, and `readLease()` shows the same `intent_id` as before the call | This run sent no rollback. Find the cause before another run. For `Stale epoch`, see [afterwards](#afterwards). |
-| Any error once `readLease()` shows the new `ROLLBACK` intent, for example `EPOCH_INCREMENT to N was NOT confirmed by Witness B ...`, repeated 409, `Vercel ROLLBACK rejected (status)`, or a settlement, network, token, storage, hook or pointer-revert error | **Do not run again on the error.** It does not say whether Vercel got the request. Read the lease again and query settlement for a [matching](stuck-shell-lease.md#what-a-protected-inspection-must-show) `rollback` to your target. The last request may still be the old `promote`. Succeeded, and production on the target: only the [release](stuck-shell-lease.md#manual-release-last-resort) is left. `failed` or `skipped`, and production unchanged: a new run is allowed. Pending, absent or disagreeing: keep the lease and escalate for human verification. |
+| Another error with the original `PROMOTE` intent still held | This run sent no rollback. Find the cause before another run. For `Stale epoch`, see [afterwards](#afterwards). |
+| An error with a `ROLLBACK` intent outside the [idle phases](#compatibility-retry) | **Do not run again on the error.** It does not say whether Vercel got the request. Read the lease again and query settlement for a [matching](stuck-shell-lease.md#what-a-protected-inspection-must-show) `rollback` to your target. The last request may still be the old `promote`. Succeeded, and production on the target: only the [release](stuck-shell-lease.md#manual-release-last-resort) is left. `failed` or `skipped`, and production unchanged: a new run is allowed. Pending, absent or disagreeing: keep the lease and escalate for human verification. |
 | `Vercel rollback did not succeed (outcome=failed ...)` or `skipped` | Vercel ran it and it failed. Confirm that production is unchanged and fix the cause before another run. |
 
 #### Compatibility retry
 
-A takeover can refuse a target with `IncompatibleShellError` after Witness B
-confirms the new epoch. Only for this refusal may a new takeover proceed above
-`intent.expected_epoch`. Verify that the higher epoch is the one witnessed
-for that takeover, the lease still holds the original intent with no dispatch
-journal, and the run stopped before reverting pointers or sending a rollback.
-Confirm production is unchanged. If any of this is uncertain, keep frozen and
-escalate. Repeat all [takeover checks](#lease-held-the-takeover) for the current
-holder and a newer compatible target with valid signed authorization.
+Keep the lease. Repeat the [takeover checks](#lease-held-the-takeover) with
+the current holder, all active editions and a compatible authorized target.
+Never withdraw an edition to make a target fit. If the original intent is
+still held and the epoch has not risen, apply the normal takeover checks.
+For a witnessed `EPOCH_INCREMENT`, verify its operation ID
+`epoch-inc-<epoch>-<intent_id>` using the new epoch and the **original**
+leased intent ID from the takeover record. Confirm the epoch value and witness sequence. Freeze and escalate
+on any uncertainty.
+
+- **Original intent, ledger ahead of `intent.expected_epoch`.** Only proceed
+  after `IncompatibleShellError` for that exact witnessed increment. Confirm
+  the original intent has no dispatch journal, production is unchanged, and
+  the run stopped before pointer reversion and dispatch. Choose the compatible
+  target for a fresh takeover.
+- **Held `ROLLBACK` with `dispatch.context.kind` equal to `takeover`.** Match
+  `dispatch.context.epoch_op_id` and `dispatch.epoch_seq` to that increment.
+  The ledger must still be at `intent.expected_epoch`. Production and the last
+  alias request must match the stored baseline. A replacement is possible at
+  `EPOCH_WITNESSED` or at `REJECTED` with only recorded 401, 403 or 409
+  refusals. Pointer reversion may already have run. It is idempotent at this
+  epoch. In any other phase keep the target fixed and require settlement.
+
+For the idle rollback, obtain a signed `targetAuthorization` with purpose
+`takeover-target`, the project, current held intent ID, previous live deployment,
+replacement deployment and shell version, current epoch, **next** lease
+generation, primary availability, expiry and nonce. The protected verifier
+`verifyTakeoverTargetAuthorization` must validate the signature over all those
+fields. Each claim of a `retarget-` intent needs fresh authorization, even for
+the same replacement. One conditional write records the choice and new holder
+before pointer work and dispatch. A lost claim requires fresh inspection.
+
+The coordinator checks active minimums before reverting pointers and before
+each send, including after a 409. On another compatibility refusal, read the
+lease again and choose a compatible target under the same rules. With the
+primary down, keep publishing frozen until [pointer reconciliation](#afterwards).
 
 ### No lease held
 
@@ -188,7 +217,7 @@ console, CLI or API.
 
 ### Afterwards
 
-- A takeover raises the ledger epoch. Issue new approvals. **Never publish with
+- A takeover raises the ledger epoch. An idle retry reuses it. Issue new approvals. **Never publish with
   an older one.**
 - **If a publication fails with `Stale epoch`,** check which deployment is live
   and do not run the takeover on its lease. Keep production and publishing
