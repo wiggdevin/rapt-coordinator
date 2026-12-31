@@ -71,7 +71,7 @@ The Lead updates [drill-manifest.json](drill-manifest.json) in the same change
 as the harness. Each of the ten chaos files and both load files must appear
 once and match its `expected_passed` count exactly. Extra or missing passes
 fail the gate, as do extra, renamed or duplicate files. The current
-load counts are three in `load-1k.test.ts` and four in `findings.test.ts`.
+load counts are five in `load-1k.test.ts` and six in `findings.test.ts`.
 
 **Known limit** — Deleting one test and adding a different passing test in
 the same file can preserve the expected count. The manifest does not pin
