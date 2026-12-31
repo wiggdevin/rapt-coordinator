@@ -1,0 +1,94 @@
+/**
+ * The output of the operator CLI. It is treated as public: it goes to the logs
+ * of a public repository. Nothing read from a store is copied into it unless it
+ * is a number, a timestamp, a schema enum, a hash or a Vercel deployment ID.
+ */
+export type Status = "ok" | "finding" | "unknown" | "usage";
+
+export const EXIT_CODES = { ok: 0, finding: 1, unknown: 2, usage: 64 } as const;
+
+/** Every list in the output stops here and carries its total. */
+export const ROW_LIMIT = 50;
+const SUMMARY_ISSUES = 10;
+
+export interface Rows<T> {
+  total: number;
+  rows: T[];
+}
+
+export function rows<T>(all: T[]): Rows<T> {
+  return { total: all.length, rows: all.slice(0, ROW_LIMIT) };
+}
+
+/** `code` is a fixed word from this source tree, never text read from a store. */
+export interface Issue {
+  code: string;
+  seq?: number;
+  count?: number;
+}
+
+export interface Report {
+  tool: "rapt-ops";
+  command: string | null;
+  environment: string | null;
+  status: Status;
+  exit_code: number;
+  data: Record<string, unknown>;
+  findings: Rows<Issue>;
+  unknowns: Rows<Issue>;
+  unchecked: string[];
+  summary: string[];
+}
+
+function issue(code: string, seq?: number, count?: number): Issue {
+  return { code, ...(seq !== undefined && { seq }), ...(count !== undefined && { count }) };
+}
+
+function describe(label: string, issues: Issue[]) {
+  const lines = issues.slice(0, SUMMARY_ISSUES).map(({ code, seq, count }) =>
+    `${label} ${code}${seq === undefined ? "" : ` at seq ${seq}`}${count === undefined ? "" : ` (${count})`}`);
+  if (issues.length > SUMMARY_ISSUES) lines.push(`${label} and ${issues.length - SUMMARY_ISSUES} more`);
+  return lines;
+}
+
+export class Collector {
+  readonly findings: Issue[] = [];
+  readonly unknowns: Issue[] = [];
+  readonly unchecked = new Set<string>();
+  readonly data: Record<string, unknown> = {};
+  private readonly lines: string[] = [];
+
+  finding(code: string, seq?: number, count?: number) {
+    this.findings.push(issue(code, seq, count));
+  }
+
+  unknown(code: string, seq?: number) {
+    this.unknowns.push(issue(code, seq));
+  }
+
+  say(line: string) {
+    this.lines.push(line);
+  }
+
+  report(command: string | null, environment: string | null, forced?: Status): Report {
+    // A finding already made stands, whatever else could not be checked.
+    const status = forced ?? (this.findings.length ? "finding" : this.unknowns.length ? "unknown" : "ok");
+    return {
+      tool: "rapt-ops",
+      command,
+      environment,
+      status,
+      exit_code: EXIT_CODES[status],
+      data: this.data,
+      findings: rows(this.findings),
+      unknowns: rows(this.unknowns),
+      unchecked: [...this.unchecked],
+      summary: [
+        `rapt-ops${command ? ` ${command}` : ""}${environment ? ` (${environment})` : ""}: ${status}`,
+        ...this.lines,
+        ...describe("FINDING", this.findings),
+        ...describe("UNKNOWN", this.unknowns),
+      ],
+    };
+  }
+}
