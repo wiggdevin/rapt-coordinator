@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { Client, type QueryResult } from "pg";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
@@ -19,22 +20,20 @@ export function guardPostgres() {
 
 type Query = (sql: string, values?: string[]) => Promise<QueryResult>;
 
-async function primary<T>(work: (query: Query) => Promise<T>): Promise<T> {
+async function connected<T>(database: string, work: (query: Query) => Promise<T>): Promise<T> {
   guardPostgres();
-  // No connection string or hosted fallback. Every row belongs to this
-  // session, and even a failed drill drops all its state on disconnect.
   const client = new Client({
-    host: "127.0.0.1", database: "drills", port: Number(env.PGPORT), user: "postgres",
+    host: "127.0.0.1", database, port: Number(env.PGPORT), user: "postgres",
     connectionTimeoutMillis: 5000, statement_timeout: 5000, query_timeout: 6000,
   });
   const query: Query = (sql, values) => {
-    assert(Date.now() - started < 440_000 && requests.postgres < 100);
+    const cleanup = sql.startsWith("DROP DATABASE ");
+    assert(Date.now() - started < (cleanup ? 500_000 : 440_000) && requests.postgres < (cleanup ? 110 : 100));
     requests.postgres++;
     return client.query(sql, values);
   };
   await client.connect();
   try {
-    await query("CREATE TEMP TABLE editions (id text PRIMARY KEY, bundle text, status text NOT NULL)");
     return await work(query);
   } finally {
     await client.end();
@@ -58,7 +57,8 @@ function withdraw(id: string) {
 // durable hook after Witness B acknowledges the restriction but before
 // the primary finalizes it. Neither the pending nor final row may reopen.
 async function concurrentWithdraw() {
-  return primary(async query => {
+  return connected("drills", async query => {
+    await query("CREATE TEMP TABLE editions (id text PRIMARY KEY, bundle text, status text NOT NULL)");
     const publisher = open(race).ledger;
     const grant = pointer("race");
     await query("INSERT INTO " + table + " VALUES ('race', null, 'open')");
@@ -91,58 +91,94 @@ async function concurrentWithdraw() {
   });
 }
 
-async function seed(query: Query) {
-  const { ledger } = open(loss);
-  async function publish(id: string) {
-    const grant = pointer(id);
-    const { entry } = await ledger.proposeGrant(grant);
-    assert((await ledger.commitGrant({ epoch: 1, op_id: grant.op_id, ref_seq: entry.seq })).witnessed);
-    await query("INSERT INTO " + table + " VALUES ($1,$2,'open')", [id, grant.payload.bundle_sha256]);
-  }
-  async function restrict(id: string) {
-    assert((await ledger.recordRestriction(withdraw(id))).witnessed);
-    await query("INSERT INTO " + table + " VALUES ($1,null,'withdrawn')", [id]);
-  }
-  await publish("before");
-  await restrict("early");
-  const checkpoint = await ledger.writeBaselineCheckpoint(1, "base");
-  assert.equal(checkpoint.seq, 5);
-  await publish("after");
-  await restrict("late");
-  assert.equal((await query("SELECT * FROM " + table)).rowCount, 4);
-  await query("DROP TABLE " + table);
-  assert.equal((await query("SELECT to_regclass('pg_temp.editions') AS relation")).rows[0].relation, null);
+async function schema(query: Query) {
+  await query("CREATE TABLE editions (id text PRIMARY KEY, bundle text NOT NULL, withdrawn boolean NOT NULL)");
+  await query("CREATE TABLE cards (hash text PRIMARY KEY, edition text REFERENCES editions(id))");
 }
 
-// Destroy the whole drill primary. Recreate it in a new database session
-// using a cold verification-only ledger, with no saved rows or signing key.
+const cardHash = (id: string) => sha256Hex("card-" + id);
+async function verifyCards(query: Query) {
+  for (const id of ["before", "early", "after", "late"]) {
+    const hash = [cardHash(id)];
+    // A missing mapping must not masquerade as a successful denial.
+    assert.deepEqual((await query("SELECT edition FROM cards WHERE hash=$1", hash)).rows, [{ edition: id }]);
+    const resolved = await query(
+      "SELECT bundle FROM cards JOIN editions ON cards.edition=editions.id WHERE hash=$1 AND NOT withdrawn", hash);
+    const active = id === "before" || id === "after";
+    assert.deepEqual(resolved.rows, active ? [{ bundle: sha256Hex(id) }] : []);
+  }
+}
+
+async function seed(query: Query) {
+  await schema(query);
+  const { ledger } = open(loss);
+  for (const id of ["before", "early", "after", "late"]) {
+    const denied = id === "early" || id === "late";
+    const mapping = {
+      epoch: 1, op_id: "map-" + id, op_type: "CREDENTIAL_MAPPED" as const,
+      payload: { credential_hash: cardHash(id), edition_id: id },
+    };
+    for (const grant of [pointer(id), mapping]) {
+      const { entry } = await ledger.proposeGrant(grant);
+      assert((await ledger.commitGrant({ epoch: 1, op_id: grant.op_id, ref_seq: entry.seq })).witnessed);
+    }
+    if (denied) assert((await ledger.recordRestriction(withdraw(id))).witnessed);
+    await query("INSERT INTO editions VALUES ($1,$2,$3)", [id, sha256Hex(id), String(denied)]);
+    await query("INSERT INTO cards VALUES ($1,$2)", [cardHash(id), id]);
+    if (id === "early") assert.equal((await ledger.writeBaselineCheckpoint(1, "base")).seq, 11);
+  }
+  await verifyCards(query);
+}
+
+async function rebuild(query: Query) {
+  assert.equal((await query("SELECT to_regclass('public.cards') AS cards")).rows[0].cards, null);
+  await schema(query);
+  let fallback = false;
+  const { ledger, logA, witnessB } = open(loss, undefined, {
+    readOnly: true, onCacheEvent(event) { if (event.kind === "read") fallback = true; },
+  });
+  assert(await logA.get("checkpoint-index/latest.json"));
+  const state = await ledger.reconstruct();
+  assert(!fallback);
+  assert.equal(state.witnessedSeq, 20);
+  assert.equal(state.logASeq, 20);
+  assert.deepEqual(await witnessB.getHead(), toWitness(JSON.parse((await logA.get(entryKey(20)))!.body)));
+  assert.deepEqual([...state.withdrawnEditions].sort(), ["early", "late"]);
+  await query("BEGIN");
+  for (const [id, edition] of state.editions) {
+    await query("INSERT INTO editions VALUES ($1,$2,$3)", [id, edition.bundle_sha256, String(state.withdrawnEditions.has(id))]);
+  }
+  for (const [hash, card] of state.credentialMappings) {
+    await query("INSERT INTO cards VALUES ($1,$2)", [hash, String(card.edition_id)]);
+  }
+  await query("COMMIT");
+}
+
+// Drop only the fresh database we created. The job's control database
+// stays connected and confirms destruction before the second CREATE.
 async function restore() {
-  await primary(seed);
-  return primary(async query => {
-    let fallback = false;
-    const { ledger, logA, witnessB } = open(loss, undefined, {
-      readOnly: true, onCacheEvent(event) { if (event.kind === "read") fallback = true; },
-    });
-    assert(await logA.get("checkpoint-index/latest.json"));
-    const state = await ledger.reconstruct();
-    assert(!fallback);
-    assert.equal(state.witnessedSeq, 8);
-    assert.equal(state.logASeq, 8);
-    assert.deepEqual(await witnessB.getHead(), toWitness(JSON.parse((await logA.get(entryKey(8)))!.body)));
-    assert.deepEqual([...state.withdrawnEditions].sort(), ["early", "late"]);
-    for (const [id, edition] of state.editions) {
-      await query("INSERT INTO " + table + " VALUES ($1,$2,'open')", [id, edition.bundle_sha256]);
+  return connected("drills", async admin => {
+    const name = "drill_" + randomUUID().replaceAll("-", "");
+    const oid = async () => (await admin("SELECT oid FROM pg_database WHERE datname=$1", [name])).rows[0]?.oid;
+    let first: number | undefined;
+    for (const load of [seed, rebuild]) {
+      await admin("CREATE DATABASE " + name + " TEMPLATE template0");
+      try {
+        const current = await oid();
+        assert(current && current !== first);
+        first = current;
+        await connected(name, load);
+        // A new session must resolve from the persisted rows alone.
+        if (load === rebuild) await connected(name, verifyCards);
+      } finally {
+        await admin("DROP DATABASE " + name);
+      }
+      assert.equal(await oid(), undefined);
     }
-    for (const id of state.withdrawnEditions) {
-      await query("INSERT INTO " + table + " VALUES ($1,null,'withdrawn') ON CONFLICT (id) DO UPDATE SET status='withdrawn'", [id]);
-    }
-    assert.deepEqual((await query("SELECT * FROM " + table + " ORDER BY id")).rows, [
-      { id: "after", bundle: sha256Hex("after"), status: "open" },
-      { id: "before", bundle: sha256Hex("before"), status: "open" },
-      { id: "early", bundle: null, status: "withdrawn" },
-      { id: "late", bundle: null, status: "withdrawn" },
-    ]);
-    return { signed_baseline_restored: true, suffix_replayed: true, withdrawals_retained: true };
+    return {
+      signed_baseline_restored: true, suffix_replayed: true, withdrawals_retained: true,
+      primary_rebuilt_after_loss: true, active_cards_resolve: true,
+    };
   });
 }
 

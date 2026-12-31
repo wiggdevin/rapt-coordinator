@@ -7,11 +7,13 @@ or persistent signing keys are needed.
 
 For drills 03 and 05, set `RAPT_TEST_PG_PORT` to the port of a disposable
 Postgres service on loopback with a `drills` database and the `postgres`
-role. The staging job already supplies these settings and requires the
-service. The runner ignores database URLs. Its primary is a temporary
-editions table with a pending restriction and a conditional activation.
-The proof covers that table and the signed ledger. It does not exercise
-a hosted database, production schema or external publication service.
+role with database creation rights. The staging job already supplies these settings and requires the
+service. The runner ignores database URLs. Drill 03 uses a temporary table.
+Drill 05 creates a separate randomly named database, drops it, verifies
+its absence and rebuilds it under a new database OID. It checks playable
+bundle resolution from a new session, then removes the database. This
+covers the drill schema and signed ledger. Media delivery, production
+roles and the staging database remain outside this check.
 
 On main, the staging workflow runs these checks for `providers` and `all`.
 The protected environment supplies the same storage targets as `live`.
@@ -22,7 +24,7 @@ The guard runs before any request. Each drill has its own directory below
 | --- | --- |
 | 02 | Exit the writer immediately after a successful decision PUT. Recover a single witnessed COMMIT, witness the takeover epoch and reject the previous holder’s late COMMIT. |
 | 03 | Commit a stale pointer during withdrawal finalization. Check both the pending and withdrawn primary row reject activation. |
-| 05 | Drop the session primary, reconnect and restore both sides of a signed checkpoint, retaining withdrawals. |
+| 05 | Drop the drill database and recover card mappings and withdrawals from both sides of a signed checkpoint. |
 | 06 | Lose the response to an ABORT witness write. Advance the witness and verify the copy remains withdrawn on cold replay. |
 | 07 | Remove a witnessed restriction. Verify that reconstruction detects the missing tail and the durable audit fence blocks a new grant. |
 

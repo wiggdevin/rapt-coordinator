@@ -175,9 +175,10 @@ if (pgPort) {
     expect(files).toHaveLength(2);
     const proofs = files.map(name => JSON.parse(readFileSync(join(dir, name), "utf8")));
     for (const proof of proofs) {
-      expect(proof.adapters.postgres).toBe("postgres");
+      expect(proof.adapters.postgres).toBe("postgres-disposable");
       for (const key of ["logA", "witnessB", "postgres"]) expect(proof.requests[key]).toBeGreaterThan(0);
     }
+    expect(proofs[1].checks).toMatchObject({ primary_rebuilt_after_loss: true, active_cards_resolve: true });
     expect(requests.postgres).toBe(proofs[0].requests.postgres + proofs[1].requests.postgres);
     if (SUITE === "all") {
       const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
