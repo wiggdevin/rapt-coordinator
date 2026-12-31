@@ -56,8 +56,10 @@ real worker pipeline, without certifying deployed webhook durability.
 Peak depth includes delayed work. Unfinished orders are reported and must
 be accounted for in the live submission backlog. Submissions due more than
 an hour ahead count as unaccounted. Final counts follow worker shutdown.
-If workers do not stop within 30 seconds (five in smoke), the program writes
-a failed report with `workerStopTimedOut: true` and exits 1 without final counts.
+If workers do not stop within 45 seconds (five in smoke), the program flushes
+a failed report with `workerStopTimedOut: true` and a diagnostic on stderr,
+then exits 1 without final counts or cleanup. The test schema remains in
+the disposable database because cleanup can block on the same worker.
 Future polls are separate. Pool counts use the pinned pg-boss
 implementation. Server connections include the observer. Peaks are sampled
 at the reported interval. Connection errors, a full server, missed orders,

@@ -42,7 +42,7 @@ export async function orders(smoke = false) {
   const duration = smoke ? 750 : 20 * minute;
   const observationMs = smoke ? 25_000 : 5 * minute;
   const enqueueMs = [], callMs = [];
-  let queue, service, errors = 0;
+  let queue, service, workerStop, errors = 0;
   const error = () => { errors++; };
   db.on("error", error);
   await db.connect();
@@ -129,14 +129,14 @@ export async function orders(smoke = false) {
     await Promise.all(arrivals);
     const stop = Math.min(performance.now(), cutoff);
     // Wait for active workers while leaving the database and callback gate available.
-    const workerStopTimeoutMs = smoke ? 5000 : 30_000;
-    const stopped = await Promise.race([
-      queue.boss.offWork("print_work", { wait: true }).then(() => true),
-      sleep(workerStopTimeoutMs, false, { ref: false }),
+    const workerStopTimeoutMs = smoke ? 5000 : 45_000;
+    workerStop = await Promise.race([
+      // Observe rejection even if the deadline wins while offWork is pending.
+      queue.boss.offWork("print_work", { wait: true }).then(() => "stopped", () => "failed"),
+      sleep(workerStopTimeoutMs, "timeout", { ref: false }),
     ]);
-    if (!stopped) {
-      // Abort remaining jobs before normal cleanup so it does not wait on them again.
-      await queue.boss.stop({ graceful: false });
+    if (workerStop === "failed") throw new Error("Print worker shutdown failed");
+    if (workerStop === "timeout") {
       return { simulated: true, smoke, passed: false, metLimits: false, errors: 1,
         workerStopTimedOut: true, workerStopTimeoutMs, sustained_1500_per_hour: false };
     }
@@ -223,18 +223,25 @@ export async function orders(smoke = false) {
         breachesCoverObservedTimeOnly: true },
     };
   } finally {
-    try { await queue?.stop(); }
-    finally {
-      await service?.close();
-      if (queue) await db.query(`DROP SCHEMA ${schema} CASCADE`);
-      await db.end();
+    // Stopping the pool or dropping the schema can wait on the same blocked worker.
+    if (workerStop !== "timeout") {
+      try { await queue?.stop(); }
+      finally {
+        await service?.close();
+        if (queue) await db.query(`DROP SCHEMA ${schema} CASCADE`);
+        await db.end();
+      }
     }
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const report = await orders(process.argv.includes("--smoke")).catch(() => ({ simulated: true, passed: false, errors: 1, sustained_1500_per_hour: false }));
-  await writeFile(process.argv[2], JSON.stringify({ orders: report }) + "\n");
-  if (report.workerStopTimedOut) console.error(`Print workers did not stop within ${report.workerStopTimeoutMs} ms. Final accounting failed.`);
+  await writeFile(process.argv[2], JSON.stringify({ orders: report }) + "\n", { flush: report.workerStopTimedOut });
+  if (report.workerStopTimedOut) {
+    const message = `Print workers did not stop within ${report.workerStopTimeoutMs} ms. Final accounting failed.\n`;
+    await new Promise(resolve => process.stderr.write(message, resolve));
+    process.exit(1);
+  }
   if (!report.metLimits) process.exitCode = 1;
 }
