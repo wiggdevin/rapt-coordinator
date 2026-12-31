@@ -1,9 +1,10 @@
+import { PlaintextTestCipher } from "./plaintext.js";
 import { randomBytes } from "node:crypto";
 import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
 import {
   AesGcmPayloadCipher, InMemoryObjectStore, InMemoryWitnessStore, PayloadDecryptionError,
-  PlaintextTestCipher, PreconditionFailedError, PrimaryHookError, ReconcileBusyError,
+  PreconditionFailedError, PrimaryHookError, ReconcileBusyError,
   RecoveryFailClosedError, StorageUnavailableError, TwoPhaseLedger, canonicalJson, sha256Hex,
 } from "../../src/ledger/wal.js";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
