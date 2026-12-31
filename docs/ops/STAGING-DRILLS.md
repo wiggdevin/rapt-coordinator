@@ -2,82 +2,91 @@
 
 Use **Actions → Staging drills → Run workflow**, select **main**, then choose a
 suite. The CLI equivalent is `gh workflow run staging-drills.yml --ref main -f suite=all`.
-Only manual dispatch on main can run this protected job. Runs share a concurrency group.
+Only **suite=all on main** counts as the gate. Individual suites are diagnostic. Runs never overlap.
 
 | Choice | Path | What a green job establishes |
 | --- | --- | --- |
-| `live` | `tests/storage/live/` | The selected staging storage checks actually passed. |
-| `chaos` | `tests/chaos/` | All ten numbered drills ran with passing tests and corresponding evidence. |
-| `load` | `tests/load/` | The synthetic day met the 1,000-customers-a-day target and the budgets below. |
-| `all` | All three | All gates passed in the same attempt. |
+| `live` | `tests/storage/live/` | The storage checks ran against staging and passed. |
+| `chaos` | `tests/chaos/` | Ten simulated drills met their pass counts and produced evidence. |
+| `load` | `tests/load/` | A simulated 1,000-customer run kept its invariants in memory. It does not test 1,500 orders an hour, the 5x burst, 100,000 scans, edge p95 under 200 ms, database connections, webhooks or queue drain. |
+| `all` | All three | All three suites passed in the same attempt. |
 
 The ten drills cover provider settlement, WAL takeover, concurrent withdrawal,
 offline rollback, baseline reconstruction, aborted reinstatement, log truncation,
-deletion, agent isolation and the scan/restore matrix. The current chaos and load
-harnesses simulate providers. Expected failures in those tests track known
-defects. Passing simulations do not certify those fixes, real cloud capacity,
-physical scans, off-host recovery or provider permissions. Retain separate
-evidence for each of those checks.
+deletion, agent isolation and the scan/restore matrix. Keep separate evidence
+for physical scans, off-host recovery, real provider permissions and capacity.
 
 ## Before dispatch
 
-- The Lead must populate the protected staging settings listed in the workflow.
-  Set the environment variable `RAPT_ENVIRONMENT` to `staging`. Store the
-  account, bucket names, witness endpoint and region, project and team IDs and
-  callback base URL as **secrets**. The production project comparison is active
-  when `VERCEL_PRODUCTION_PROJECT_ID` is configured.
-- **R2 credentials and the Vercel token may also reach production.** Hold
-  provider drills until the Lead replaces them with staging-scoped credentials.
-  The guard checks staging bucket naming, the Prodigi sandbox and the project
-  comparison. These checks cannot establish credential scope.
-- The preflight requires all listed settings except the optional production
-  comparison. Missing database URL secrets block it. Their existence alone
-  does not establish which database they address. Use the disposable Postgres
-  16 service via `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` for destructive
-  simulations. Neither database URL is forwarded to the current tests.
-- Only live storage receives its ten required settings. Chaos and load receive
-  no cloud credentials. Review any new provider access per suite when the cloud
-  harness lands. Only preflight and the silent evidence scan receive all settings.
-- Test cleanup can be interrupted. The Lead will add run-prefix cleanup after
-  the storage adapters in PR #4 land. Until then check for leftovers, including
-  witness versions, after abandoned runs. Never clean a broader prefix.
+`chaos` and `load` need no environment settings. For `live` or `all`, configure
+the protected **staging** environment as follows. Live storage needs eleven settings
+including the environment marker, nine secrets and one generated key.
+
+| Type | Names |
+| --- | --- |
+| Variable | `RAPT_ENVIRONMENT` set to `staging` |
+| Secrets for access | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `WITNESS_B_ACCESS_KEY_ID`, `WITNESS_B_SECRET_ACCESS_KEY` |
+| Secrets for targets | `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_WAL`, `WITNESS_B_ENDPOINT`, `WITNESS_B_BUCKET`, `WITNESS_B_REGION` |
+
+Move identifier values to secrets, verify the migration, then **delete the old
+identifier variables**. Each scanned setting must have at least eight characters
+after trimming. The workflow generates the eleventh setting,
+`WAL_AES_GCM_KEY_HEX`, from 32 random bytes per attempt. The preflight, live
+step and artifact scan share that key. The simulated tests receive no credentials.
+
+- Confirm staging-only access before dispatch. R2 credentials may also reach
+  production. Both bucket names must end in `-staging-` followed by at least
+  six lowercase hexadecimal digits. A suffix check cannot prove credential scope.
+- The guard does not verify the destination of a database URL, callback URL or
+  witness endpoint. No suite uses the database or callback URLs. **Live storage
+  uses the witness endpoint**. Verify its host, region and bucket separately
+  before dispatch. The job provides disposable Postgres 16 on loopback.
+- No current suite receives a Vercel credential. A future Vercel step must
+  supply `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_PRODUCTION_PROJECT_ID`
+  as secrets to the guard. Both IDs must start with `prj_` and differ exactly.
+- `RAPT_LIVE_STAGING=1` enables live storage. Confine writes and cleanup to
+  `RAPT_STORE_PREFIX` (`drills/<run-id>-<attempt>/`). Until integration adds
+  run-prefix cleanup, check for leftovers after interrupted runs, including
+  witness versions. Never clean a broader prefix.
 
 ## Harness contract
 
-- `RAPT_LIVE_STAGING=1` enables staging checks. `RAPT_STORE_PREFIX` is
-  `drills/<run-id>-<attempt>/`. Confine writes and cleanup to that prefix.
-- Each `tests/chaos/drill-NN-<name>.test.ts` for 01 through 10 must pass
-  at least one test. Write `drill-NN-<name>.json` under `CHAOS_EVIDENCE_DIR`
-  with a `drill` field matching the filename stem. Emit only synthetic
-  identifiers, counts and statuses. Never include secrets or customer data.
-  Load's detailed reports go to a separate private directory.
-- Write exactly these ten finite, nonnegative JSON numbers to
-  `RAPT_LOAD_METRICS_FILE`. Report measured values for the customer day.
-  The gate reads [load-thresholds.json](load-thresholds.json).
+The Lead maintains [drill-manifest.json](drill-manifest.json) when the harness
+changes. The ten drill paths and `load-1k.test.ts` must each appear once and
+meet their individual minimums. Extra numbered files, substitutions and
+duplicates fail. The load regression file `findings.test.ts` is checked for
+defects but cannot satisfy the customer-day requirement.
+
+Vitest requires assertions. The [second reporter](known-failures.mjs) records
+tests marked `fails` alongside the JSON report. Each expected failure blocks
+the gate even if Vitest reports a pass. Skips and todos never count toward a
+minimum. Only the two exact opt-in `LOAD_BURST=1` cases in
+[allowed-skips.json](allowed-skips.json) can be skipped, once each.
+
+Write `drill-NN-<name>.json` under `CHAOS_EVIDENCE_DIR` with a `drill` field
+matching the filename stem. Use only synthetic identifiers, counts and statuses.
+Keep secrets and customer data out of evidence and test names. Detailed load
+reports stay private. Write exactly these ten finite, nonnegative JSON numbers
+to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 | Metric | Limit |
 | --- | --- |
 | `customers` | Integer, at least 1,000 |
-| `peak_orders_per_hour` | At least 42, the daily target divided by 24 and rounded up |
-| `grant_p95_ms`, `restriction_p95_ms`, `print_submit_p95_ms`, `entitlement_check_p95_ms` | At most 5,000 ms each, matching the harness default |
+| `synthetic_orders_per_hour` | At least 42, extrapolated from the in-memory runtime |
+| `grant_p95_ms`, `restriction_p95_ms`, `print_submit_p95_ms`, `entitlement_check_p95_ms` | At most 5,000 ms each in memory |
 | `invariant_violations`, `duplicate_vendor_orders`, `lost_acknowledged_writes`, `withdrawal_resurrections` | Exactly zero each |
-
-A missing metrics writer fails the gate. The peak rate alone cannot prove a
-sustained day. The customer count and all invariant checks must also pass.
-Vitest requires assertions. Missing suites, failing steps, skipped tests and
-todos fail the gate except for the exact full names in
-[allowed-skips.json](allowed-skips.json). Only the two opt-in `LOAD_BURST=1`
-cases are listed. Each exception applies once in the named file.
 
 ## Reading evidence
 
-Download `staging-drills-<run-id>-<attempt>` within 14 days. Start with
-`summary.json`. Require a green job, `success: true`, successful step outcomes
-and positive passes in every requested suite. Inspect the matching drill JSON
-and `load-metrics.json` for the requested suites. Missing or malformed evidence
-cannot establish a pass. Save the run URL, commit, attempt and suite selection.
+Download `staging-drills-<run-id>-<attempt>` within 14 days. Check that the
+job is green on main and `summary.json` has the expected `commit_sha`,
+`suite_requested: "all"`, `success: true` and `known_failures.count` of zero.
+Check each suite's `mode`, step outcome and counts. Only storage is live.
+Review the ten drill JSON files and `load-metrics.json` alongside `scope`
+and `launch_load_target_proven: false`. Save the run URL, commit and attempt.
 
-Failures identify the file and one-based test index without messages or stacks.
-Only selected JSON is staged for upload. The silent scan blocks the entire
-artifact if a secret appears. Never post raw reports or rerun locally with
+On failure, logs identify the file and one-based test index. The summary lists
+full expected-failure names under `known_failures.names`. Missing or malformed
+evidence cannot establish a pass. A sensitive match blocks the entire upload
+and logs only the setting name. Never post raw reports or rerun locally with
 staging credentials.
