@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("c05313ab36725331158a854ccd1adf9d7ab21fa706f381a08f6a27c3f91e4b8d");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("a315d42e41142781fe6326af79a434473d3c036d3e7840f090bb4946b237cf38");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -209,6 +209,24 @@ it("reports only the setting name for encoded values, JSON escapes and URL compo
 it("keeps the main-only job and installs without scripts", () => {
   expect(workflow).toMatch(/^  drills:\n    if: github\.ref == 'refs\/heads\/main'$/m);
   expect(workflow).toMatch(/^      - run: npm ci --ignore-scripts$/m);
+});
+
+function privateRevision(yaml: string) {
+  const step = yaml.split("\n      - ").find(s => s.includes("repository: wiggdevin/rapt-private"));
+  return step?.match(/^          ref: ([a-f0-9]{40})$/m)?.[1];
+}
+
+it("pins the second checkout to a full commit for all only", () => {
+  const revision = privateRevision(workflow);
+  expect(revision).toBeDefined();
+  for (const ref of ["main", revision!.slice(0, 7)]) {
+    expect(privateRevision(workflow.replace(revision!, ref))).toBeUndefined();
+  }
+  const steps = workflow.split("\n      - ").filter(s => s.includes("drill libraries"));
+  expect(steps).toHaveLength(2);
+  for (const step of steps) expect(step).toContain("if: inputs.suite == 'all'");
+  expect(steps[0]).toContain("persist-credentials: false");
+  expect(steps[1]).toContain("npm ci --ignore-scripts\n          npm run build");
 });
 
 it("allows only the read-only workflow permissions, including quoted keys", () => {

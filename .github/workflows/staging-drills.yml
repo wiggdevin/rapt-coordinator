@@ -68,6 +68,26 @@ jobs:
           fi
           node docs/ops/staging-guard.mjs preflight
 
+      - name: Check out drill libraries
+        if: inputs.suite == 'all'
+        uses: actions/checkout@d23441a48e516b6bfb58ed0dc250532a479d7789f # v6.1.0
+        with:
+          repository: wiggdevin/rapt-private
+          ref: cc9eb477667b58428415af60637edd629339a958
+          path: rapt-private
+          persist-credentials: false
+      - name: Build drill libraries
+        if: inputs.suite == 'all'
+        working-directory: rapt-private
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          node --input-type=module <<'EOF'
+          import { RaceFreeDeletionFence } from "./dist/deletion/fence.js";
+          import { evaluateGenericScan } from "./dist/edge/manifest.js";
+          import { R2ObjectStore } from "./dist/edge/r2.js";
+          EOF
+
       - name: Compile provider drills
         if: inputs.suite == 'all'
         run: node_modules/.bin/tsc -p tests/staging
