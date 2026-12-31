@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import { FakeShell } from "./fake-shell.js";
+import { Client } from "pg";
 import { FakeS3, testEnv } from "../storage/fakes.js";
 
 const tmp = () => mkdtempSync(resolve("node_modules/.provider-"));
@@ -21,6 +22,7 @@ afterAll(() => rmSync(build, { recursive: true, force: true }));
 let cwd: string;
 let fake: FakeS3;
 let shell: FakeShell;
+let disconnect: (() => Promise<void>) | undefined;
 const prefix = "drills/123-2/providers/";
 let fail: "storage" | "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
 const server = createServer(async (req, res) => {
@@ -42,6 +44,11 @@ const server = createServer(async (req, res) => {
   const reject = (fail === "storage" && req.method === "PUT" && /drill-01.*(forward\/log|restore)/.test(path)) ||
     ((fail === "abort" || fail === "both") && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
     ((fail === "cleanup" || fail === "both") && req.method === "DELETE" && witness);
+  if (disconnect && req.method === "PUT" && path.includes("drill-05")) {
+    const interrupt = disconnect;
+    disconnect = undefined;
+    await interrupt();
+  }
   const reply = reject ? new Response("", { status: 403 }) : await fake.fetch(request);
   if (fail === "checkpoint" && req.method === "GET" && path.includes("checkpoint-segments/")) {
     res.writeHead(200, { etag: '"invalid"' });
@@ -55,6 +62,7 @@ beforeEach(async () => {
   cwd = tmp();
   fake = new FakeS3();
   shell = new FakeShell();
+  disconnect = undefined;
   fail = undefined;
   fake.r2.set("drills/123-1/providers/keep", { body: "", etag: '"keep"' });
   fake.addVersion("drills/123-2/storage-drill/keep", "");
@@ -263,6 +271,26 @@ if (pgPort) {
     }, () => {});
     expect(result.accepted).toEqual(expect.arrayContaining(proofs.map(proof => proof.drill)));
     for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
+  }, 30_000);
+
+  it("cleans the drill database and stores after losing the idle control connection", async () => {
+    const client = new Client({ host: postgres.PGHOST, port: Number(pgPort), database: "drills", user: "postgres" });
+    await client.connect();
+    try {
+      let terminated = false;
+      let name: string | undefined;
+      disconnect = async () => {
+        const active = await client.query("SELECT pid, datname FROM pg_stat_activity WHERE application_name='staging-123-2'");
+        const control = active.rows.find(row => row.datname === "drills");
+        name = active.rows.find(row => /^drill_[a-f0-9]{32}$/.test(row.datname))?.datname;
+        if (control && name) terminated = (await client.query("SELECT pg_terminate_backend($1) AS killed", [control.pid])).rows[0].killed;
+      };
+      await expect(run(postgres)).rejects.toMatchObject({ code: 1 });
+      expect(terminated).toBe(true);
+      expect((await client.query("SELECT oid FROM pg_database WHERE datname=$1", [name])).rows).toEqual([]);
+      verifyCleanup();
+      expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+    } finally { await client.end(); }
   }, 30_000);
 
   it("withholds proof and cleans both stores after a damaged checkpoint", async () => {
