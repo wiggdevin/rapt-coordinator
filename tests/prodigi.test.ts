@@ -163,7 +163,7 @@ describe("Prodigi REST v4", () => {
     expect(fetchImpl.mock.calls[0]![0]).toMatch(/^https:\/\/api\.prodigi\.com\/v4.0\//);
   });
 
-  it.each(["a%5C..%5Cprivate", "a%252Fb", "", "/", "%20", "..%00/private", "%0d%0a/a",
+  it.each(["a%5C..%5Cprivate", "a%252Fb", "", "/", "%20", "%E2%80%8B", "..%00/private", "%0d%0a/a",
     ".;/private/a", "..;/private/a", "..%3B/private/a", "%c0%ae%c0%ae/private"])("rejects encoded artwork path %s", async path => {
     const { adapter, fetchImpl } = setup();
     const artwork_url = "https://example.invalid/print/" + path;
@@ -498,25 +498,39 @@ describe("Prodigi REST v4", () => {
     ]);
   });
 
-  function confirmAfterUnreadableCancel(confirmation: Response) {
+  function confirmCancel(confirmation: Response | "timeout", post: Response | "timeout" = new Response("")) {
     const { adapter, fetchImpl } = setup();
-    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
-      .mockResolvedValueOnce(new Response(""))
-      .mockResolvedValueOnce(confirmation);
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }));
+    for (const response of [post, confirmation]) {
+      if (response === "timeout") fetchImpl.mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"));
+      else fetchImpl.mockResolvedValueOnce(response);
+    }
     return adapter.cancel(order.id);
   }
 
-  it.each([400, 401, 403, 404, 500])("keeps the cancellation retry budget after confirmation HTTP %s", async status => {
-    const result = await confirmAfterUnreadableCancel(new Response("<html>", { status }))
+  it.each(["timeout", 400, 401, 403, 404, 500, 502, 503] as const)("keeps the cancellation retry budget after confirmation HTTP %s", async status => {
+    const result = await confirmCancel(status === "timeout" ? status : new Response("<html>", { status }))
       .catch(error => failure(error, 3));
     expect(result).toEqual({ code: "uncertain_cancel", retry: true });
   });
 
+  it.each([["timeout", 403], [502, 403], [502, 404]] as const)(
+    "retries ambiguous cancellation POST %s after confirmation HTTP %i", async (post, status) => {
+      const result = await confirmCancel(new Response(null, { status }),
+        post === "timeout" ? post : new Response(null, { status: post })).catch(error => failure(error, 3));
+      expect(result).toEqual({ code: "uncertain_cancel", retry: true });
+    });
+
+  it("keeps a definite POST rejection distinct from an ambiguous cancel", async () => {
+    await expect(confirmCancel(new Response(null, { status: 403 }), new Response(null, { status: 400 })))
+      .rejects.toMatchObject({ status: 403 });
+  });
+
   it("preserves throttling and identity errors after an unreadable cancel", async () => {
-    await expect(confirmAfterUnreadableCancel(new Response(null, { status: 429 }))).rejects.toMatchObject({ status: 429 });
-    await expect(confirmAfterUnreadableCancel(new Response(null, { status: 503, headers: { "Retry-After": "8" } })))
+    await expect(confirmCancel(new Response(null, { status: 429 }))).rejects.toMatchObject({ status: 429 });
+    await expect(confirmCancel(new Response(null, { status: 503, headers: { "Retry-After": "8" } })))
       .rejects.toMatchObject({ status: 503, retryAfterMs: 8000 });
-    await expect(confirmAfterUnreadableCancel(json({ outcome: "Ok", order: { ...order, id: "different" } })))
+    await expect(confirmCancel(json({ outcome: "Ok", order: { ...order, id: "different" } })))
       .rejects.toThrow("order_mismatch");
   });
 

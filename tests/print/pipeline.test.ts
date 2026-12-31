@@ -250,7 +250,14 @@ describe("generation-fenced print worker", () => {
     await expect(run()).rejects.toMatchObject({ deadline: saved.acceptedAt.getTime() + 21 * 86400000 });
     fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }));
     await expect(run()).rejects.toMatchObject({ deadline: saved.acceptedAt.getTime() + 21 * 86400000 });
+    const ambiguous = () => fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockResolvedValueOnce(new Response("<html>", { status: 404 }));
+    ambiguous();
+    await expect(run()).rejects.toMatchObject({ deadline: saved.acceptedAt.getTime() + 21 * 86400000 });
     saved.acceptedAt = new Date(Date.now() - 22 * 86400000);
+    ambiguous();
+    await expect(run()).rejects.toThrow("reconcile_horizon_exceeded");
     await expect(run()).rejects.toThrow("reconcile_horizon_exceeded");
     expect(store.recordCancellation).not.toHaveBeenCalled();
   });

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { PrintEventSchema, type PrintJob } from "../contract/jan-v1-contract.js";
 import type { PrintFulfillmentAdapter, PrintOrderResult, PrintQuote, PrintVendorDeletionResult, Shipment } from "./adapter.js";
 import { normalize } from "./address.js";
-import { parse, PrintFailure, PrintHttpError, requestJson, unreadableReply, type PrintRequest, type Transport } from "./http.js";
+import { parse, PrintFailure, PrintHttpError, requestJson, UncertainCancel, unreadableReply, type PrintRequest, type Transport } from "./http.js";
 
 export const PRODIGI_SKU_US_BLANK_ENVELOPE = "GLOBAL-GRE-MOH-7X5-BLA";
 const LIVE = "https://api.prodigi.com/v4.0";
@@ -138,7 +138,7 @@ function permittedAsset(asset: URL) {
     if (slash <= 0 || rule.slice(0, slash).toLowerCase() !== asset.host) return false;
     const prefix = rule.slice(slash).replace(/\/+$/, "");
     if (!prefix || !asset.pathname.startsWith(prefix + "/")) return false;
-    return /[^\s/]/u.test(decodeURIComponent(asset.pathname.slice(prefix.length + 1)));
+    return /[^\s/\p{Default_Ignorable_Code_Point}]/u.test(decodeURIComponent(asset.pathname.slice(prefix.length + 1)));
   });
 }
 
@@ -281,9 +281,11 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
       }
     }
     const current = await this.fetchOrder(id, context).catch(error => {
-      // A failed read cannot settle an ambiguous POST. Preserve explicit vendor cooldowns.
-      if (lostReply instanceof PrintFailure && error instanceof PrintHttpError &&
-          error.status !== 429 && !error.retryAfterMs) throw lostReply;
+      const ambiguous = lostReply instanceof PrintFailure ||
+        (lostReply instanceof PrintHttpError && (lostReply.status === 0 || lostReply.status >= 500));
+      // An unsuccessful read cannot settle the POST. Retain the original cooldown on 4xx.
+      if (ambiguous && error instanceof PrintHttpError && error.status !== 429 &&
+          (!error.retryAfterMs || (error.status >= 400 && error.status < 500))) throw new UncertainCancel(error);
       throw error;
     });
     if (current && prodigiStatus(current.status) === "cancelled") return { cancelled: true };

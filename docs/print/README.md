@@ -124,11 +124,19 @@ before any submit. Cleanup does the same. A not-yet-visible acceptance
 defers cleanup with increasing waits for up to eight hours, then escalates
 as `unresolved_acceptance`. For `on_hold` and `unknown_status`, both polls
 and cancellation treat a 404 as temporarily invisible until 21 days from
-original acceptance. A submit redrive that still cannot see a held order
-retains the ID and attention, keeps the poll scheduled and alerts again.
-Unreadable polls and HTTP 400 or 403 save attention and alert once
-when the flag changes. Pending orders keep their next poll. Reconciliation stops on terminal results or
-after 21 days with `reconcile_horizon_exceeded`.
+original acceptance. If a cancellation POST has an uncertain outcome and
+its confirming GET returns an unrecognised 404 for either flag, the worker
+alerts once with `uncertain_cancel`. It defers that job for at most five
+minutes at a time without spending the normal retry budget. The original
+21-day deadline still applies, and shared vendor cooldowns still govern
+when the next request can run.
+
+A submit redrive that still cannot see a held order retains the ID and
+attention, keeps the poll scheduled and alerts again. Unreadable polls
+and HTTP 400, 403 or 404 follow the [store rules](#private-order-service)
+above. When the flag is already `on_hold` or `unknown_status`, the worker
+skips the write. Pending orders keep their next poll. Reconciliation stops
+on terminal results or after 21 days with `reconcile_horizon_exceeded`.
 
 ## Delivery and operations
 
@@ -160,9 +168,13 @@ An unreadable reference lookup also retries as `uncertain_create` without
 placing another order.
 Timeouts, network failures, 409 InProgress and 5xx back off with jitter from
 two seconds up to one hour. Twenty retries give a minimum nominal
-36,494 seconds of delay. Non-JSON 500 gets only one retry. Other HTTP
-failures, invalid responses, unqualified routes and
-missing configuration go straight to dead letters. A terminal refusal
+36,494 seconds of delay. A non-JSON 500 normally gets one retry.
+An uncertain cancellation takes precedence over this limit when the
+confirmation read also fails without a usable Retry-After. A confirming
+4xx other than 429 retains cancellation retries even when it sets a vendor
+hold. Held orders follow the 21-day visibility rule above. Outside these
+and the poll exceptions, permanent HTTP failures, invalid responses,
+unqualified routes and missing configuration go straight to dead letters. A terminal refusal
 from the private store completes quietly. Unexpected errors retry as
 `internal`. They alert on the first occurrence and on exhaustion. Stopping
 a worker or losing a lease causes recovery without a false alert. Worker
@@ -231,12 +243,15 @@ the vendor ID and flags attention. A retryable download warning sets
 A Complete order needs live shipped shipments. Detail errors require
 attention. Cancellation requires a matching GET showing Cancelled.
 Unreadable actions or confirmation replies retry as `uncertain_cancel`.
-Even after an unreadable cancellation POST, a confirming GET can establish
-success. When that GET also fails with an HTTP error, the worker keeps
-the full `uncertain_cancel` retry budget unless the vendor returns 429
-or a usable Retry-After delay. Those responses keep their cooldown rules.
-An order ID mismatch remains `order_mismatch`. Each attempt rechecks
-availability before any new POST. Only record an outcome after confirmation.
+After a cancellation POST times out, returns 5xx or has an unreadable
+reply, the worker still checks the order. If that GET also fails, the
+worker retries as `uncertain_cancel` unless a more specific rule applies.
+A 4xx with Retry-After keeps both the vendor hold and the retry budget.
+A 429 still defers the job without consuming a retry. A 5xx with a usable
+Retry-After retains its HTTP retry and cooldown rules. See the held-order
+exception above for 404s. An order ID mismatch remains `order_mismatch`.
+Each attempt rechecks availability before any new POST. Only record an
+outcome after confirmation.
 
 Use `PRODIGI_API_KEY`. `PRODIGI_BASE_URL` must be the official sandbox
 (default) or production v4.0 HTTPS endpoint and agree with any explicit
@@ -252,11 +267,12 @@ Only GB with GLOBAL-GRE-MOH-7X5-DIR qualifies for Prodigi direct mail.
 Only the US sales-tax warning is tolerated on quotes. Non-zero tax, branding or
 inconsistent totals require a pricing decision.
 
-Launch shipping is limited to US addresses. Reject zero-width joiners and
-emoji sequences in recipient text. The adapter rejects joiners and variation
-selectors, including those used in emoji sequences. Before international
-shipping, review support for scripts that need joiners, including those
-used for Persian, Kurdish, Urdu, Marathi, Sinhala, Malayalam and Bengali.
+The private store enforces US-only launch shipping. The adapter also accepts
+GB addresses. In recipient text, emoji sequences that use joiners or
+variation selectors are refused. Flag pairs, skin-tone sequences and keycaps
+without variation selectors can pass. Before international shipping, review
+support for scripts that need joiners, including those used for Persian,
+Kurdish, Urdu, Marathi, Sinhala, Malayalam and Bengali.
 
 Configure `PRINT_CALLBACK_BASE_URL` with the full HTTPS POST endpoint and
 `PRINT_CALLBACK_TOKEN_SECRET` with a high-entropy secret. Omit the endpoint

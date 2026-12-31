@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { PgBoss, type Db, type JobWithMetadata, type JobResult } from "pg-boss";
-import { failure, PrintHttpError } from "../print/http.js";
+import { failure, PrintHttpError, UncertainCancel } from "../print/http.js";
 import { AcceptancePending } from "../print/pipeline.js";
 import { priority, printKey, type PrintHandler, type PrintTask, type QueuePort, type QueueStats, type Vendor } from "./port.js";
 
@@ -17,8 +17,11 @@ class Cooldown extends Error {
   }
 }
 function progress(job: JobWithMetadata<PrintTask>) {
-  const output = job.output as { deferrals?: number; internalAlerted?: boolean; replay?: boolean } | null;
-  return { replay: output?.replay === true, deferrals: output?.deferrals ?? 0, internalAlerted: output?.internalAlerted === true };
+  const output = job.output as { deferrals?: number; internalAlerted?: boolean; cancelAlerted?: boolean; replay?: boolean } | null;
+  return {
+    replay: output?.replay === true, deferrals: output?.deferrals ?? 0,
+    internalAlerted: output?.internalAlerted === true, cancelAlerted: output?.cancelAlerted === true,
+  };
 }
 
 type Limit = { concurrency: number; requestsPerHour: number };
@@ -277,8 +280,9 @@ export class PostgresPrintQueue implements QueuePort {
 
   // Use a new physical id so a late acknowledgement for the old claim cannot
   // complete the next one. The first row remains the one-shot tombstone.
-  private async defer(job: JobWithMetadata<PrintTask>, delay: number, pending = false, replay = false) {
-    await this.transaction(async db => {
+  private async defer(job: JobWithMetadata<PrintTask>, delay: number,
+    { pending = false, replay = false, uncertain = false }: { pending?: boolean; replay?: boolean; uncertain?: boolean }) {
+    const alert = await this.transaction(async db => {
       const result = await this.boss.complete(WORK, job, null, { db });
       if (!result.affected) return;
       const { data, retryCount, sourceRootId, createdOn } = job;
@@ -287,15 +291,17 @@ export class PostgresPrintQueue implements QueuePort {
         group: { id: data.vendor, tier: data.vendor },
       });
       if (!id) throw new Error("Deferral conflict");
-      const { deferrals, internalAlerted } = progress(job);
-      replay ||= progress(job).replay;
+      const { deferrals, internalAlerted, cancelAlerted, replay: priorReplay } = progress(job);
+      replay ||= priorReplay;
       const state = pending || replay || retryCount || this.stopping.signal.aborted ? "retry" : "created";
       await db.executeSql(`UPDATE ${this.schema}.job SET state=$3, created_on=$4, retry_count=$5,
         source_root_id=$6, start_after=clock_timestamp()+$7*interval '1 ms',
         output=$8::jsonb WHERE name=$1 AND id=$2`,
         [WORK, id, state, createdOn, retryCount, sourceRootId, delay,
-          JSON.stringify({ internalAlerted, replay, deferrals: deferrals + 1 })]);
+          JSON.stringify({ internalAlerted, cancelAlerted: cancelAlerted || uncertain, replay, deferrals: deferrals + 1 })]);
+      return uncertain && !cancelAlerted;
     });
+    if (alert) this.report("uncertain_cancel");
   }
 
   private report(code: string) {
@@ -329,15 +335,17 @@ export class PostgresPrintQueue implements QueuePort {
       if (job.signal.aborted) return { id, status: "failed", output: progress(job) };
       if (error instanceof Cooldown || this.stopping.signal.aborted && error instanceof Error && error.name === "AbortError") {
         // A prior request may already have changed the order, even while confirmation waits.
-        await this.defer(job, error instanceof Cooldown ? error.delay : 0, false, admitted);
+        await this.defer(job, error instanceof Cooldown ? error.delay : 0, { replay: admitted });
         return { id, status: "completed" };
       }
-      if (error instanceof PrintHttpError && (error.status === 429 || error.retryAfterMs)) {
-        const hint = error.retryAfterMs;
+      const reason = error instanceof AcceptancePending ? error.uncertainCancel : error;
+      const http = reason instanceof UncertainCancel ? reason.confirmation : reason;
+      if (http instanceof PrintHttpError && (http.status === 429 || http.retryAfterMs)) {
+        const hint = http.retryAfterMs;
         const delay = hint !== undefined && Number.isFinite(hint) && hint > 0 ? Math.max(1000, hint) : 60000;
         await this.block(job.data.vendor, delay);
-        if (error.status === 429) {
-          await this.defer(job, Math.min(HOUR, delay), true, true);
+        if (http.status === 429) {
+          await this.defer(job, Math.min(HOUR, delay), { pending: true, replay: true });
           return { id, status: "completed" };
         }
       }
@@ -346,7 +354,8 @@ export class PostgresPrintQueue implements QueuePort {
       const deadline = error instanceof AcceptancePending && error.deadline !== undefined
         ? error.deadline : job.createdOn.getTime() + 8 * 3600000;
       if (error instanceof AcceptancePending && Date.now() < deadline) {
-        await this.defer(job, Math.min(deadline - Date.now(), 300000, 2000 * 2 ** Math.min(8, progress(job).deferrals)), true);
+        const delay = Math.min(deadline - Date.now(), 300000, 2000 * 2 ** Math.min(8, progress(job).deferrals));
+        await this.defer(job, delay, { pending: true, uncertain: !!error.uncertainCancel });
         return { id, status: "completed" };
       }
       return this.failed(job, error instanceof AcceptancePending
@@ -356,9 +365,10 @@ export class PostgresPrintQueue implements QueuePort {
 
   private failed(job: JobWithMetadata<PrintTask>, { code, retry }: ReturnType<typeof failure>): JobResult {
     const terminal = !retry || job.retryCount >= job.retryLimit;
-    const { internalAlerted: alerted } = progress(job);
+    const { internalAlerted: alerted, cancelAlerted } = progress(job);
     if (terminal || (code === "internal" && !alerted)) this.report(code);
-    const output = { code, ...(!terminal && (alerted || code === "internal") && { internalAlerted: true }) };
+    const output = { code, ...(!terminal && (alerted || code === "internal") && { internalAlerted: true }),
+      ...(!terminal && cancelAlerted && { cancelAlerted: true }) };
     return { id: job.id, status: terminal ? "deadletter" : "failed", output };
   }
 

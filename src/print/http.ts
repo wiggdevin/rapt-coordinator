@@ -14,6 +14,11 @@ export class PrintHttpError extends Error {
   }
 }
 
+/** Keep confirmation status and delay available for held orders and shared cooldowns. */
+export class UncertainCancel extends PrintFailure {
+  constructor(readonly confirmation: PrintHttpError) { super("uncertain_cancel"); }
+}
+
 export function unreadableReply(error: unknown) {
   return error instanceof PrintFailure && ["invalid_response", "unknown_status", "response_too_large"].includes(error.code);
 }

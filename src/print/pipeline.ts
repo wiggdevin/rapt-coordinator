@@ -2,7 +2,7 @@ import type { PrintJob } from "../contract/jan-v1-contract.js";
 import type { PrintHandler, PrintTask, QueuePort, Vendor } from "../queue/port.js";
 import type { PrintCancelResult, PrintFulfillmentAdapter, PrintOrderResult, PrintVendorDeletionResult } from "./adapter.js";
 
-import { PrintFailure, PrintHttpError, SubmissionRefused, unreadableReply } from "./http.js";
+import { PrintFailure, PrintHttpError, SubmissionRefused, UncertainCancel, unreadableReply } from "./http.js";
 import { prepareProdigi } from "./prodigi.js";
 
 export class PrintRouter {
@@ -88,7 +88,7 @@ function checkLifetime(expiry: Date) {
 }
 
 export class AcceptancePending extends Error {
-  constructor(readonly deadline?: number) { super("unresolved_acceptance"); }
+  constructor(readonly deadline?: number, readonly uncertainCancel?: UncertainCancel) { super("unresolved_acceptance"); }
 }
 
 export function printHandler(router: PrintRouter, store: PrintStore, queue: QueuePort): PrintHandler {
@@ -197,10 +197,12 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
         try {
           result = order.status === "cancelled" ? { cancelled: true } : await adapter.cancel(id, context);
         } catch (error) {
-          if (!(error instanceof PrintHttpError && error.status === 404 && awaitingVisibility(order))) throw error;
+          const uncertain = error instanceof UncertainCancel ? error : undefined;
+          const response = uncertain?.confirmation ?? error;
+          if (!(response instanceof PrintHttpError && response.status === 404 && awaitingVisibility(order))) throw error;
           const deadline = saved.acceptedAt.getTime() + HORIZON;
           if (!(Date.now() < deadline)) throw new PrintFailure("reconcile_horizon_exceeded");
-          throw new AcceptancePending(deadline);
+          throw new AcceptancePending(deadline, uncertain);
         }
         await store.recordCancellation(task, result);
         return;

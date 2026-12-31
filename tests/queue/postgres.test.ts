@@ -290,6 +290,10 @@ it("checks direct endpoints against the installed pg driver without connecting",
   const socket = "postgresql:///db?host=/var/run/postgresql";
   const local: [string, number] = ["localhost", 5432];
   const cases: [raw: string, expected?: [string, number], pgPort?: string | null][] = [
+    ["postgresql://p%6fstgres.example.invalid:5432/db?x=a b"],
+    [base + "?h%6fst=other&x=a b"],
+    ["postgresql://localhost/db?port=5432&p%6frt=5433&x=a b"],
+    ["postgresql://localhost/db?%70ort=5432&x=a b", local],
     [base + "?p%6frt=5432&x=a b"], ["postgresql://localhost/db?p%6frt=5432&x=a b"],
     ["postgresql:///db?h%6fst=localhost&port=5432&x=a b"],
     [base + "?h%6fst=localhost&p%6frt=5432&x=%zz"],
