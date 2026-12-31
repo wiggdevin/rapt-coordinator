@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { AuditFencedError } from "../../src/ledger/audit-fence.js";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
-import { decisionKey } from "../../src/ledger/wal.js";
+import { decisionKey, SupersededByEpochError } from "../../src/ledger/wal.js";
 import { open, requests, type Fault } from "./stores.js";
 
 const takeover = "drill-02-wal-takeover-crash";
@@ -25,6 +25,9 @@ export async function writer() {
   const ledger = await prepare(takeover, {
     provider: "logA", method: "PUT", key: decisionKey(ref.op_id), action: "stop-after",
   });
+  // The first holder has a second, still undecided request in flight.
+  const late = await ledger.proposeGrant({ ...grant, op_id: "late", payload: { copy_id: "other" } });
+  assert.equal(late.entry.seq, 3);
   await ledger.commitGrant(ref);
   throw new Error("Writer missed the crash point");
 }
@@ -57,15 +60,31 @@ async function recover() {
   });
   const [code] = await once(child, "close");
   assert(valid && code === 86);
-  await verifyHead(takeover, 2, "PROPOSE");
+  assert.equal((await verifyHead(takeover, 3, "PROPOSE")).op_id, "late");
   const { ledger } = open(takeover);
   assert.equal((await ledger.getDecision(grant.op_id))?.record.decision, "COMMIT");
   assert((await ledger.reconstruct()).withdrawnCopies.has("copy"));
   assert.deepEqual((await ledger.reconcilePendingDecisions(2)).drivenCommits, [grant.op_id]);
   assert.deepEqual((await open(takeover).ledger.reconcilePendingDecisions(2)).drivenCommits, []);
-  assert.equal((await verifyHead(takeover, 3, "COMMIT")).op_id, grant.op_id);
+  assert.equal((await verifyHead(takeover, 4, "COMMIT")).op_id, grant.op_id);
   assert(!(await open(takeover).ledger.audit()).withdrawnCopies.has("copy"));
-  return { decision_recovered_once: true, commit_witnessed: true };
+
+  // Recover the durable decision before fencing the old writer. Merely
+  // passing 2 to reconciliation cannot advance the epoch.
+  const first = open(takeover).ledger;
+  const late = await first.findProposalForOp("late");
+  assert(late && late.epoch === 1);
+  const bump = await ledger.recordRestriction({
+    epoch: 2, op_id: "takeover", op_type: "EPOCH_INCREMENT", payload: { new_epoch: 2 },
+  });
+  assert(bump.witnessed);
+  const head = await verifyHead(takeover, 5, "RESTRICT");
+  assert(head.epoch === 2 && head.op_type === "EPOCH_INCREMENT");
+  await assert.rejects(first.commitGrant({ epoch: late.epoch, op_id: late.op_id, ref_seq: late.seq }),
+    error => error instanceof SupersededByEpochError && error.epoch === 2);
+  assert.equal(await open(takeover).logA.get(decisionKey(late.op_id)), null);
+  assert.deepEqual(await verifyHead(takeover, 5, "RESTRICT"), head);
+  return { takeover_epoch_witnessed: true, stale_writer_refused: true, decision_recovered_once: true, commit_witnessed: true };
 }
 
 // Lose the first successful witness PUT response for the ABORT. Later

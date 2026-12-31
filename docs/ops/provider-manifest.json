@@ -1,11 +1,11 @@
 {
   "drill-01-vercel-settlement": {
     "providers": ["logA", "witnessB", "vercel"],
-    "checks": ["alias_settled", "conflict_frozen"]
+    "checks": ["alias_settled", "conflict_frozen", "invalid_token_refused"]
   },
   "drill-02-wal-takeover-crash": {
     "providers": ["logA", "witnessB"],
-    "checks": ["decision_recovered_once", "commit_witnessed"]
+    "checks": ["takeover_epoch_witnessed", "stale_writer_refused", "decision_recovered_once", "commit_witnessed"]
   },
   "drill-03-concurrent-withdraw": {
     "providers": ["logA", "witnessB", "postgres"],
@@ -17,7 +17,7 @@
   },
   "drill-05-primary-destruction-baseline": {
     "providers": ["logA", "witnessB", "postgres"],
-    "checks": ["signed_baseline_restored", "suffix_replayed", "withdrawals_retained"]
+    "checks": ["signed_baseline_restored", "suffix_replayed", "withdrawals_retained", "primary_rebuilt_after_loss", "active_cards_resolve"]
   },
   "drill-06-aborted-reinstatement": {
     "providers": ["logA", "witnessB"],
@@ -29,11 +29,11 @@
   },
   "drill-08-deletion-active-worker": {
     "providers": ["logA", "witnessB", "postgres", "print"],
-    "checks": ["worker_fenced", "vendor_receipt_checked"]
+    "checks": ["worker_fenced", "delete_restriction_witnessed", "objects_and_versions_absent", "receipt_provisional_while_vendor_outstanding"]
   },
   "drill-09-agent-isolation-negative": {
     "providers": ["logA", "witnessB", "vercel", "print", "edge"],
-    "checks": ["roles_scoped", "evidence_redacted"]
+    "checks": ["agent_denied_log_a", "agent_denied_witness_b", "agent_denied_vercel", "agent_denied_print", "agent_denied_edge", "authorized_controls_passed", "evidence_redacted"]
   },
   "drill-10-scan-matrix-dr-restore": {
     "providers": ["logA", "witnessB", "postgres", "edge"],
