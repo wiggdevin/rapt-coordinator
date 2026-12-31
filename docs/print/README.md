@@ -206,7 +206,8 @@ under the same singleton key with a fresh physical ID. The new row preserves
 the deadline and retry count. The first row retains the deduplication key.
 A first submission deferred before any request remains cancellable.
 No slot is requested for local-only
-work. Budget quotes and callback reads separately. Allow headroom for
+work. Quotes and callback reads ignore the worker hold and need a separate
+request budget. Allow headroom for
 cancellation (actions, possible POST, confirmation and sometimes lookup).
 
 At 1,000 orders/day and 48-hour dispatch, poll at ages 1, 5, 17, 29, 41
