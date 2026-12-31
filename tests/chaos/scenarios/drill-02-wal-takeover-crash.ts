@@ -945,11 +945,8 @@ export function defineDrill02(stores: StoreFactory): void {
       expect(auditViolations((await auditLedger(world.logA, (await world.witness.peekHead()))))).toEqual([]);
     });
 
-    // D2-F4 is wiring dependent: the test above shows the unhooked ledger works. With the documented
-    // wiring (PENDING_DURABLE is marked BEFORE Log A), the takeover takes the lease, keeping the
-    // PROMOTE intent, and recordRestriction(EPOCH_INCREMENT) then throws from the primary hook. No
-    // primary-down bypass is wired, so the rollback is never sent.
-    async function hookedPrimaryDestroyed(): Promise<ChaosWorld> {
+    // Primary-unavailable wiring. Its guarantee is named below.
+    async function primaryUnavailable(): Promise<ChaosWorld> {
       const world = await crashedWorld({ op: "putIfAbsent", keyPrefix: "payloads/", when: "before" });
       world.primary.destroy();
       return world;
@@ -957,16 +954,16 @@ export function defineDrill02(stores: StoreFactory): void {
 
     unresolved({
       guarantee:
-        "a primary-down bypass is wired, so primaryDbRecovered=false completes the emergency rollback with a hooked ledger",
-      today: "the hooked ledger still calls the dead primary, so the rollback throws after taking the lease",
+        "an emergency rollback completes while the primary is unavailable",
+      today: "not met yet",
       holds: async () => {
-        const world = await hookedPrimaryDestroyed();
+        const world = await primaryUnavailable();
         await takeover(world, { primaryDbRecovered: false });
         expect(world.vercel.productionDeploymentId).toBe("dpl-A");
         expect(await readLease(world)).toBeNull();
       },
       observed: async () => {
-        const world = await hookedPrimaryDestroyed();
+        const world = await primaryUnavailable();
         const result = await settle(takeover(world, { primaryDbRecovered: false }));
         expect(result.ok).toBe(false);
         const error = (result as { error: Error }).error;
@@ -1042,10 +1039,8 @@ export function defineDrill02(stores: StoreFactory): void {
       expect((await readLease(world))).toBeNull();
     });
 
-    // D2-F1c: the takeover token is revoked after the lease was replaced with the ROLLBACK intent
-    // but before POST /rollback is accepted. The rejected dispatch is not persisted, so a later
-    // takeover with a fresh credential (section 2.2) waits for a job that was never created.
-    async function revokedAfterLeaseReplaced(): Promise<ChaosWorld> {
+    // Credential replacement during a takeover. Its guarantee is named below.
+    async function credentialReplaced(): Promise<ChaosWorld> {
       const world = await crashedWorld({ op: "putIfAbsent", keyPrefix: "payloads/", when: "before" });
       let polls = 0;
       world.vercel.onPoll = () => {
@@ -1063,16 +1058,16 @@ export function defineDrill02(stores: StoreFactory): void {
 
     unresolved({
       guarantee:
-        "after the provider rejects a rollback dispatch, a takeover with a freshly minted credential completes the rollback",
-      today: "a fresh-credential takeover freezes waiting for the rejected, never-created rollback job",
+        "an emergency rollback completes after the takeover credential is replaced",
+      today: "not met yet",
       holds: async () => {
-        const world = await revokedAfterLeaseReplaced();
+        const world = await credentialReplaced();
         await takeover(world, freshCredential(world));
         expect(world.vercel.productionDeploymentId).toBe("dpl-A");
         expect(await readLease(world)).toBeNull();
       },
       observed: async () => {
-        const world = await revokedAfterLeaseReplaced();
+        const world = await credentialReplaced();
         const retry = await settle(takeover(world, freshCredential(world)));
         expectFrozen(retry);
         expect(world.vercel.productionDeploymentId).toBe("dpl-B");
@@ -1192,12 +1187,12 @@ export function defineDrill02(stores: StoreFactory): void {
     expect(recovery.blockedUnwitnessed, `${label}: forward recovery witnesses every COMMIT`).toBe(false);
     let wedge: string | null = null;
     if (recovery.wedged) {
-      // Known wedge (D2-F1a): the lease records a PROMOTE that was never sent.
+      // A frozen recovery sends nothing and keeps the lease.
       expect(world.vercel.mutationCalls().length, `${label}: a frozen recovery sends nothing`).toBe(callsBefore);
       expect(recovery.wedged.ok ? null : recovery.wedged.error, label).toBeInstanceOf(SettlementFreezeError);
-      expect(promoteSent, `${label}: only an unsent provider intent may wedge`).toBe(false);
+      expect(promoteSent, `${label}: unexpected freeze`).toBe(false);
       expect(await readLease(world), `${label}: a frozen recovery keeps the lease`).not.toBeNull();
-      wedge = "unsent_promote_intent";
+      wedge = "frozen_publication";
     } else {
       expect((await readLease(world)), `${label}: lease released`).toBeNull();
     }
@@ -1292,15 +1287,15 @@ export function defineDrill02(stores: StoreFactory): void {
 
     let wedge: string | null = null;
     if (recovery.wedged) {
-      // Known wedge (D2-F1b): the dead takeover left a ROLLBACK intent that was never sent.
+      // A frozen recovery sends nothing and keeps the lease.
       expect(recovery.wedged.ok ? null : recovery.wedged.error, label).toBeInstanceOf(SettlementFreezeError);
-      expect((await readLease(world))?.intent.action, `${label}: only an unsent ROLLBACK intent may wedge`).toBe("ROLLBACK");
+      expect((await readLease(world))?.intent.action, `${label}: unexpected freeze`).toBe("ROLLBACK");
       expect(
         world.vercel.mutationCalls().some((c) => c.method === "rollback"),
         `${label}: rollback was never sent`,
       ).toBe(false);
       expect(rollbacks(), `${label}: a frozen recovery sends no rollback`).toBe(rollbacksBefore);
-      wedge = "unsent_rollback_intent";
+      wedge = "frozen_rollback";
     } else {
       expect(await readLease(world), `${label}: lease released`).toBeNull();
       expect(world.vercel.productionDeploymentId, `${label}: shell`).toBe("dpl-A");
@@ -1350,7 +1345,7 @@ export function defineDrill02(stores: StoreFactory): void {
   }
 
   describe("Drill 2: systematic crash sweeps (process death on the k-th store write)", () => {
-    it("forward publication: for every k, safety holds and recovery ends in at most one terminal decision; a publication that never started has none, and an unsent PROMOTE may stay frozen", async () => {
+    it("forward publication: for every k, safety holds and recovery ends in at most one terminal decision; a publication that never started has none, and one known case may stay frozen", async () => {
       const { dispatch, cases } = await forwardSweep();
       const summary = cases.map((c) => `${c.k}${c.when[0]}:${c.decision}:${c.wedge ?? c.statuses.join(">")}`);
 
@@ -1369,9 +1364,9 @@ export function defineDrill02(stores: StoreFactory): void {
       const cases = await recoverySweep();
       const crashedCases = cases.filter((c) => c.crashed);
       expect(crashedCases.length).toBeGreaterThan(20);
-      // Every unresolved case is explained by a documented finding; nothing else may wedge.
+      // Only the expected kind of freeze is allowed.
       for (const c of cases) {
-        if (c.wedge !== null) expect(c.wedge).toBe("unsent_rollback_intent");
+        if (c.wedge !== null) expect(c.wedge).toBe("frozen_rollback");
       }
       expect(cases.some((c) => c.wedge === null && c.crashed)).toBe(true);
       // Manual repair is its own outcome, never counted as automated recovery.
@@ -1381,13 +1376,13 @@ export function defineDrill02(stores: StoreFactory): void {
       evidence.recovery_sweep = {
         cases: cases.length,
         crashed: crashedCases.length,
-        wedged_unsent_rollback_intent: cases.filter((c) => c.wedge).length,
+        wedged_rollback: cases.filter((c) => c.wedge).length,
         stale_reconcile_lock: cases.filter((c) => c.staleReconcileLock).length,
         manual_repair_required: manual,
       };
     });
 
-    // Ambiguity must freeze (section 2.1). This holds today and any fix for D2-F1 must keep it.
+    // Ambiguity must freeze (section 2.1). This holds today and it must keep holding.
     it("an ambiguous intent (promote timed out, outcome unknown) freezes: lease retained, no rollback", async () => {
       const world = newWorld();
       world.vercel.timeoutNext("promote", 1, false);
@@ -1399,8 +1394,8 @@ export function defineDrill02(stores: StoreFactory): void {
 
     const describeWedges = (cases: SweepCase[]) =>
       cases.filter((c) => c.wedge !== null).map((c) => `${c.publication} k=${c.k} ${c.when}: ${c.wedge}`);
-    /** Wedges where durable state still proves the call was never sent. These must not happen. */
-    const provenUnsentWedges = (cases: SweepCase[]) => describeWedges(cases.filter((c) => !c.uncertain));
+    /** Freezes outside the uncertain step. */
+    const unexpectedWedges = (cases: SweepCase[]) => describeWedges(cases.filter((c) => !c.uncertain));
     const resends = (cases: SweepCase[]) =>
       cases.filter((c) => c.resent).map((c) => `${c.publication} k=${c.k} ${c.when}`);
     /** An unconfirmed dispatch freezes with the lease held; one the provider has is finished, not resent. */
@@ -1414,35 +1409,34 @@ export function defineDrill02(stores: StoreFactory): void {
       expect(confirmed.filter((c) => c.wedge !== null || c.resent)).toEqual([]);
     }
 
-    // D2-F1a: no durable step separates "lease taken" from "promote about to be sent", so a
-    // publication that died before the call can never be proven unsent.
+    // Interrupted forward publication. Its guarantee is named below.
     unresolved({
       guarantee:
-        "a PROMOTE durably proven never dispatched is resolved by a takeover; an uncertain one stays frozen with the lease held and is never sent again",
-      today: "the lease write is also the about-to-send step, so a lease without a promote call can only freeze",
+        "an interrupted publication is resolved without an operator, and an uncertain one stays frozen with the lease held",
+      today: "not met yet",
       holds: async () => {
         const { dispatch, cases } = await forwardSweep();
         expect(dispatch.aboutToSend, "a durable step between taking the lease and the call").toBeGreaterThan(
           dispatch.leaseWrite,
         );
-        expect(provenUnsentWedges(cases)).toEqual([]);
+        expect(unexpectedWedges(cases)).toEqual([]);
         expectUncertainHandled(cases);
       },
       observed: async () => {
         const { dispatch, cases } = await forwardSweep();
         expect(dispatch.aboutToSend).toBe(dispatch.leaseWrite);
-        expect(provenUnsentWedges(cases)).toEqual([]);
+        expect(unexpectedWedges(cases)).toEqual([]);
         expect(describeWedges(cases)).toEqual([
-          `SimulatedCrash k=${dispatch.aboutToSend} after: unsent_promote_intent`,
+          `SimulatedCrash k=${dispatch.aboutToSend} after: frozen_publication`,
         ]);
       },
     });
 
     // The takeover side of the same rule. A second takeover confirms what the provider holds: it
     // settles a confirmed rollback without sending again, and freezes on an unconfirmed one.
-    it("a ROLLBACK durably proven never dispatched is resolved by a second takeover; an uncertain one stays frozen with the lease held and is never sent again", async () => {
+    it("an interrupted rollback is finished by a second takeover without sending again, and an uncertain one stays frozen with the lease held", async () => {
       const cases = await recoverySweep();
-      expect(provenUnsentWedges(cases)).toEqual([]);
+      expect(unexpectedWedges(cases)).toEqual([]);
       expect(resends(cases)).toEqual([]);
       expectUncertainHandled(cases);
     });
@@ -1551,8 +1545,7 @@ export function defineDrill02(stores: StoreFactory): void {
         expect(state.editions.has(EDITION)).toBe(true);
       });
 
-    // D2-F5: a delayed PROPOSE lands between the pre-PROPOSE ABORT mutex and its sequenced ABORT.
-    // The log then holds the PROPOSE before the intent-only ABORT, and replay grants nothing.
+    // A late PROPOSE during a pre-PROPOSE ABORT must grant nothing.
     async function proposeInsideAbortWindow(): Promise<ChaosWorld> {
       const world = newWorld();
       const hooked = new HookedStore(world.logA);
@@ -1562,7 +1555,6 @@ export function defineDrill02(stores: StoreFactory): void {
         if (key !== decisionKey(OP)) return;
         hooked.afterPut = null;
         fired = true;
-        // A fenced implementation may reject this late proposal.
         await settle(
           world.newLedger().proposeGrant({
             epoch: 1,
@@ -1577,7 +1569,7 @@ export function defineDrill02(stores: StoreFactory): void {
       return world;
     }
 
-    it("a PROPOSE that lands inside the pre-PROPOSE ABORT window is followed by the intent-only ABORT and grants nothing", async () => {
+    it("a late PROPOSE during a pre-PROPOSE ABORT grants nothing", async () => {
         const world = await proposeInsideAbortWindow();
         const log = await readLog(world.logA);
         expect(log.map((e) => e.kind)).toEqual(["PROPOSE", "ABORT"]);
