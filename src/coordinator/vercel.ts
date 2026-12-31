@@ -204,18 +204,8 @@ export interface PrimaryPublicationAdapter {
 
 // Older ledgers can only proceed after a successful ABORT. The two recovery
 // methods must be available together before we can use an epoch as the fence.
-type RecoveryLedger = TwoPhaseLedger & {
-  tryAbortGrant?(request: Parameters<TwoPhaseLedger["abortGrant"]>[0]): Promise<
-    | { sealed: true }
-    | { sealed: false; reason: "occupied_without_valid_proof" | "no_signing_key" }
-    | { sealed: false; reason: "superseded"; epoch: number }
-  >;
-  getDecisionOutcome?(opId: string): Promise<
-    | { status: "absent" | "invalid" }
-    | { status: "superseded"; epoch: number }
-    | { status: "pending" | "sequenced"; decision: { record: { decision: "COMMIT" | "ABORT" } } }
-  >;
-};
+type RecoveryMethods = "tryAbortGrant" | "getDecisionOutcome";
+type RecoveryLedger = Omit<TwoPhaseLedger, RecoveryMethods> & Partial<Pick<TwoPhaseLedger, RecoveryMethods>>;
 
 /**
  * Serialized Vercel Shell Promotion & Emergency Takeover Coordinator (Target Architecture v2.7).
@@ -660,10 +650,8 @@ export class SerializedShellCoordinator {
       };
       if (typeof ledger.tryAbortGrant === "function" && typeof ledger.getDecisionOutcome === "function") {
         const abort = await ledger.tryAbortGrant(request);
-        if (!abort.sealed) {
-          unsealed = true;
-          if (abort.reason === "superseded") newEpoch = Math.max(newEpoch, abort.epoch);
-        }
+        unsealed = !abort.sealed;
+        newEpoch = Math.max(newEpoch, abort.sealed ? abort.entry.epoch : abort.epoch);
       } else {
         await ledger.abortGrant(request);
       }
@@ -693,8 +681,7 @@ export class SerializedShellCoordinator {
       expires_at: new Date(this.now().getTime() + 5 * 60 * 1000).toISOString(),
       intent: rollbackIntent,
     };
-    let updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY,
-      unsealed ? { ...nextLease, intent } : nextLease, etag);
+    const claim = await writeLease(this.leaseStore, SHELL_LEASE_KEY, { ...nextLease, intent }, etag);
 
     const epochRes = await this.ledger.recordRestriction({
       epoch: newEpoch,
@@ -715,8 +702,9 @@ export class SerializedShellCoordinator {
         // Retry through the normal COMMIT / primary activation gate with the original intent.
         throw new SettlementFreezeError("COMMIT raced the epoch fence. Original lease retained.");
       }
-      updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, updatedStored.etag);
     }
+
+    const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, claim.etag);
 
     // Step 7: Rollback order = pointers first (when primary is up), then shell!
     if (params.primaryDbRecovered && params.primary) {
