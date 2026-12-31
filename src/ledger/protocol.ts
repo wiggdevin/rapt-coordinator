@@ -85,8 +85,8 @@ export class LogReader {
     this.cache = new LedgerCache(log, witness, onCacheEvent);
   }
 
-  discardPrimedCache() {
-    if (!this.cache.discard()) return false;
+  discardPrimedCache(report = true) {
+    if (!this.cache.discard(report)) return false;
     this.knownHead = undefined;
     this.prefix = [];
     return true;

@@ -725,3 +725,13 @@ it.each([
     expect(await coord.readLease()).not.toBeNull();
   } else expect(await coord.readLease()).toBeNull();
 });
+
+it("skips abortGrant when recovery observes an existing ABORT", async () => {
+  const { ledger, forward, recover } = publication();
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  await ledger.abortGrant({ epoch: 1, op_id: "forward", ref_seq: 1 });
+  const abort = vi.spyOn(ledger, "abortGrant");
+  expect((await recover()).status).toBe("rolled_back");
+  expect(abort).not.toHaveBeenCalled();
+});

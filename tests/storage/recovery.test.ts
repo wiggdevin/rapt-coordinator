@@ -538,20 +538,30 @@ async function cachedCheckpoint() {
   return { ...f, bundle, save };
 }
 
+function forgeCachedSuffix(bundle: Awaited<ReturnType<typeof cachedCheckpoint>>["bundle"], first: number) {
+  // Rehash both cached histories while retaining the real ETags and B2 version IDs.
+  // They agree with each other but fail the checkpoint anchor.
+  let previous: string | undefined;
+  for (let seq = first; seq <= 4; seq++) {
+    const object = bundle.objects.find(([key]) => key === entryKey(seq))![1];
+    const { entry_hash, ...fields } = JSON.parse(object.body);
+    if (previous) fields.prev_hash = previous;
+    else fields.ts = "2026-01-01T00:00:01.000Z";
+    previous = sha256Hex(canonicalJson(fields));
+    const entry = { ...fields, entry_hash: previous };
+    object.body = canonicalJson(entry);
+    const version = bundle.versions.find(([, body]) => JSON.parse(body).seq === seq)!;
+    version[1] = canonicalJson(toWitness(entry));
+  }
+}
+
 it.each(["head", "anchor"])("rejects a poisoned cache %s without disrupting an outage withdrawal", async fault => {
   const { bundle, save, open, fake, events } = await cachedCheckpoint();
-  const version = bundle.versions.find(([, body]) => JSON.parse(body).seq === 4)!;
-  let head_hash = "0".repeat(64);
-  if (fault === "anchor") {
-    // The fake entry and version agree with each other but not the checkpoint key.
-    const object = bundle.objects.find(([key]) => key === entryKey(4))![1];
-    const { entry_hash, ...fields } = JSON.parse(object.body);
-    fields.ts = "2026-01-01T00:00:01.000Z";
-    head_hash = sha256Hex(canonicalJson(fields));
-    object.body = canonicalJson({ ...fields, entry_hash: head_hash });
-    version[1] = canonicalJson({ ...JSON.parse(version[1]), updated_at: fields.ts });
+  if (fault === "anchor") forgeCachedSuffix(bundle, 4);
+  else {
+    const version = bundle.versions.find(([, body]) => JSON.parse(body).seq === 4)!;
+    version[1] = canonicalJson({ ...JSON.parse(version[1]), head_hash: "0".repeat(64) });
   }
-  version[1] = canonicalJson({ ...JSON.parse(version[1]), head_hash });
   save();
   const warm = open();
   expect((await warm.reconstruct()).witnessedSeq).toBe(4);
@@ -631,4 +641,64 @@ it("rejects an unsafe epoch increment before comparing it with the enclosing epo
   const unsafe = Number.MAX_SAFE_INTEGER + 1;
   expect(() => checkEpoch({ op_type: "EPOCH_INCREMENT", epoch: unsafe, payload: { new_epoch: unsafe } }))
     .toThrow(RecoveryFailClosedError);
+});
+
+it.each([
+  ["1A", "forged", false, false],
+  ["1B", "corrupt", false, false],
+  ["1C", "forged", false, true],
+  ["1D", "corrupt", true, false],
+] as const)("%s preserves withdrawals after an interrupted checkpoint read", async (_, fault, alreadyWarm, restored) => {
+  const { bundle, save, open, fake, events } = await cachedCheckpoint();
+  if (fault === "forged") forgeCachedSuffix(bundle, 4);
+  else bundle.objects.find(([key]) => key === entryKey(4))![1].body = "bad";
+  save();
+  const ledger = open();
+  if (alreadyWarm) {
+    const first = await ledger.recordRestriction({ ...withdraw, op_id: "wd-5", payload: { edition_id: "other" } });
+    expect(first.witnessed).toBe(true);
+  }
+  fake.requests.length = 0;
+  fake.unavailable = true;
+  await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+  expect(events).toEqual([]);
+  const loaded = fake.requests.some(r => r.method === "GET" && r.key.startsWith("checkpoints/"));
+  fake.unavailable = !restored;
+  const result = await ledger.recordRestriction(withdraw);
+  expect(result).toMatchObject({ witnessed: restored, entry: { seq: alreadyWarm ? 6 : 5 } });
+  fake.unavailable = false;
+  const cold = await open().reconstruct();
+  expect(cold.withdrawnEditions.has("ed")).toBe(true);
+  expect(cold.witnessedSeq).toBe(alreadyWarm || restored ? 5 : 4);
+  expect(loaded).toBe(!alreadyWarm);
+});
+
+it.each([[2, 0], [1, 2]])("rejects new_epoch outside the range 1 through %i (received %i)", (epoch, new_epoch) => {
+  expect(() => checkEpoch({ op_type: "EPOCH_INCREMENT", epoch, payload: { new_epoch } }))
+    .toThrow(RecoveryFailClosedError);
+});
+
+it("drops the forged prefix even when the authoritative retry fails", async () => {
+  const { bundle, save, logA, witnessB, cipher, open } = await cachedCheckpoint();
+  forgeCachedSuffix(bundle, 2);
+  save();
+  const history = witnessB.getHistory.bind(witnessB);
+  vi.spyOn(witnessB, "getHistory").mockImplementationOnce(history).mockRejectedValueOnce(new StorageUnavailableError());
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+  expect((await ledger.proposeGrant({ ...pointer, op_id: "next" })).entry.seq).toBe(5);
+  expect((await open().reconstruct()).witnessedSeq).toBe(5);
+});
+
+it("allows outage withdrawals after online recovery confirms a repaired truncation", async () => {
+  const { ledger, fake, open, remove } = fixture();
+  await ledger.proposeGrant(pointer);
+  const warm = open();
+  const entry = fake.r2.get(entryKey(1))!;
+  remove(entryKey(1));
+  await expect(warm.reconstruct()).rejects.toThrow(/truncated/);
+  fake.r2.set(entryKey(1), entry);
+  expect((await warm.reconstruct()).witnessedSeq).toBe(1);
+  fake.unavailable = true;
+  expect(await warm.recordRestriction(withdraw)).toMatchObject({ witnessed: false, entry: { seq: 2 } });
 });

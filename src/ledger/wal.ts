@@ -586,7 +586,13 @@ export class TwoPhaseLedger {
       return result;
     } catch (error) {
       if (!(error instanceof RecoveryFailClosedError) || error instanceof StorageAuthError ||
-          error instanceof StorageUnavailableError || !this.reader.discardPrimedCache()) throw error;
+          error instanceof StorageUnavailableError) {
+        // Verification was interrupted. Discard unverified bytes quietly and
+        // allow a later cold read to try the bundle again.
+        this.reader.discardPrimedCache(false);
+        throw error;
+      }
+      if (!this.reader.discardPrimedCache()) throw error;
       return this.replay();
     }
   }
