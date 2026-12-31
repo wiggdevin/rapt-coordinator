@@ -1,18 +1,33 @@
+import { AssertionError } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError } from "../../src/ledger/errors.js";
+import { failedResponse, resetResponse } from "./stores.js";
 import { cleanup, guard, removed, requests, started } from "./stores.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
 const adapters = { logA: "r2", witnessB: "b2" };
+let stage = "preflight";
+function report(error: unknown) {
+  const classes = [AssertionError, StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError];
+  const kind = classes.find(type => error instanceof type)?.name ?? "Error";
+  const line = "Provider drill failed: " + stage + " " + kind + failedResponse + "\n";
+  // The writer's stderr is discarded. Only this fixed diagnostic reaches the parent.
+  writeSync(process.argv[2] === "writer" ? 3 : 2, line);
+  process.exitCode = 1;
+}
+
 async function run() {
   const dir = join(env.RUNNER_TEMP!, "provider-proofs");
   mkdirSync(dir);
   const proofs = [];
   try {
     for (const [drill, execute] of Object.entries(drills)) {
+      stage = drill;
+      resetResponse();
       const started_at = new Date().toISOString();
       const before = { ...requests };
       const checks = await execute();
@@ -25,10 +40,17 @@ async function run() {
         checks, started_at, ended_at: new Date().toISOString(),
       });
     }
+  } catch (error) {
+    report(error);
+    return;
   } finally {
+    stage = "cleanup";
+    resetResponse();
     try { await cleanup(); }
     finally { console.log(JSON.stringify({ requests, removed, duration_ms: Date.now() - started })); }
   }
+  stage = "proof";
+  resetResponse();
   // The gate hashes proofs in manifest order, independent of execution order.
   proofs.sort((a, b) => a.drill < b.drill ? -1 : a.drill > b.drill ? 1 : 0);
   for (const proof of proofs) {
@@ -41,9 +63,11 @@ async function run() {
 try {
   execFileSync(process.execPath, ["docs/ops/staging-guard.mjs", "preflight"], { stdio: "ignore" });
   guard();
-  if (process.argv[2] === "writer") await writer();
+  if (process.argv[2] === "writer") {
+    stage = "drill-02-wal-takeover-crash";
+    await writer();
+  }
   else await run();
-} catch {
-  console.error("Provider drills failed. Check staging settings, guarantees and cleanup.");
-  process.exitCode = 1;
+} catch (error) {
+  report(error);
 }
