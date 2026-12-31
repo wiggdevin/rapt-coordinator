@@ -7,14 +7,14 @@ import {
 import {
   CONTRACT_VERSION, VercelAliasRequestSchema, WitnessRecordSchema, WitnessHeadSchema,
 } from "../../src/contract/jan-v1-contract.js";
-import pkg from "../../package.json";
-import readOnly from "../../docs/probes/vercel-prodigi-stripe-readonly.json";
-import lifecycle from "../../docs/probes/prodigi-sandbox-order-lifecycle.json";
-import conditional from "../../docs/probes/s3-conditional-writes.json";
-import versions from "../../docs/probes/b2-version-semantics.json";
-import deletion from "../../docs/probes/r2-conditional-delete.json";
-import prodigi from "./fixtures/prodigi.json";
-import witness from "./fixtures/witness.json";
+import pkg from "../../package.json" with { type: "json" };
+import readOnly from "../../docs/probes/vercel-prodigi-stripe-readonly.json" with { type: "json" };
+import lifecycle from "../../docs/probes/prodigi-sandbox-order-lifecycle.json" with { type: "json" };
+import conditional from "../../docs/probes/s3-conditional-writes.json" with { type: "json" };
+import versions from "../../docs/probes/b2-version-semantics.json" with { type: "json" };
+import deletion from "../../docs/probes/r2-conditional-delete.json" with { type: "json" };
+import prodigi from "./fixtures/prodigi.json" with { type: "json" };
+import witness from "./fixtures/witness.json" with { type: "json" };
 
 it("publishes the locked version", () => {
   expect(CONTRACT_VERSION).toBe("1.0.0");

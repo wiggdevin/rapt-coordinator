@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { STRIPE_API_VERSION, StripeEventSchema } from "../../src/contract/provisional.js";
-import fixtures from "./fixtures/stripe.json";
+import fixtures from "./fixtures/stripe.json" with { type: "json" };
 
 const { envelope, ...objects } = fixtures;
 const events = Object.entries(objects).map(([type, object]) => ({
