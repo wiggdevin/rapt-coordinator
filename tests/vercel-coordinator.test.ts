@@ -1453,16 +1453,17 @@ it("stops before retrying when ownership changes during 409 backoff", async () =
   const f = await heldMutation("PROMOTE");
   f.provider.rollback409Count = 1;
   const first = Promise.withResolvers<void>();
-  const send = f.provider.rollback.bind(f.provider);
-  vi.spyOn(f.provider, "rollback").mockImplementationOnce(async (...args) => {
-    const conflict = await send(...args);
-    first.resolve();
-    return conflict;
+  const write = f.logA.putIfMatch.bind(f.logA);
+  vi.spyOn(f.logA, "putIfMatch").mockImplementation(async (key, body, etag) => {
+    const receipt = await write(key, body, etag);
+    if (key === SHELL_LEASE_KEY && JSON.parse(body).dispatch?.phase === "REJECTED") first.resolve();
+    return receipt;
   });
   vi.useFakeTimers();
   try {
     const result = f.coord.recoverOrEmergencyRollback({ ...successor("dpl-A"), retryBackoffMs: 250 });
     await first.promise;
+    await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(249);
     expect(f.provider.rollbackCalls).toEqual(["dpl-A"]);
     await replaceHolder(f);
@@ -1496,13 +1497,11 @@ it.each([undefined, "DISPATCHING", "ACCEPTED"])("finishes a rollback without a s
   });
   await expect(recover(undefined, false)).rejects.toThrow("lost rollback response");
   const before = await ledger.reconstruct();
-  if (phase) {
-    const first = (await coord.readLease())!;
-    await writeLease(logA, SHELL_LEASE_KEY, { ...first.lease, dispatch: {
-      project_id: "fixture", context: { kind: "takeover", source_op_id: "held-op", epoch_op_id: "epoch", shell_version: "1.0.0" },
-      phase, epoch_seq: before.witnessedSeq, refusals: [],
-    } }, first.etag);
-  }
+  const first = (await coord.readLease())!;
+  expect(first.lease.dispatch?.phase).toBe("DISPATCHING");
+  // Preserve coverage for legacy leases that have no dispatch evidence.
+  const dispatch = phase ? { ...first.lease.dispatch!, phase } : undefined;
+  await writeLease(logA, SHELL_LEASE_KEY, { ...first.lease, dispatch }, first.etag);
   const held = await coord.readLease();
   expect(held?.lease.intent.action).toBe("ROLLBACK");
   const pointers = vi.spyOn(primary, "revertEditionPointersBeforeShellRollback").mockImplementation(async () => {
@@ -1571,6 +1570,198 @@ it.each(["outcome", "target", "height", "epoch"])("checks rollback %s before fin
   expect(abort).toHaveBeenCalledTimes(retry ? 1 : 0);
   expect(await coord.readLease()).toEqual(held);
   expect(provider.rollbackCalls).toEqual([]);
+});
+
+describe("takeover dispatch evidence", () => {
+  async function refused(code: 401 | 403 | 409) {
+    const f = await heldMutation("PROMOTE");
+    const send = vi.spyOn(f.provider, "rollback");
+    if (code === 409) f.provider.rollback409Count = 5;
+    else send.mockRejectedValueOnce(new RevokedTokenError(code, "denied"));
+    await expect(f.recover(f.primary)).rejects.toBeInstanceOf(code === 409 ? SettlementFreezeError : RevokedTokenError);
+    const held = (await f.coord.readLease())!;
+    expect(held.lease.dispatch).toMatchObject({
+      phase: "REJECTED", epoch_seq: 2, refusals: code === 409 ? [409, 409, 409, 409, 409] : [code],
+      context: { kind: "takeover", source_op_id: "held-op", epoch_op_id: "epoch-inc-2-held" },
+    });
+    f.provider.validTokens.add("replacement");
+    const retry = (overrides = {}) => new SerializedShellCoordinator("fixture", f.provider, f.logA, f.ledger)
+      .recoverOrEmergencyRollback({ ...successor("dpl-A", f.primary), newToken: "replacement", ...overrides });
+    return { ...f, held, send: send.mockClear(), retry };
+  }
+
+  it.each([401, 403, 409] as const)("resumes a proven %i refusal with the same intent and epoch", async code => {
+    const f = await refused(code);
+    const send = FakeVercelApiClient.prototype.rollback.bind(f.provider);
+    f.send.mockImplementationOnce(async (...args) => {
+      const current = (await f.coord.readLease())!.lease;
+      expect(current.lease_generation).toBe(f.held.lease.lease_generation + 1);
+      expect(current.intent).toEqual(f.held.lease.intent);
+      expect(current.dispatch).toEqual({ ...f.held.lease.dispatch, phase: "DISPATCHING" });
+      return send(...args);
+    });
+    const before = await f.ledger.reconstruct();
+    await expect(f.retry()).resolves.toMatchObject({ status: "rolled_back", opId: "held-op", newEpoch: 2 });
+    expect(f.send).toHaveBeenCalledOnce();
+    expect((await f.ledger.reconstruct()).logASeq).toBe(before.logASeq);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it.each(["target", "version", "alias", "live", "minimum", "epoch", "witness"])("checks %s before resuming", async fault => {
+    const f = await refused(403);
+    if (fault === "live") f.provider.productionDeploymentId = "other";
+    if (fault === "alias") f.provider.lastAliasRequest!.requestedAt++;
+    if (fault === "epoch" || fault === "witness") {
+      const state = await f.ledger.reconstruct();
+      if (fault === "epoch") state.epoch++;
+      else state.witnessedSeq--;
+      vi.spyOn(f.ledger, "reconstruct").mockResolvedValueOnce(state);
+    }
+    await expect(f.retry({
+      rollbackTargetDeploymentId: fault === "target" ? "other" : "dpl-A",
+      rollbackTargetShellVersion: fault === "version" ? "2.0.0" : "1.0.0",
+      activeEditionMinShellVersions: fault === "minimum" ? ["2.0.0"] : [],
+    })).rejects.toBeInstanceOf(fault === "minimum" ? IncompatibleShellError : SettlementFreezeError);
+    expect(f.send).not.toHaveBeenCalled();
+    expect(await f.coord.readLease()).toEqual(f.held);
+  });
+
+  it("lets only one fresh holder dispatch the refused intent", async () => {
+    const f = await refused(401);
+    const attempts = await Promise.allSettled([f.retry(), f.retry()]);
+    expect(attempts.filter(a => a.status === "fulfilled")).toHaveLength(1);
+    expect(f.send).toHaveBeenCalledOnce();
+  });
+
+  it("recovers a witnessed rollback interrupted before dispatch", async () => {
+    const f = await heldMutation("PROMOTE");
+    vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback").mockRejectedValueOnce(new Error("interrupted"));
+    await expect(f.recover(f.primary)).rejects.toThrow("interrupted");
+    expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("EPOCH_WITNESSED");
+    await expect(f.recover(f.primary)).resolves.toMatchObject({ status: "rolled_back", newEpoch: 2 });
+    expect(f.provider.rollbackCalls).toEqual(["dpl-A"]);
+  });
+
+  it.each(["timeout", "unrecorded refusal", "unknown status"])("holds an uncertain %s without another dispatch", async fault => {
+    const f = await heldMutation("PROMOTE");
+    const send = vi.spyOn(f.provider, "rollback");
+    if (fault === "timeout") send.mockRejectedValueOnce(new Error("timeout"));
+    if (fault === "unknown status") send.mockResolvedValueOnce({ status: 500 });
+    if (fault === "unrecorded refusal") {
+      send.mockRejectedValueOnce(new RevokedTokenError(403, "denied"));
+      const write = f.logA.putIfMatch.bind(f.logA);
+      vi.spyOn(f.logA, "putIfMatch").mockImplementation(async (key, body, etag) => {
+        if (key === SHELL_LEASE_KEY && JSON.parse(body).dispatch?.phase === "REJECTED") throw new Error("interrupted");
+        return write(key, body, etag);
+      });
+    }
+    await expect(f.recover(f.primary)).rejects.toThrow();
+    const held = await f.coord.readLease();
+    expect(held?.lease.dispatch?.phase).toBe("DISPATCHING");
+    await expect(f.recover(f.primary)).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(await f.coord.readLease()).toEqual(held);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a refused publication without sending it again", async () => {
+    const f = publication();
+    const promote = vi.spyOn(f.provider, "promote").mockRejectedValueOnce(new RevokedTokenError(401, "denied"));
+    await expect(f.forward()).rejects.toBeInstanceOf(RevokedTokenError);
+    expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({ phase: "REJECTED", refusals: [401] });
+    await expect(f.recover(f.primary)).resolves.toMatchObject({ status: "cancelled" });
+    expect(promote).toHaveBeenCalledOnce();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+});
+
+describe("prepared shell publication recovery", () => {
+  async function interrupted(afterDispatch: boolean) {
+    const f = publication();
+    const promote = vi.spyOn(f.provider, "promote");
+    const write = f.logA.putIfMatch.bind(f.logA);
+    vi.spyOn(f.logA, "putIfMatch").mockImplementationOnce(async (...args) => {
+      expect(args[0]).toBe(SHELL_LEASE_KEY);
+      expect(JSON.parse(args[1]).dispatch.phase).toBe("DISPATCHING");
+      if (afterDispatch) await write(...args);
+      throw new Error("stopped at dispatch");
+    });
+    await expect(f.forward()).rejects.toThrow("stopped at dispatch");
+    const held = (await f.coord.readLease())!;
+    expect(held.lease.dispatch?.phase).toBe(afterDispatch ? "DISPATCHING" : "PREPARED");
+    expect(held.lease.dispatch?.context.kind).toBe("publication");
+    const takeover = (target = "dpl-A") => new SerializedShellCoordinator("fixture", f.provider, f.logA, f.ledger)
+      .recoverOrEmergencyRollback(successor(target, f.primary));
+    return { ...f, held, takeover, promote };
+  }
+
+  it("witnesses an intent ABORT and releases a promotion stopped before the dispatch write", async () => {
+    const f = await interrupted(false);
+    await expect(f.takeover()).resolves.toEqual({ status: "cancelled", opId: "forward" });
+    expect((await f.ledger.getDecision("forward"))?.record).toMatchObject({ decision: "ABORT", ref_intent_id: "intent" });
+    expect(await f.ledger.reconstruct()).toMatchObject({ witnessedSeq: 1, logASeq: 1 });
+    expect(await f.coord.readLease()).toBeNull();
+    expect(f.promote).not.toHaveBeenCalled();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+
+  it("retains an uncertain dispatch without sending, cancelling or taking ownership", async () => {
+    const f = await interrupted(true);
+    await expect(f.takeover()).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(await f.coord.readLease()).toEqual(f.held);
+    expect(await f.ledger.getDecision("forward")).toBeNull();
+    expect(f.promote).not.toHaveBeenCalled();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+
+  it.each(["target", "live", "alias"])("requires the original %s before cancelling", async changed => {
+    const f = await interrupted(false);
+    if (changed === "live") f.provider.productionDeploymentId = "other";
+    if (changed === "alias") f.provider.lastAliasRequest = { requestedAt: 1, type: "promote", jobStatus: "failed" };
+    await expect(f.takeover(changed === "target" ? "other" : "dpl-A")).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(await f.coord.readLease()).toEqual(f.held);
+    expect(await f.ledger.getDecision("forward")).toBeNull();
+  });
+
+  it("resumes a cancellation interrupted after the witnessed ABORT", async () => {
+    const f = await interrupted(false);
+    const abort = f.ledger.abortGrant.bind(f.ledger);
+    vi.spyOn(f.ledger, "abortGrant").mockImplementationOnce(async request => {
+      await abort(request);
+      throw new Error("lost receipt");
+    });
+    await expect(f.takeover()).rejects.toThrow("lost receipt");
+    expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("CANCELLING");
+    await expect(f.takeover()).resolves.toMatchObject({ status: "cancelled" });
+    expect((await f.ledger.reconstruct()).logASeq).toBe(1);
+    expect(f.promote).not.toHaveBeenCalled();
+  });
+
+  it("fences a delayed sender when cancellation wins the conditional write", async () => {
+    const f = publication();
+    const promote = vi.spyOn(f.provider, "promote");
+    const write = f.logA.putIfMatch.bind(f.logA);
+    vi.spyOn(f.logA, "putIfMatch").mockImplementationOnce(async (...args) => {
+      await expect(f.recover(f.primary)).resolves.toMatchObject({ status: "cancelled" });
+      return write(...args);
+    });
+    await expect(f.forward()).rejects.toBeInstanceOf(PreconditionFailedError);
+    expect(promote).not.toHaveBeenCalled();
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("requires a new dispatch write for every conflict retry", async () => {
+    const f = publication();
+    const send = f.provider.promote.bind(f.provider);
+    const attempts: string[] = [];
+    vi.spyOn(f.provider, "promote").mockImplementation(async (...args) => {
+      const held = (await f.coord.readLease())!;
+      expect(held.lease.dispatch).toMatchObject({ phase: "DISPATCHING", refusals: attempts.map(() => 409) });
+      attempts.push(held.etag);
+      return attempts.length === 1 ? { status: 409 } : send(...args);
+    });
+    await expect(f.forward()).resolves.toMatchObject({ status: "LIVE_VERIFIED" });
+    expect(new Set(attempts).size).toBe(2);
+  });
 });
 
 describe("standalone emergency rollback", () => {
@@ -2042,5 +2233,80 @@ describe("standalone emergency rollback", () => {
     expect(revert.mock.calls).toEqual([[1], [1]]);
     expect(JSON.parse((await f.logA.get(SHELL_LEASE_KEY))!.body)).toMatchObject({ state: "released", generation: 1 });
     expect(JSON.parse((await f.logA.get(SHELL_LEASE_KEY))!.body)).not.toHaveProperty("pointers_pending_epoch");
+  });
+});
+
+describe("rollback with the primary hook installed", () => {
+  async function hooked(kind: "takeover" | "standalone") {
+    const f = kind === "takeover" ? await heldMutation("PROMOTE") : publication();
+    const primary = new FakePrimaryDb();
+    primary.alive = false;
+    const mark = vi.spyOn(primary, "markPendingDurable");
+    const finalize = vi.spyOn(primary, "finalizeRestriction");
+    const ledger = new TwoPhaseLedger(f.logA, f.witnessB, { cipher: new PlaintextTestCipher(), primaryHook: primary });
+    const coord = new SerializedShellCoordinator("fixture", f.provider, f.logA, ledger, () => new Date(), {
+      verifyEmergencyAuthorization: async () => true,
+    });
+    const run = (online = false) => kind === "takeover"
+      ? coord.recoverOrEmergencyRollback({ ...successor("dpl-A", primary), primaryDbRecovered: online })
+      : coord.standaloneEmergencyRollback({
+        holderId: "operator", tokenId: "operator-id", token: "tok-new", primary,
+        rollbackTargetDeploymentId: "dpl-C", rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: online,
+        activeEditionMinShellVersions: [], pollIntervalMs: 0,
+        authorization: {
+          project_id: "fixture", source_deployment_id: "dpl-A", target_deployment_id: "dpl-C",
+          target_shell_version: "1.0.0", expected_epoch: 0, primary_available: online,
+          lease_generation: 1, nonce: "once", signature: "fixture-only",
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+        },
+      });
+    return { ...f, ledger, coord, primary, mark, finalize, run };
+  }
+
+  describe.each(["takeover", "standalone"] as const)("%s", kind => {
+    it("confirms Log A and Witness B before dispatch and reconciles the pointers on return", async () => {
+      const f = await hooked(kind);
+      const epoch = kind === "takeover" ? 2 : 1;
+      const send = f.provider.rollback.bind(f.provider);
+      vi.spyOn(f.provider, "rollback").mockImplementationOnce(async (...args) => {
+        const state = await f.ledger.reconstruct();
+        expect(state.epoch).toBe(epoch);
+        expect(state.witnessedSeq).toBe(state.logASeq);
+        return send(...args);
+      });
+      await expect(f.run()).resolves.toMatchObject({ status: "rolled_back", newEpoch: epoch, pointersPending: true });
+      expect(f.mark).not.toHaveBeenCalled();
+      expect(f.finalize).not.toHaveBeenCalled();
+      expect(f.provider.rollbackCalls).toHaveLength(1);
+      expect(await f.coord.readLease()).toBeNull();
+      f.primary.alive = true;
+      await expect(f.coord.recoverOrEmergencyRollback(successor("dpl-A", f.primary))).rejects.toThrow(/No active/);
+      expect(f.primary.revertCalls).toEqual([epoch]);
+    });
+
+    it("fails closed online if the configured primary is unavailable", async () => {
+      const f = await hooked(kind);
+      await expect(f.run(true)).rejects.toThrow(/mark restriction pending/);
+      expect(f.mark).toHaveBeenCalledOnce();
+      expect(f.provider.rollbackCalls).toEqual([]);
+    });
+
+    it.each(["log", "witness"])("does not dispatch without %s confirmation", async failure => {
+      const f = await hooked(kind);
+      const write = f.logA.putIfAbsent.bind(f.logA);
+      vi.spyOn(f.logA, "putIfAbsent").mockImplementation(async (key, body) => {
+        if (key.startsWith("log/seq-") && JSON.parse(body).op_type === "EPOCH_INCREMENT") {
+          if (failure === "log") throw new Error("Log A unavailable");
+          f.fake.failWrites = true;
+        }
+        return write(key, body);
+      });
+      await expect(f.run()).rejects.toThrow(failure === "log" ? /Log A unavailable/ : /NOT confirmed/);
+      expect(f.provider.rollbackCalls).toEqual([]);
+      expect(f.mark).not.toHaveBeenCalled();
+      expect(f.finalize).not.toHaveBeenCalled();
+      if (kind === "takeover") expect((await f.coord.readLease())?.lease.intent.action).toBe("PROMOTE");
+      else expect(await f.coord.readLease()).toBeNull();
+    });
   });
 });
