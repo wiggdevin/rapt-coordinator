@@ -59,9 +59,9 @@ A protected print operation does not exist yet. These are requirements on it:
 - An empty or incomplete `lookup` alone does not prove that the vendor has no
   order. An on-hold order can be invisible to it. Keep the original vendor,
   request body, artwork identity and idempotency key.
-- `lookup` reports an unreadable state as `accepted` with
-  `attention: "unknown_status"` and never returns `failed`. Check the real status
-  with the vendor.
+- The Prodigi `lookup` reports an unreadable state as `accepted` with
+  `attention: "unknown_status"` and never returns `failed`. The Cardly `lookup`
+  can return `failed`. Check the real status with the vendor.
 - `cancel()` can return `cancelled: false` without throwing. The operator must
   see `cancelled: true` before treating the order as cancelled. It can also throw
   on an HTTP error or an order Prodigi cannot find. Cardly cancellation is
@@ -85,13 +85,17 @@ which needs both `PRINT_FALLBACK_VENDOR=cardly` and a Cardly adapter.
   `reconcile_horizon_exceeded`, and the card can print meanwhile. No protected
   inspection lists these jobs (rows in `print_work`), so escalate, and have a
   person ask Prodigi to cancel each such order.
-- Otherwise leave the queue's own retries alone: cancellation and vendor deletion
-  depend on them. A held order is covered by [block first](#safe-to-do). Network
-  errors, 5xx, a 409 `InProgress` reply, `uncertain_create` (an unreadable reply
-  to a submit) and unexpected errors (`internal`) back off from 2 seconds up to 1
-  hour, 20 times, which is at least about 10 hours. A longer outage starts
-  dead-lettering. A 429 spends no retries and raises no `onError`: the job is
-  deferred.
+- **A held order keeps the workers down.** Queued and retrying jobs include
+  `print.submit`, and `canSubmit` does not yet cover withdrawal, refund or
+  dispute holds. While any held, withdrawn or deleting order could still have a
+  queued submit, every worker must stay shut down, or that submit can print.
+  No protected workflow stops workers, so escalate at once and say so.
+- Do not cancel or delete jobs: cancellation and vendor deletion depend on the
+  queue's retries. Network errors, 5xx, a 409 `InProgress` reply,
+  `uncertain_create` (an unreadable reply to a submit) and unexpected errors
+  (`internal`) back off from 2 seconds up to 1 hour, 20 times, which is at least
+  about 10 hours. A longer outage starts dead-lettering. A 429 spends no retries
+  and raises no `onError`: the job is deferred.
 - **Exception:** a 500 with a body that is not JSON gets one retry only if the
   job has not retried before. Otherwise it dead-letters at once as `http_500`. It
   can be an outage or a bad order.
@@ -114,7 +118,7 @@ and escalate. The steps below are requirements on that workflow.
 | `invalid_response`, `response_too_large`, other `http_4xx` | Unreadable reply or refused request | On a submit the order may exist. Check with the vendor and fix the cause. |
 | `http_401`, `http_403` | API key | The key must be fixed in its protected environment. Every job that called the vendor meanwhile died the same way. |
 | `http_409` | Conflict | Look for an existing order first. |
-| `validation` | Bad input (for example a US postcode that is not a ZIP), or an artwork host not in `PRINT_ASSET_ALLOWED_HOSTS` | Fix the input or setting. |
+| `validation` | Bad input (for example a US postcode that is not a ZIP), or artwork outside every `host/path-prefix/` entry in `PRINT_ASSET_ALLOWED_HOSTS` (a host-only entry matches nothing) | Fix the input or setting. |
 | `artwork_expiring` | Less than 24 hours of artwork access left, or no valid expiry | Extend access behind the same URL, only for an order that passes step 2. |
 | `internal` | Unexpected error, such as a database blip or a bug, after all retries | Check the order store and database logs and fix the cause. |
 | `configuration`, `missing_dispatcher` | Setup, including a missing API key, a disabled or removed Cardly fallback, or a Cardly test-mode reply | Configure it. After a test-mode reply to a submit, check Cardly first. |
@@ -179,6 +183,8 @@ and escalate. The steps below are requirements on that workflow.
 - Before printing reopens, every withdrawal, refund, dispute and deletion that
   arrived is in force, with its primary finalization verified, and the required
   ledger checks pass. Every cancellation and vendor deletion is confirmed or
-  still tracked as outstanding.
+  still tracked as outstanding. No worker restarts while a queued `print.submit`
+  could still reach the vendor for an order that is held, withdrawn or being
+  deleted.
 
 Code: `src/print/`, `src/queue/`. Integration: `docs/print/README.md`.

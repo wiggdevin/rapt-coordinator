@@ -68,7 +68,7 @@ by hand:
 
 | `err.name` | Meaning and next step |
 | --- | --- |
-| `RecoveryFailClosedError` | Treat as damage. Write nothing and escalate. |
+| `RecoveryFailClosedError` | Treat as damage. One message with this name, `Witness B unreachable`, reports a witness read that failed and is not damage by itself. Either way, write nothing and escalate. |
 | `StorageUnavailableError` | A store could not be reached. Not damage by itself. An inspection that hit it has failed. A write that threw it may still be recorded: read Log A before any repeat. If only Witness B is down, `recordRestriction` does not throw: it returns `witnessed: false`. |
 | `StorageAuthError` | See [storage credential rotation](storage-credential-rotation.md). |
 | `ReconcileBusyError` | A reconciler holds the lock, or this one ran past its five minutes and may have done part of the work. Wait, then inspect again. |

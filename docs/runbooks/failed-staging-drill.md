@@ -1,30 +1,21 @@
 # A failed staging drill
 
-**Everything on this page is confirm after merge: PR 5.** `main` has no staging
-drill workflow. The live storage tests are on `main`. The `chaos` and `load`
-suites come from PR 7 (confirm after merge: PR 7).
+The drill workflow and the live storage tests are on `main`. The `chaos` and
+`load` suites come from PR 7 (confirm after merge: PR 7).
 
 ## Known problems at the heads checked
 
-Checked with `main`, PR 5 `45e8ad3` and PR 7 `906eab3` together (confirm after
-merge: PR 5 and PR 7). `chaos`, `load` and therefore `all` are red. `live` was
-not run, because it needs staging. Actions hides test errors, so
-`Cipher environment required` and `configuration` show only when you reproduce
-locally.
+Checked with `main` `ef5476e` and PR 7 `e85cd3f`.
 
-- PR 7 builds the payload cipher without an environment, and `main`'s ledger
-  requires one. Most `chaos` and `load` tests fail with
-  `Cipher environment required`, and `load` also says
-  `Missing or invalid load metrics` because the run never writes them.
-- Drills 8 and 9 give the print adapter their own test address. `main` accepts
-  only the official Prodigi addresses, so some of their tests fail with
-  `configuration`.
-- Drills 1 to 5, 7 and 8 register guarantees that `src/` does not meet, and so
-  does the `load` findings file. In Actions each one runs as a failing test.
-  Those drills also say `unresolved_guarantees must be numeric zero`.
-- PR 5's `drill-manifest.json` does not match PR 7's test counts for drills 1, 2,
-  7, 8, 9 and 10 or for either load file, so `expected N passes, got M` appears
-  even where nothing fails.
+- Until PR 7 merges, `main` has no `chaos` or `load` tests. Those suites, and
+  `all`, are red: the gate says `no tests found (or all skipped)` and
+  `Missing <path>`.
+- PR 7 records guarantees that `src/` does not meet. In Actions each unmet one
+  runs as a failing test, and its drill says
+  `unresolved_guarantees must be numeric zero`. PR 7's description lists them.
+  Read it before you blame `src/` for a red run.
+- `drill-manifest.json` holds expected pass counts. PR 7 has to update them to its
+  own tests, so `expected N passes, got M` can appear where nothing fails.
 
 ## Start a drill
 
@@ -83,9 +74,9 @@ A line ending `allowed skip` is not a failure.
 
 ## Safe to do
 
-No protected workflow for the live drill exists yet, so keep live drills frozen
-and escalate (confirm after merge: PR 5). Once it exists, run them only through
-it. See [who runs live operations](README.md#who-runs-live-operations).
+Run live drills only through the Staging drills workflow, in the protected
+`staging` environment. If that environment is not set up, keep live drills frozen
+and escalate. See [who runs live operations](README.md#who-runs-live-operations).
 
 1. Reproduce `chaos` or `load` on your machine. They use simulated providers and
    need no credentials, and you see test names and stack traces. Use a shell that

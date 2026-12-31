@@ -104,8 +104,11 @@ fresh in-memory store proves nothing.
 No protected workflow runs this yet: keep frozen and escalate. What follows is
 the requirement on that operation. All of these come before the call:
 
-- The old publisher is stopped. The owner has revoked its Vercel token and made a
-  new one. The code does not do this.
+- The old publisher is stopped. The owner has revoked its Vercel token with
+  human-only Vercel admin access. The new token goes only into the protected
+  environment. It is never stored on an operator machine or put in a file,
+  command, ticket or chat. If that cannot be done, keep frozen and escalate. The
+  code does none of this.
 - A fresh `reconstruct()` succeeds and both
   [checks before you reconcile](witness-fork-or-gap.md#before-you-reconcile) pass.
   Once #9 lands, a full `audit()` from a fresh reader also passes. The takeover

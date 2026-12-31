@@ -162,9 +162,9 @@ Postgres `DurableDeletionStore` must still be written. Once the fence uses it:
 - Setting `DELETING` by hand. With no horizon the order can never finish.
 - Restoring or extending artwork or media access for a deleting order.
 - Running any of this from an operator machine with live credentials.
-- Trusting a receipt because it passes the schema. On `main`,
-  `DeletionReceiptSchema` here accepts `FINAL` with a copy still outstanding.
-  (Fixed in PR 5, confirm after merge: PR 5.)
+- Trusting a receipt because it passes the schema. `DeletionReceiptSchema` checks
+  that the status matches the external copy fields and the times. It cannot show
+  that a copy is gone.
 
 ## Confirm recovery
 

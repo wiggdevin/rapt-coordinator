@@ -137,8 +137,8 @@ The `live` drill does not prove a runtime key. Its clean-up deletes Witness B
 versions, so without `deleteFiles` it fails and leaves them behind. Never add
 `deleteFiles` to a runtime key, and never put a runtime key in the drill
 settings. Run the drill only to check a rotated `staging` drill key, once that
-key is confirmed to reach staging only ([drill page](failed-staging-drill.md),
-confirm after merge: PR 5). Run it with `-f suite=live`.
+key is confirmed to reach staging only ([drill page](failed-staging-drill.md)).
+Run it with `-f suite=live`.
 
 ## Never safe
 

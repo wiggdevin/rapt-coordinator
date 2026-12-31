@@ -7,9 +7,8 @@ Written against Target Architecture v2.7 and checked on 2026-12-31:
 
 | Source | State | Checked at |
 | --- | --- | --- |
-| `main`, with PR 4 (real R2 and B2 stores) and PR 6 (print queue) | Merged | `99f9321` |
-| PR 5, contract and staging drill workflow | Open | `45e8ad3` |
-| PR 7, simulated drills | Open | `906eab3` |
+| `main`, with PR 4 (real R2 and B2 stores), PR 5 (contract and staging drill workflow) and PR 6 (print queue) | Merged | `ef5476e` |
+| PR 7, simulated drills | Open | `e85cd3f` |
 | PR 9, bounded reads and signed checkpoints | Open | `4837d64` |
 | PR 10 (design) and PR 11 (code), read-only operator CLI | Open | `caa0f50`, `3a9655c` |
 
@@ -51,7 +50,9 @@ rotation. Today, keep each of these frozen and escalate.
 
 An authorized person may read a provider console where the spec requires it, for
 example to check a Vercel job that will not settle. Never use a console to change
-production outside the coordinator.
+production outside the coordinator. Cutting off access is different: where a page
+says to, revoke a leaked secret or a stuck publisher's token at its provider at
+once. Do not copy a replacement to your machine.
 
 ## Rules for every incident
 
@@ -87,7 +88,7 @@ production outside the coordinator.
 | An order stays `DELETING`, a receipt stays `PROVISIONAL` | [A deletion that cannot finish](deletion-cannot-finish.md) |
 | Failing webhooks, a paid order not marked, a refunded or disputed card still playing | [Webhook backlog](webhook-backlog.md) |
 | A storage key is leaked, expiring or rejected | [Storage credential rotation](storage-credential-rotation.md) |
-| A red "Staging drills" run (confirm after merge: PR 5) | [A failed staging drill](failed-staging-drill.md) |
+| A red "Staging drills" run | [A failed staging drill](failed-staging-drill.md) |
 
 ## Inspecting the ledger
 
@@ -118,12 +119,11 @@ The list below is a requirement on that tool. A live inspection must:
    clean `audit()` deletes it. With a read-only key that write fails, and so does
    the inspection.
 6. Report a lock only after validating it. `coordinator.readLease()` returns
-   `null` when there is no shell lease object or it holds a valid released
-   marker, and throws on a malformed one. A marker is valid only with `state`
-   `released`, a positive whole-number `generation`, a non-blank `nonce` and no
-   other field. The `state` field alone is not enough. The reconcile lock uses
-   the same marker. Never print a raw lock body, or infer from one that a lock is
-   valid or free.
+   `null` when there is no shell lease object or it holds a released marker that
+   passes the code's full check, and throws on a malformed one. The `state` field
+   alone is not enough. The reconcile lock is checked the same way. Never write
+   or copy a marker by hand. Never print a raw lock body, or infer from one that
+   a lock is valid or free.
 7. Report `witnessedSeq`, `logASeq`, and whether `pendingLogACommits` or
    `orphanedDecisions` hold anything. Compare each withdrawal and deletion inside
    protected storage. Set sizes are not enough.
