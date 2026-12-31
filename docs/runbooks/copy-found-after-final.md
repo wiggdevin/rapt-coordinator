@@ -4,28 +4,33 @@ A `FINAL` deletion receipt says that every digital copy of the order's media is
 gone. If a copy then turns up, the receipt is wrong. Treat that as an incident,
 not as a retry.
 
-- If the receipt has never been `FINAL`, use
-  [a deletion that cannot finish](deletion-cannot-finish.md) instead. A receipt
-  that went back to `PROVISIONAL` because of this copy stays on this page.
+- Use this page if any revision of the receipt was `FINAL`, or if you cannot
+  establish its history. If no revision was ever `FINAL`, use
+  [a deletion that cannot finish](deletion-cannot-finish.md) instead.
 - The receipt covers digital files only. A printed card that turns up is not
   this incident.
 
 The Lead's rule for this case:
 
-- The order stays closed.
-- An incident is recorded.
-- A new `PROVISIONAL` revision supersedes the `FINAL` one. A `FINAL` revision is
-  never edited.
-- A corrected `FINAL` follows, after a new verification.
-- Whether a corrected receipt is emailed automatically is the owner's decision.
-  It is to be off by default.
+- The order stays closed and never reopens.
+- An append-only incident record is made.
+- A new `PROVISIONAL` revision supersedes the `FINAL` one and names it. A `FINAL`
+  revision is never edited or deleted.
+- After a new verification, a corrected `FINAL` follows. Like any `FINAL`, it
+  needs the time our storage was verified, every outside copy confirmed, and a
+  finalization time no earlier than its issue time.
+- The highest revision number is the current receipt.
+- Whether a corrected receipt is emailed is the owner's decision. It is off by
+  default, and the operator is to be alerted.
 
-**No protected operation does all of this yet**
+**Today no protected operation does all of this**
 ([superseding the receipt](#superseding-the-receipt)). Checked on 2026-12-31
 against `rapt-private` `main` `0355e40`, PR 9 `b829cdf` (deletion fence), PR 4
-`e4ea318` (database rules), PR 5 `3eccc4e` (mailer) and PR 14 `6cf395f`
+`e4ea318` (database rules), PR 5 `3eccc4e` (mailer) and PR 14 `ba1466b`
 (corrected receipt email). **On this page every PR number is a `rapt-private`
-pull request.** None of the four had merged when checked.
+pull request.** None of the four had merged when checked. PR 4 and PR 9 are
+being changed to meet this rule, so what this page says about them is how they
+are today. Check it again when they merge.
 
 ## How you notice
 
@@ -33,9 +38,9 @@ Act on any one of these.
 
 | You see | It means |
 | --- | --- |
-| `scanForOrphans` (PR 9) or `sweepMediaOrphans` (PR 5) lists a deleted order in `cleaned` (confirm after merge) | Media was found for it and removed. Open an incident even if the receipt reads `FINAL`. |
+| `scanForOrphans` (PR 9) or `sweepMediaOrphans` (PR 5) lists a deleted order in `cleaned` (confirm after merge) | The scan found media for a `DELETED` order and tried to clean it up. Keep access blocked. If any revision of the receipt was `FINAL`, or you cannot establish its history, open an incident on this page, even if the object is gone. Check for yourself the receipt history, that the object is gone, and every storage location it could be in. If you cannot, escalate. A `cleaned` entry alone proves neither removal nor an earlier `FINAL`. |
 | `scanForOrphans` lists it in `failed` | The scan could not finish that order. Treat the media as still there. |
-| A `deletion_receipt.reopen` audit row (confirm after merge: PR 4) | A copy was registered on an issued receipt, maybe by a worker. Check the row's `receipt_was` and the receipt's revisions. If the receipt was ever `FINAL`, stay on this page: it should now read `PROVISIONAL`. If it never was, use [a deletion that cannot finish](deletion-cannot-finish.md). |
+| A `deletion_receipt.reopen` audit row (confirm after merge: PR 4) | A copy was registered on an issued receipt, maybe by a worker. This also happens before the first `FINAL`. Check `details.receipt_was` and the revision history. If any revision was `FINAL`, stay on this page: the receipt should now read `PROVISIONAL`. If none was, use [a deletion that cannot finish](deletion-cannot-finish.md). If the history is unavailable, keep access blocked and escalate. |
 | On `main`: `Orphaned internal objects/versions/multiparts found for X; refusing FINAL receipt`, and the receipt already says `FINAL` | Files are in our storage now. |
 | A vendor, a team member or the customer says a copy still exists | Someone may hold a copy. |
 
@@ -56,14 +61,16 @@ confirmation frozen. See
    account, end that access. The order stays closed to new upload grants and
    promotions. Never reopen it. If a `FINAL` email may still be queued,
    escalate now to have it held ([telling the customer](#telling-the-customer)).
-2. **Start the incident record.** Write down:
+2. **Start the incident record.** It is append-only: add entries, and never
+   change or remove one. Write down:
    - when the copy was found, how and by whom
    - where it is: our storage, the AI vendor, a downloaded print file, the print
      vendor, or somewhere else
    - before anything is deleted: its storage key, vendor asset ID or device
      label, and when it was made
-   - the receipt's ID, status, `finalizedAt` and three copy lines as they read
-     now, and whether the customer was emailed it
+   - the receipt's ID, the affected `FINAL` revision (its number, where there is
+     one), status, `finalizedAt` and three copy lines as they read now, and
+     whether the customer was emailed it
    - each action from here on, with its time
 
    Neither repository has a place for this record. Ask the Lead where it goes
@@ -98,8 +105,9 @@ confirmation frozen. See
 ## Superseding the receipt
 
 The old `FINAL` revision stays unchanged, and a new `PROVISIONAL` revision
-supersedes it. Only a protected operation may write that, and none is written
-yet.
+supersedes it. Only a protected operation may write that, and today there is
+none. Write in the incident record which `FINAL` revision it supersedes, or is
+to supersede.
 
 - **A copy at one of the receipt's three outside locations**, once PR 4 has
   merged, its database is live and it holds this order's receipt (confirm after
@@ -137,9 +145,11 @@ now, how, and whether the law requires it is for the owner. Send nothing before
 the owner decides.
 
 - Check whether a `FINAL` email is still queued. If it is, have it held.
-- `main` has no corrected receipt. Do not send one another way.
+- Before anything is sent, check yourself what was already sent for this receipt.
+  Do not rely on the software to stop a second send.
+- Today `main` has no corrected receipt. Do not send one another way.
 - PR 14 adds a corrected receipt (confirm after merge). It is off. Turning
-  `allowCorrectedReceipts` on is the owner's decision. Nothing sends it yet.
+  `allowCorrectedReceipts` on is the owner's decision. Nothing sends it today.
 - With PR 14, every revision sent after a `FINAL` must carry `revision` and
   `correctsRevision`. Check both before anything is sent.
 - The customer may already have been erased, so there may be no address
@@ -152,8 +162,8 @@ the owner decides.
 - Running `confirmExternalDeletion` or `finalizeSweepAndIssueReceipt` by hand
   for this order, for any reason, including to clean up or to issue the
   corrected `FINAL`.
-- Taking an empty second scan, or a receipt that still reads `FINAL`, as proof
-  that nothing is wrong.
+- Taking a `cleaned` entry, an empty second scan, or a receipt that still reads
+  `FINAL`, as proof that nothing is wrong.
 - Counting a confirmation given before the copy was found, or marking a line
   `confirmed` or `not_applicable` without new proof.
 - Copying the found media anywhere.
@@ -165,14 +175,17 @@ the owner decides.
 The incident stays open until all of this is true:
 
 - The copy is gone, with proof dated after it was found (with PR 4, after it was
-  registered).
+  registered). A `cleaned` entry is not that proof.
 - Our storage was listed empty after that.
 - The cause is known and fixed.
-- A `PROVISIONAL` revision and then a corrected `FINAL` follow the old `FINAL`,
-  which is unchanged in the history.
+- A superseding `PROVISIONAL` revision names the `FINAL` one it corrects.
+- The highest revision is the corrected `FINAL`.
+- Every earlier revision is unchanged.
+- The append-only incident record exists and names the affected revision.
 - The owner's decision about the customer is recorded.
 - Later orphan scans stay empty. Ask the Lead to have them run.
 
-Until both revisions are written, the incident stays open. Tell the owner.
+If any of these cannot be established, keep the incident open and tell the
+owner.
 
 Spec: §4.
