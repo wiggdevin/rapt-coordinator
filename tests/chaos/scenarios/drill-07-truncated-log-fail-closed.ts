@@ -819,6 +819,7 @@ export function defineDrill07(stores: StoreFactory): void {
 
       await expect(w.coordinator.executeForwardPublication(publication(w, "op-fwd-c"))).rejects.toThrow();
       expect(w.primary.pointers.has(ED.c)).toBe(false);
+      expect(await w.coordinator.readLease()).toBeNull();
       expect(w.primary.trace).not.toContain("activate");
       expect(await w.ledger.getDecision("op-fwd-c")).toBeNull();
       await expectFailClosed(w.newLedger());
@@ -835,20 +836,31 @@ export function defineDrill07(stores: StoreFactory): void {
       await expectFailClosed(w.newLedger(), /Atomic decision mutex mismatch/);
     });
 
-    /**
-     * Lose the last two entries (the pending PROPOSE and the DELETE_ORDER), attempt a
-     * publication (it is refused and leaves its lease), then take over.
-     */
+    // Lose the pending proposal and deletion after settlement, before the next proposal.
     async function takeoverAfterTruncation() {
       const w = await buildBase();
-      await truncateTail(w.logA, 2);
       const headBefore = await w.witness.peekHead();
       const historyBefore = w.witness.history.length;
+      const propose = w.ledger.proposeGrant.bind(w.ledger);
+      let truncated = false;
+      w.ledger.proposeGrant = async request => {
+        expect(request.op_id).toBe("op-fwd-c");
+        expect((await w.coordinator.readLease())?.lease.dispatch?.phase).toBe("SETTLED");
+        expect((await readLog(w.logA)).slice(-2)).toMatchObject([
+          { seq: 11, kind: "PROPOSE", op_id: "op-pending-c" },
+          { seq: 12, op_type: "DELETE_ORDER", op_id: "op-del-9" },
+        ]);
+        await truncateTail(w.logA, 2);
+        truncated = true;
+        return propose(request);
+      };
       const published = await w.coordinator.executeForwardPublication(publication(w, "op-fwd-c")).then(
         () => "published",
         (err: Error) => err.name,
       );
-      expect(published).not.toBe("published");
+      expect(truncated).toBe(true);
+      expect(published).toBe("RecoveryFailClosedError");
+      expect(await w.logA.keys("log/seq-")).toHaveLength(BASE_HEAD_SEQ - 2);
       expect(await w.coordinator.readLease()).not.toBeNull();
       const takeover = await w
         .newCoordinator()
@@ -874,7 +886,8 @@ export function defineDrill07(stores: StoreFactory): void {
     // The order deleted at the lost seq 12 must not become playable again.
     const DELETED_ORDER: CardScan = { editionId: ED.a, orderId: ORDER_9 };
     it("a coordinator takeover after truncation does not re-witness a forked tail", async () => {
-        const { w, headBefore, historyBefore } = await takeoverAfterTruncation();
+        const { w, takeover, headBefore, historyBefore } = await takeoverAfterTruncation();
+        expect(takeover).toBe("RecoveryFailClosedError");
         expect(await w.witness.peekHead()).toEqual(headBefore);
         expect(w.witness.history.length).toBe(historyBefore);
         expect(await publicPlay(w.newLedger(), DELETED_ORDER)).toEqual({ allowed: false, reason: "unavailable" });

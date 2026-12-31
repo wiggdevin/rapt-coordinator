@@ -188,6 +188,9 @@ intent) stay held until the last step.
    call is not a check: confirm every step above before it. Never write or
    delete the object by hand.
 
+Before reinstating a withdrawn edition, confirm that the live shell meets or
+exceeds that edition's minimum shell version.
+
 A later publication needs a **new** `opId` and `intentId`. Never reuse an
 aborted `opId`.
 
