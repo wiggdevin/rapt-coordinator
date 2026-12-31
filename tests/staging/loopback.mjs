@@ -2,6 +2,10 @@
 // request bodies and conditional headers to the shared in-process fake S3.
 const send = globalThis.fetch;
 globalThis.fetch = (req, init) => {
+  if (typeof req === "string") {
+    if (new URL(req).origin !== "https://api.sandbox.prodigi.com" || init.redirect !== "manual") throw new Error();
+    req = new Request(req, init);
+  }
   const url = new URL(req.url);
   const headers = new Headers();
   for (const name of ["if-match", "if-none-match", "x-amz-meta-write-id"]) {

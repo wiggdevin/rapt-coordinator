@@ -7,7 +7,7 @@ import { databaseDrills, guardPostgres } from "./postgres.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
-const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable" };
+const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", print: "prodigi-sandbox" };
 async function run() {
   const dir = join(env.RUNNER_TEMP!, "provider-proofs");
   mkdirSync(dir);

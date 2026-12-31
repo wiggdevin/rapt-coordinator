@@ -1,0 +1,31 @@
+import assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+import { cleanup, requests } from "./stores.js";
+import { workerDrills } from "./worker.js";
+
+// Only the local test starts this entry point. No staging bridge or secrets.
+assert(process.env.FAKE_PORT && process.env.PRODIGI_API_KEY === "synthetic");
+const calls: string[] = [];
+const run = workerDrills(async input => {
+  assert.equal(input.orderId, "drill8-123-2");
+  assert.equal(input.generation, 1);
+  calls.push(input.op);
+  appendFileSync(join(process.env.RUNNER_TEMP!, "ops"), input.op + "\n");
+  if (input.op === process.env.FAIL_CHILD) throw new Error("Fixture failure");
+  if (input.op === "delete") {
+    assert.equal(input.vendorOrderId, "fixture");
+    assert.equal(input.ledger.seq, 1);
+    assert.match(input.ledger.headHash, /^[0-9a-f]{64}$/);
+  }
+  const result = input.op === "cleanup" ? {} : input.op === "begin" ? { generation: 2 } : input.op === "prepare" ? {
+    artworkUrl: "https://example.invalid/print/test", artworkSha256: "a".repeat(64),
+    artworkExpiresAt: new Date(Date.now() + 172800000).toISOString(),
+  } : {
+    ticketId: "fixture", expectedCompletionDays: 30, objects_and_versions_absent: true,
+    receipt_provisional_while_vendor_outstanding: !process.env.FAIL_RECEIPT,
+  };
+  return { requests: { logA: 2, postgres: 3 }, result };
+});
+const checks = await run["drill-08-deletion-active-worker"]().finally(cleanup);
+console.log(JSON.stringify({ checks, calls, requests }));
