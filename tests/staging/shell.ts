@@ -43,6 +43,18 @@ async function version(host: string): Promise<Version> {
   return value.version;
 }
 
+async function checkRefusal(response: Response) {
+  if (response.status === 401) return response.body?.cancel();
+  assert.equal(response.status, 403);
+  assert((await response.json())?.error?.invalidToken === true);
+}
+
+class DrillCoordinator extends SerializedShellCoordinator {
+  override waitForPositiveSettlement(params: Parameters<SerializedShellCoordinator["waitForPositiveSettlement"]>[0]) {
+    return super.waitForPositiveSettlement({ ...params, maxPolls: params.maxPolls ?? 60 });
+  }
+}
+
 export async function settlement() {
   const info = async () => {
     const value = await read("/v9/projects/" + project + "?rollbackInfo=true");
@@ -91,11 +103,11 @@ export async function settlement() {
       assert.equal(id, project);
       const res = await api("/v10/projects/" + project + "/promote/" + target, "POST", auth);
       if (res.status === 409) conflicts++;
-      await res.body?.cancel();
       if (auth === invalid) {
-        assert([401, 403].includes(res.status));
+        await checkRefusal(res);
         throw denied;
       }
+      await res.body?.cancel();
       return { status: res.status };
     },
     async rollback() { throw new Error("Unexpected rollback"); },
@@ -106,7 +118,7 @@ export async function settlement() {
   async function publish(target: Version, operation: string) {
     const prefix = shell + "/" + operation;
     const { ledger, logA } = open(prefix);
-    const coordinator = new SerializedShellCoordinator(project, provider, logA, ledger);
+    const coordinator = new DrillCoordinator(project, provider, logA, ledger);
     const deployment = ids.get(target)!;
     const now = Date.now();
     let activated = false;
@@ -124,7 +136,14 @@ export async function settlement() {
       },
       primary: {
         async validatePreconditions() {
-          if (!initial) assert.equal(await version(address), target);
+          if (!initial) {
+            // The public address may briefly lag a successful alias job.
+            for (let attempt = 0; attempt < 6; attempt++) {
+              if (await version(address).catch(() => undefined) === target) break;
+              if (attempt === 5) assert.fail();
+              await sleep(500);
+            }
+          }
           initial = false;
           return { ok: true };
         },
@@ -139,7 +158,8 @@ export async function settlement() {
       return;
     }
     if (operation === "conflict") {
-      await assert.rejects(result, SettlementFreezeError);
+      await assert.rejects(result, error => error instanceof SettlementFreezeError &&
+        error.message.includes("repeatedly returned 409"));
       assert.equal(conflicts, 5);
       assert.equal(await live(), target);
       assert.equal((await coordinator.readLease())?.lease.intent.op_id, operation);
@@ -157,27 +177,38 @@ export async function settlement() {
     assert.equal(await coordinator.readLease(), null);
   }
 
+  let failure: unknown;
   try {
     if (await live() === "b") await publish("a", "normalize");
     const readBack = await api("/v9/projects/" + project + "?rollbackInfo=true", "GET", invalid);
-    await readBack.body?.cancel();
-    assert([401, 403].includes(readBack.status));
+    await checkRefusal(readBack);
     // Take a valid baseline and lease, then pass the invalid token to the coordinator's POST.
     await publish("b", "denial");
     await publish("b", "forward");
     await publish("b", "conflict");
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
     restoring = true;
-    // Even a lost POST response can leave B live. Observe settlement before
-    // deciding whether to issue another coordinator publication.
-    for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (await live() === "b") await publish("a", "restore");
+      assert.equal(await live(), "a");
+    } catch (restoreError) {
+      // Storage can be unavailable after the forward POST. Only restore
+      // this staging project's known baseline. A rescue never earns proof.
       try {
-        if (await live() === "b") await publish("a", "restore-" + attempt);
+        const baseline = ids.get("a")!;
+        if ((await info()).productionDeploymentId !== baseline) {
+          for (let attempt = 0; attempt < 5; attempt++) {
+            const { status } = await provider.promote(project, baseline, token);
+            if (status !== 409 || attempt === 4) break;
+            await sleep(250);
+          }
+        }
         assert.equal(await live(), "a");
-        break;
-      } catch (error) {
-        if (attempt === 2) throw error;
-        await sleep(500);
+      } finally {
+        throw failure ?? restoreError;
       }
     }
   }
