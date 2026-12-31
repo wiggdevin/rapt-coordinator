@@ -41,6 +41,7 @@ export function unresolved(spec: Unresolved, timeout?: number): void {
 
 interface TaskLike {
   type: string;
+  name?: string;
   tasks?: TaskLike[];
   result?: { state?: string };
 }
@@ -52,6 +53,13 @@ function tally(tasks: TaskLike[], out: { passed: number; failed: number; not_run
     else if (t.result?.state === "fail") out.failed += 1;
     else out.not_run += 1;
   }
+}
+
+function unmet(tasks: TaskLike[]): number {
+  return tasks.reduce((n, t) => {
+    if (t.tasks) return n + unmet(t.tasks);
+    return n + (t.name?.startsWith("guarantee: ") && t.result?.state !== "pass" ? 1 : 0);
+  }, 0);
 }
 
 /**
@@ -67,7 +75,9 @@ export function drillEvidence(
   afterAll((suite) => {
     const tests = { passed: 0, failed: 0, not_run: 0 };
     tally((suite as unknown as { tasks: TaskLike[] }).tasks, tests);
-    const unresolvedGuarantees = unresolvedCount;
+    // In the gate each guarantee is a real test, so a source fix lowers the count by itself.
+    // Outside it the characterisation tests pass while the defect exists: count registrations.
+    const unresolvedGuarantees = DEPLOY_GATE ? unmet((suite as unknown as { tasks: TaskLike[] }).tasks) : unresolvedCount;
     const status =
       tests.failed > 0 || tests.not_run > 0 || tests.passed === 0
         ? "failed"

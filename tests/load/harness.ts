@@ -1152,13 +1152,32 @@ class LoadRun {
     copy.version += 1;
   }
 
-  private scanOf(copy: CopyModel): { editionId: string; copyId: string; orderId: string } {
-    return { editionId: copy.editionId, copyId: copy.copyId, orderId: copy.orderId };
+  /** The tuple a mapping was acknowledged with. */
+  private tupleOf(copy: CopyModel): Record<"copy_id" | "order_id" | "edition_id" | "batch_id", string> {
+    return {
+      copy_id: copy.copyId,
+      order_id: copy.orderId,
+      edition_id: copy.editionId,
+      batch_id: `batch-load-${Math.floor(copy.index / this.cfg.batchSize)}`,
+    };
+  }
+
+  /**
+   * What a card scan resolves to: only the credential hash is known, and the copy, order and edition
+   * come from the reconstructed state. An unmapped credential resolves to nothing and is refused.
+   */
+  private scanOf(state: ReconstructedLedgerState, copy: CopyModel): { editionId: string; copyId: string; orderId: string } {
+    const mapping = state.credentialMappings.get(copy.credentialHash);
+    return {
+      editionId: String(mapping?.edition_id ?? ""),
+      copyId: String(mapping?.copy_id ?? ""),
+      orderId: String(mapping?.order_id ?? ""),
+    };
   }
 
   /** Compare one copy's expected state with a reconstruction. `stable` gates the liveness side. */
   private checkCopyAgainst(state: ReconstructedLedgerState, copy: CopyModel, where: string): void {
-    const play = resolvePlay(state, this.scanOf(copy));
+    const play = resolvePlay(state, this.scanOf(state, copy));
     if (this.mustBlock(copy)) {
       this.checked("withdrawalResurrections");
       if (play.allowed) {
@@ -1167,8 +1186,11 @@ class LoadRun {
     }
     if (copy.mappingAcked) {
       this.checked("acknowledgedWritesPresent");
-      if (!state.credentialMappings.has(copy.credentialHash)) {
-        this.violation("acknowledgedWritesPresent", `credential mapping of ${copy.copyId} missing ${where}`);
+      const mapping = state.credentialMappings.get(copy.credentialHash);
+      const wrong = Object.entries(this.tupleOf(copy)).filter(([field, value]) => mapping?.[field] !== value);
+      if (wrong.length > 0) {
+        const fields = wrong.map(([field]) => field).join(", ");
+        this.violation("acknowledgedWritesPresent", `credential mapping of ${copy.copyId} wrong ${where}: ${fields}`);
       }
     }
     if (this.expectPlayable(copy)) {
@@ -1227,7 +1249,7 @@ class LoadRun {
     try {
       state = await this.measure("entitlement_check", async () => {
         const s = await this.ledger.reconstruct();
-        resolvePlay(s, this.scanOf(copy));
+        resolvePlay(s, this.scanOf(s, copy));
         return s;
       });
     } catch (err) {
@@ -1300,13 +1322,7 @@ class LoadRun {
     await this.printOrder(copy, plan);
 
     const opId = `map-${copy.orderId}`;
-    const payload = {
-      credential_hash: copy.credentialHash,
-      copy_id: copy.copyId,
-      order_id: copy.orderId,
-      edition_id: copy.editionId,
-      batch_id: `batch-load-${Math.floor(i / this.cfg.batchSize)}`,
-    };
+    const payload = { credential_hash: copy.credentialHash, ...this.tupleOf(copy) };
     if (plan.grantCallers > 1) this.counts.grantDuplicateSubmits! += 1;
     const decisions = await this.measure("grant", () =>
       Promise.all(

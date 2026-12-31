@@ -12,8 +12,8 @@
  *
  * Section 2 also holds the other way round: once decisions/<op_id> is COMMIT, the lease is not
  * released until Witness B confirms AND the primary has activated the pointer and consumed the
- * approval, even though playback stays denied. States 08, 09 and 11 register that guarantee with
- * `unresolved(...)` because the publisher releases the lease today.
+ * approval, even though playback stays denied. States 08 to 11 assert that order: the lease is held
+ * when activation starts and every release comes after the activation took effect.
  */
 import { describe, expect, it } from "vitest";
 import { ApprovalEnvelope, ExternalShellLeaseSchema, WitnessHead } from "../../../src/contract/jan-v1-contract.js";
@@ -153,6 +153,10 @@ export function defineDrill03(stores: StoreFactory): void {
     hooks: Hooks;
     coordinator: SerializedShellCoordinator;
     primary: PrimaryPublicationAdapter;
+    /** For each publisher activation: was the lease held when it began, before any mutation? */
+    heldAtActivation: boolean[];
+    /** For each lease release, by anyone: had the primary activated and consumed the approval? */
+    activatedAtRelease: boolean[];
   }
 
   /**
@@ -186,6 +190,18 @@ export function defineDrill03(stores: StoreFactory): void {
       getSettlementInfo: (projectId, token) => world.vercel.getSettlementInfo(projectId, token),
     };
     let validateCalls = 0;
+    const heldAtActivation: boolean[] = [];
+    const activatedAtRelease: boolean[] = [];
+    world.logA.inject({
+      op: "putIfMatch",
+      times: Infinity,
+      match: (key, body) => {
+        if (key === SHELL_LEASE_KEY && (JSON.parse(body!) as { state?: string }).state === "released") {
+          activatedAtRelease[activatedAtRelease.length] = activated(world);
+        }
+        return false;
+      },
+    });
     const primary: PrimaryPublicationAdapter = {
       validatePreconditions: async (approval) => {
         const result = await world.primary.validatePreconditions(approval);
@@ -194,6 +210,7 @@ export function defineDrill03(stores: StoreFactory): void {
         return result;
       },
       activatePointerAndConsumeApproval: async (params) => {
+        heldAtActivation[heldAtActivation.length] = (await peekHeldLease(world.logA)) !== null;
         await hooks.beforeActivate?.();
         await world.primary.activatePointerAndConsumeApproval(params);
         await hooks.afterActivate?.();
@@ -202,7 +219,7 @@ export function defineDrill03(stores: StoreFactory): void {
       revertEditionPointersBeforeShellRollback: (newEpoch) => world.primary.revertEditionPointersBeforeShellRollback(newEpoch),
     };
     const coordinator = new SerializedShellCoordinator(PROJECT_ID, vercel, store, ledger, world.clock.now);
-    return { world, hooks, coordinator, primary };
+    return { world, hooks, coordinator, primary, heldAtActivation, activatedAtRelease };
   }
 
   function publish(
@@ -352,6 +369,14 @@ export function defineDrill03(stores: StoreFactory): void {
     return statuses;
   }
 
+  /** A committed publication activates under the lease, and nothing releases it before that. */
+  async function assertReleaseFollowsActivation(rig: Rig, label: string): Promise<void> {
+    expect(rig.heldAtActivation, `${label}: lease held when activation starts`).not.toContain(false);
+    if ((await readDecisions(rig.world.logA)).get(OP)?.record.decision !== "COMMIT") return;
+    expect(rig.activatedAtRelease.length, `${label}: the lease was released`).toBeGreaterThan(0);
+    expect(rig.activatedAtRelease, `${label}: released only after activation`).not.toContain(false);
+  }
+
   /** A fresh publication attempt for the withdrawn edition is refused while PREPARED. */
   async function assertRetryRefused(world: ChaosWorld): Promise<void> {
     const retry = await settle(
@@ -390,16 +415,7 @@ export function defineDrill03(stores: StoreFactory): void {
     }
 
     expect(await playable(world), `${label}: not playable right after the publication settled`).toBe(false);
-    // The one known way the lease is gone while activation is outstanding is the publisher's
-    // withdrawn-during-COMMIT path (unresolved, states 08, 09 and 11). Any other path fails here.
-    if ((await activationOutstanding(world)) && (await leaseOf(world)) === null) {
-      expect(pub.ok, label).toBe(false);
-      expect((pub as { error: Error }).error.message, `${label}: unexplained early lease release`).toContain(
-        "withdrawn concurrently during COMMIT",
-      );
-    } else {
-      await assertLeaseRetainedWhileOutstanding(world, label);
-    }
+    await assertLeaseRetainedWhileOutstanding(world, label);
     const takeovers = await resolveLease(world, label);
     await world.newLedger().reconcilePendingDecisions(1);
 
@@ -446,15 +462,15 @@ export function defineDrill03(stores: StoreFactory): void {
     decision: "ABORT",
     activated: false,
   };
-  // What the publisher does TODAY when the withdrawal lands around its COMMIT. Releasing the lease
-  // here is forbidden (see the unresolved guarantees for states 08, 09 and 11).
+  // The withdrawal lands around the COMMIT, which stands. The publisher activates under its lease,
+  // releases, and then reports the publication as rejected.
   const REJECTED_AFTER_COMMIT: Expected = {
     error: "PublicationRejectedError",
     log: ["PROPOSE", "RESTRICT", "COMMIT"],
     shell: "dpl-B",
     leaseHeld: false,
     decision: "COMMIT",
-    activated: false,
+    activated: true,
   };
   const LIVE: Expected = {
     error: null,
@@ -617,11 +633,11 @@ export function defineDrill03(stores: StoreFactory): void {
     return { rig, approval, pub, fired };
   }
 
-  /** States whose publication ends with a COMMIT decision the publisher never activates. */
-  const COMMITTED_UNACTIVATED = STATES.filter((state) => /^(08|09|10|11) /.test(state.name));
+  /** States where a withdrawal lands around a COMMIT that stands. */
+  const COMMITTED_THEN_REJECTED = STATES.filter((state) => /^(08|09|10|11) /.test(state.name));
 
   describe("Drill 3: concurrent WithdrawEdition at every publication state", () => {
-    it.each(STATES.filter((state) => !COMMITTED_UNACTIVATED.includes(state)))("$name", async (state) => {
+    it.each(STATES.filter((state) => !COMMITTED_THEN_REJECTED.includes(state)))("$name", async (state) => {
       const { rig, approval, pub, fired } = await runState(state);
       const { world } = rig;
       const { expected } = state;
@@ -654,10 +670,11 @@ export function defineDrill03(stores: StoreFactory): void {
       }
 
       await assertWithdrawalWins(world, pub, state.name);
+      await assertReleaseFollowsActivation(rig, state.name);
       await assertRetryRefused(world);
     });
 
-    for (const state of COMMITTED_UNACTIVATED) {
+    for (const state of COMMITTED_THEN_REJECTED) {
       it(`state ${state.name}: playback stays denied AND the lease is retained while the committed activation is outstanding`, async () => {
           const { rig, approval, pub, fired } = await runState(state);
           const { world } = rig;
@@ -676,9 +693,21 @@ export function defineDrill03(stores: StoreFactory): void {
           expect(activated(world)).toBe(true);
           expect(world.primary.consumedApprovals.has(approval.approval_id)).toBe(true);
           await assertWithdrawalWins(world, pub, state.name);
+          await assertReleaseFollowsActivation(rig, state.name);
           await assertRetryRefused(world);
         });
     }
+
+    it("an activation that returns without taking effect keeps the lease: the release needs confirmation", async () => {
+      const rig = makeRig();
+      const silent: PrimaryPublicationAdapter = { ...rig.primary, activatePointerAndConsumeApproval: async () => {} };
+      const pub = await settle(publish(rig.coordinator, silent, makeApproval()));
+      expect(pub.ok).toBe(false);
+      expect(errorName(pub)).toBe("SettlementFreezeError");
+      expect((pub as { error: Error }).error.message).toContain("Primary activation unconfirmed");
+      expect(await leaseOf(rig.world)).not.toBeNull();
+      expect(rig.activatedAtRelease).toEqual([]);
+    });
 
     it("state 06: the publisher aborts and releases by itself, without ever exposing the edition", async () => {
       const { rig } = await runState(STATES[5]!);

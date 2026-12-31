@@ -1384,8 +1384,7 @@ export function defineDrill08(stores: StoreFactory): void {
       ...(finalizedAt ? { finalized_at: finalizedAt } : {}),
     });
 
-    // DeletionReceiptSchema (contract 0.1.0) has no cross-field rule. Contract 1.0.0 adds it;
-    // when that lands the "today" assertions below go red and are replaced by the guarantee.
+    // The contract ties the status to the external copies, the timestamps and their order.
     const finalWhileOutstanding = () =>
       DeletionReceiptSchema.safeParse(finalReceipt(external("outstanding"), "2027-01-06T12:00:00.000Z"));
     it("the schema refuses a FINAL receipt while an external copy is outstanding", () => {
@@ -1395,6 +1394,29 @@ export function defineDrill08(stores: StoreFactory): void {
     const finalWithoutTime = () => DeletionReceiptSchema.safeParse(finalReceipt(external("confirmed")));
     it("the schema refuses a FINAL receipt without finalized_at", () => {
       expect(finalWithoutTime().success).toBe(false);
+    });
+
+    it("the schema refuses receipts whose timestamps or status disagree, one rule at a time", () => {
+      const verified = "2027-01-05T12:00:00.000Z";
+      const earlier = "2027-01-05T11:00:00.000Z";
+      const final = finalReceipt(external("confirmed"), verified);
+      const provisional = { ...finalReceipt(external("outstanding")), status: "PROVISIONAL" as const };
+      // Both controls are valid, so each refusal below is for its one change.
+      expect(DeletionReceiptSchema.safeParse(final).success).toBe(true);
+      expect(DeletionReceiptSchema.safeParse(provisional).success).toBe(true);
+
+      const issuedBeforeVerification = { ...final, issued_at: earlier };
+      const finalizedBeforeIssue = { ...final, finalized_at: earlier };
+      const finalizedProvisional = { ...provisional, finalized_at: verified };
+      const provisionalWithNothingOutstanding = { ...provisional, external_copies: external("confirmed") };
+      for (const bad of [
+        issuedBeforeVerification,
+        finalizedBeforeIssue,
+        finalizedProvisional,
+        provisionalWithNothingOutstanding,
+      ]) {
+        expect(DeletionReceiptSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+      }
     });
   });
 

@@ -86,10 +86,10 @@ const DEFAULT_ISSUED_AT = "2027-01-05T12:00:00.000Z";
 export type ApprovalOverrides = Partial<ApprovalEnvelope> & { issued_at?: string };
 
 /**
- * A structurally valid owner approval envelope with synthetic identifiers. It carries
- * `issued_at` with a lifetime of at most four hours, as contract 1.0.0 requires; the 0.1.0
- * schema on this branch ignores that field. Overriding only `expires_at` or only `issued_at`
- * keeps the other consistent. Pass `issued_at` from the world clock when a test advances it.
+ * A structurally valid owner approval envelope with synthetic identifiers. It carries `issued_at`
+ * with a lifetime of at most four hours, as the contract requires. Overriding only `expires_at` or
+ * only `issued_at` keeps the other consistent. Pass `issued_at` from the world clock when a test
+ * advances it.
  */
 export function makeApproval(overrides: ApprovalOverrides = {}): ApprovalEnvelope {
   approvalCounter += 1;

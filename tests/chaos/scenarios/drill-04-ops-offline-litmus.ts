@@ -922,7 +922,34 @@ export function defineDrill04(stores: StoreFactory): void {
     // shell is fully live. The takeover API is right to refuse an absent lease; what is missing is
     // a separately authorized fresh rollback entry point. `standaloneEmergencyRollback` is this
     // harness's proposed name for it: a source fix adopts it or updates this adapter.
+    // The authorization for a rollback with no lease, separate from the Vercel token. The shape is
+    // the harness's proposal: who asks, who approves (never the same), for which target, until when.
+    interface RollbackAuthorization {
+      authorization_id: string;
+      requester_id: string;
+      approver_id: string;
+      target_deployment_id: string;
+      issued_at: string;
+      expires_at: string;
+      signature: string;
+    }
+
+    function authorization(world: ChaosWorld, overrides: Partial<RollbackAuthorization> = {}): RollbackAuthorization {
+      const now = world.clock.now().getTime();
+      return {
+        authorization_id: "rollback-auth-fixture",
+        requester_id: STANDALONE_HOLDER,
+        approver_id: "approver-fixture",
+        target_deployment_id: "dpl-B",
+        issued_at: new Date(now - 60_000).toISOString(),
+        expires_at: new Date(now + 60 * 60_000).toISOString(),
+        signature: "fixture-signature",
+        ...overrides,
+      };
+    }
+
     type FreshRollback = (params: {
+      authorization?: RollbackAuthorization;
       holderId: string;
       tokenId: string;
       token: string;
@@ -947,15 +974,34 @@ export function defineDrill04(stores: StoreFactory): void {
       holds: async () => {
         const { world, planeC, entry } = await atRest();
         expect(entry, "no standalone rollback entry point").toBeTypeOf("function");
-        const res = await entry!.call(planeC.coordinator, {
+        const request = {
           holderId: STANDALONE_HOLDER,
           tokenId: "token-id-takeover",
           token: TOKENS.takeover,
           rollbackTargetDeploymentId: "dpl-B",
           rollbackTargetShellVersion: "1.2.0",
           activeEditionMinShellVersions: ["0.9.0", "1.1.0", "1.2.0"],
-        });
+        };
+        const past = new Date(world.clock.now().getTime() - 1000).toISOString();
+        const denied = [
+          request,
+          { ...request, authorization: authorization(world, { expires_at: past }) },
+          { ...request, authorization: authorization(world, { approver_id: STANDALONE_HOLDER }) },
+          { ...request, authorization: authorization(world, { target_deployment_id: "dpl-A" }) },
+          { ...request, authorization: authorization(world), token: TOKENS.agent, tokenId: "agent" },
+        ];
+        for (const attempt of denied) {
+          await expect(entry!.call(planeC.coordinator, attempt)).rejects.toThrow();
+        }
+        expect(standaloneMutations(world, planeC)).toEqual([]);
+        expect(world.vercel.productionDeploymentId).toBe("dpl-C");
+        expect(await leaseOf(world)).toBeNull();
+
+        const res = await entry!.call(planeC.coordinator, { ...request, authorization: authorization(world) });
         expect(res.status).toBe("rolled_back");
+        const increment = (await readLog(world.logA)).find((e) => e.op_type === "EPOCH_INCREMENT");
+        expect(increment, "the rollback advances the epoch").toBeDefined();
+        expect(increment!.seq).toBeLessThanOrEqual((await world.witness.peekHead())!.seq);
         expect(world.vercel.productionDeploymentId).toBe("dpl-B");
         expect(await leaseOf(world)).toBeNull();
         await expectCleanLedger(world);

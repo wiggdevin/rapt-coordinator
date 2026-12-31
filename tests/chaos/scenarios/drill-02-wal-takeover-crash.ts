@@ -600,6 +600,61 @@ export function defineDrill02(stores: StoreFactory): void {
       });
   });
 
+  describe("Drill 2: the takeover's own COMMIT evidence check, with the reconcile lock clear", () => {
+    // A takeover whose reconstructed evidence disagrees with itself must freeze. Each fault is
+    // applied to what this one recovering process reads, after a real witnessed COMMIT and
+    // activation, so only the final evidence check can stop the rollback.
+    it.each(["bundle", "approval", "unconsumed", "missing", "unwitnessed"] as const)(
+      "freezes on %s COMMIT evidence: no rollback, lease retained",
+      async (fault) => {
+        const world = newWorld();
+        world.primary.crashNextActivations = 1;
+        await expect(publish(world, makeApproval())).rejects.toBeInstanceOf(SimulatedCrash);
+        await driveActivation(world);
+        expect(await reconcileLockHeld(world)).toBe(false);
+
+        const ledger = world.newLedger();
+        const reconstruct = ledger.reconstruct.bind(ledger);
+        const commitSeq = (await readLog(world.logA)).find((e) => e.kind === "COMMIT" && e.op_id === OP)!.seq;
+        ledger.reconstruct = async () => {
+          const state = await reconstruct();
+          const pointer = state.editions.get(EDITION)!;
+          if (fault === "bundle") pointer.bundle_sha256 = sha256Hex("a different bundle");
+          if (fault === "approval") {
+            pointer.approval_id = "appr-other";
+            state.consumedApprovals.add("appr-other");
+          }
+          if (fault === "unconsumed") state.consumedApprovals.clear();
+          if (fault === "unwitnessed") state.witnessedSeq = commitSeq - 1;
+          return state;
+        };
+        if (fault === "missing") ledger.findSequencedDecisionForOp = async () => null;
+
+        const coordinator = new SerializedShellCoordinator(PROJECT_ID, world.vercel, world.logA, ledger, world.clock.now);
+        const result = await settle(
+          coordinator.recoverOrEmergencyRollback({
+            newHolderId: "takeover-evidence",
+            newTokenId: "takeover",
+            newToken: TOKENS.takeover,
+            rollbackTargetDeploymentId: "dpl-A",
+            rollbackTargetShellVersion: "1.0.0",
+            primaryDbRecovered: true,
+            primary: world.primary,
+            activeEditionMinShellVersions: ["1.0.0"],
+            pollIntervalMs: 0,
+            retryBackoffMs: 0,
+          }),
+        );
+
+        expect(result.ok).toBe(false);
+        expect((result as { error: unknown }).error).toBeInstanceOf(SettlementFreezeError);
+        expect((result as { error: Error }).error.message).toContain("COMMIT not confirmed for this pointer");
+        expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
+        expect(await readLease(world)).not.toBeNull();
+      },
+    );
+  });
+
   describe("Drill 2: crash after Log-A COMMIT before Witness B", () => {
     it("Log-A-only COMMIT is forward-witnessed by the takeover, never aborted, inactive until witnessed", async () => {
       const world = await crashedWorld({ op: "putIfAbsent", keyPrefix: "log/seq-", match: isKind("COMMIT"), when: "after" });
@@ -1025,16 +1080,64 @@ export function defineDrill02(stores: StoreFactory): void {
   // Systematic sweeps
   // ---------------------------------------------------------------------------------------------
 
+  /**
+   * Where the provider dispatch falls in a fault-free run, measured rather than assumed. The last
+   * store write before the call is the about-to-send step: it is all a recovering process can see.
+   */
+  interface Dispatch {
+    writes: number;
+    aboutToSend: number;
+    leaseWrite: number;
+  }
+
+  async function measureDispatch(
+    world: ChaosWorld,
+    method: "promote" | "rollback",
+    run: () => Promise<unknown>,
+  ): Promise<Dispatch> {
+    const keys: string[] = [];
+    let atCall = -1;
+    const watch = world.logA.inject({
+      op: WRITE_OPS,
+      times: Infinity,
+      match: (key) => {
+        keys[keys.length] = key;
+        return false;
+      },
+    });
+    const send = world.vercel[method].bind(world.vercel);
+    world.vercel[method] = (project, deploymentId, token) => {
+      if (atCall < 0) atCall = keys.length;
+      return send(project, deploymentId, token);
+    };
+    await run();
+    watch.remove();
+    world.vercel[method] = send;
+    // NaN when the run never makes the call, so no crash point counts as uncertain.
+    return { writes: keys.length, aboutToSend: atCall < 0 ? Number.NaN : atCall - 1, leaseWrite: keys.indexOf(SHELL_LEASE_KEY) };
+  }
+
+  /**
+   * A death right after the about-to-send write and a death right after the provider call leave the
+   * same durable evidence. Recovery may freeze there, but it may never send the call again.
+   */
+  function isUncertain(d: Dispatch, k: number, when: "before" | "after"): boolean {
+    return (k === d.aboutToSend && when === "after") || (k === d.aboutToSend + 1 && when === "before");
+  }
+
   interface SweepCase {
     k: number;
     when: "before" | "after";
+    uncertain: boolean;
+    /** Recovery repeated a provider call the dead process had already made. */
+    resent?: boolean;
     crashed: boolean;
     publication: string;
     decision: string;
     statuses: string[];
     wedge: string | null;
     staleReconcileLock: boolean;
-    /** Automated recovery stopped and an operator had to clear the dead reconcile lock. */
+    /** Automated recovery stopped before reaching a terminal state. Never expected. */
     manualRepair: boolean;
   }
 
@@ -1053,7 +1156,14 @@ export function defineDrill02(stores: StoreFactory): void {
     return decision;
   }
 
-  async function forwardSweepCase(k: number, when: "before" | "after"): Promise<SweepCase> {
+  async function measureForward(): Promise<Dispatch> {
+    const world = newWorld();
+    const measured = await measureDispatch(world, "promote", () => publish(world, makeApproval()));
+    expect(measured.aboutToSend, "a fault-free publication calls promote").toBeGreaterThanOrEqual(0);
+    return measured;
+  }
+
+  async function forwardSweepCase(dispatch: Dispatch, k: number, when: "before" | "after"): Promise<SweepCase> {
     const label = `forward k=${k} ${when}`;
     const world = newWorld();
     const death = armProcessDeath(world, k, when);
@@ -1067,26 +1177,38 @@ export function defineDrill02(stores: StoreFactory): void {
     await assertActiveOnlyIfWitnessedCommit(world, `${label} post-crash`);
     await assertShellAndLeaseInvariant(world, `${label} post-crash`);
     const promoteSent = world.vercel.mutationCalls().some((c) => c.method === "promote");
+    const persisted = (await readDecisions(world.logA)).get(OP)?.record.decision;
+    const leaseHeld = (await readLease(world)) !== null;
+    const callsBefore = world.vercel.mutationCalls().length;
 
     const recovery = await recoverUntilResolved(world, label);
     expect(recovery.blockedUnwitnessed, `${label}: forward recovery witnesses every COMMIT`).toBe(false);
     let wedge: string | null = null;
     if (recovery.wedged) {
       // Known wedge (D2-F1a): the lease records a PROMOTE that was never sent.
+      expect(world.vercel.mutationCalls().length, `${label}: a frozen recovery sends nothing`).toBe(callsBefore);
       expect(recovery.wedged.ok ? null : recovery.wedged.error, label).toBeInstanceOf(SettlementFreezeError);
       expect(promoteSent, `${label}: only an unsent provider intent may wedge`).toBe(false);
       wedge = "unsent_promote_intent";
     } else {
       expect((await readLease(world)), `${label}: lease released`).toBeNull();
     }
+    expect(
+      world.vercel.mutationCalls().filter((c) => c.method === "promote").length,
+      `${label}: the promote is never sent twice`,
+    ).toBeLessThanOrEqual(1);
     await world.newLedger().reconcilePendingDecisions(1);
     const decision = await assertEndState(world, label);
+    // What was durable at the crash fixes the outcome: a persisted decision stands, and a
+    // publication that recovery resolved without one is aborted.
+    expect(decision, `${label}: terminal decision`).toBe(persisted ?? (leaseHeld && wedge === null ? "ABORT" : "none"));
     if (wedge === null && (recovery.statuses.includes("rolled_back") || !promoteSent)) {
       expect(world.vercel.productionDeploymentId, `${label}: shell`).toBe("dpl-A");
     }
     return {
       k,
       when,
+      uncertain: isUncertain(dispatch, k, when),
       crashed,
       publication: pub.ok ? pub.value.status : errorName(pub),
       decision,
@@ -1097,27 +1219,46 @@ export function defineDrill02(stores: StoreFactory): void {
     };
   }
 
-  async function forwardSweep(): Promise<SweepCase[]> {
+  async function forwardSweep(): Promise<{ dispatch: Dispatch; cases: SweepCase[] }> {
+    const dispatch = await measureForward();
     const cases: SweepCase[] = [];
-    // The fault-free publication performs 6 store writes; k=6 is the no-crash control.
-    for (let k = 0; k <= 6; k++) {
+    // k = dispatch.writes is the no-crash control.
+    for (let k = 0; k <= dispatch.writes; k++) {
       for (const when of ["before", "after"] as const) {
-        cases[cases.length] = await forwardSweepCase(k, when);
+        cases[cases.length] = await forwardSweepCase(dispatch, k, when);
       }
     }
-    return cases;
+    return { dispatch, cases };
   }
 
   type CrashBase = "pre_propose" | "orphaned_commit" | "post_witness";
 
-  async function recoverySweepCase(base: CrashBase, k: number, when: "before" | "after"): Promise<SweepCase> {
-    const label = `recovery ${base} k=${k} ${when}`;
+  async function crashedPublication(base: CrashBase, label: string): Promise<ChaosWorld> {
     const world = newWorld();
     if (base === "pre_propose") world.logA.inject({ op: "putIfAbsent", keyPrefix: "payloads/", when: "before" });
     else if (base === "orphaned_commit") world.logA.inject({ op: "putIfAbsent", keyPrefix: "decisions/", when: "after" });
     else world.primary.crashNextActivations = 1;
     await expect(publish(world, makeApproval()), label).rejects.toBeInstanceOf(SimulatedCrash);
     if (base === "post_witness") await driveActivation(world);
+
+    return world;
+  }
+
+  async function measureTakeover(base: CrashBase): Promise<Dispatch> {
+    const world = await crashedPublication(base, `measure ${base}`);
+    return measureDispatch(world, "rollback", async () => {
+      await takeover(world);
+    });
+  }
+
+  async function recoverySweepCase(
+    base: CrashBase,
+    dispatch: Dispatch,
+    k: number,
+    when: "before" | "after",
+  ): Promise<SweepCase> {
+    const label = `recovery ${base} k=${k} ${when}`;
+    const world = await crashedPublication(base, label);
 
     // First takeover process dies on its k-th store write.
     const death = armProcessDeath(world, k, when);
@@ -1133,17 +1274,12 @@ export function defineDrill02(stores: StoreFactory): void {
     }
 
     const staleReconcileLock = await reconcileLockHeld(world);
-    let recovery = await recoverUntilResolved(world, label);
+    const rollbacks = () => world.vercel.mutationCalls().filter((c) => c.method === "rollback").length;
+    const rollbacksBefore = rollbacks();
+    const recovery = await recoverUntilResolved(world, label);
     const manualRepair = recovery.blockedUnwitnessed;
-    if (manualRepair) {
-      // D2-F2: a dead reconciler's lock is never reclaimed. Automated recovery has stopped with the
-      // lease held (asserted above). Only now does the operator clear the lock.
-      expect(staleReconcileLock, `${label}: only the dead lock may block witnessing`).toBe(true);
-      expect(await readLease(world), label).not.toBeNull();
-      await world.logA.destroy(RECONCILE_LOCK_KEY);
-      recovery = await recoverUntilResolved(world, `${label} after manual repair`);
-      expect(recovery.blockedUnwitnessed, label).toBe(false);
-    }
+    // A dead reconciler's lock expires, so automated recovery never needs an operator.
+    expect(recovery.blockedUnwitnessed, label).toBe(false);
 
     let wedge: string | null = null;
     if (recovery.wedged) {
@@ -1154,6 +1290,7 @@ export function defineDrill02(stores: StoreFactory): void {
         world.vercel.mutationCalls().some((c) => c.method === "rollback"),
         `${label}: rollback was never sent`,
       ).toBe(false);
+      expect(rollbacks(), `${label}: a frozen recovery sends no rollback`).toBe(rollbacksBefore);
       wedge = "unsent_rollback_intent";
     } else {
       expect(await readLease(world), `${label}: lease released`).toBeNull();
@@ -1162,10 +1299,9 @@ export function defineDrill02(stores: StoreFactory): void {
 
     await world.newLedger().reconcilePendingDecisions(1);
     if (staleReconcileLock && !manualRepair) {
-      // The dead lock is harmless to this op but still blocks every later reconcile (D2-F2). Clear
-      // it (operator action) to check that nothing else is broken, then reconcile again.
+      // The dead lock is harmless to this op. Once it expires a later reconcile runs normally.
       expect(await world.logA.peek(RECONCILE_LOCK_KEY), label).not.toBeNull();
-      await world.logA.destroy(RECONCILE_LOCK_KEY);
+      world.clock.advance(300_001);
       await world.newLedger().reconcilePendingDecisions(1);
     }
     const decision = await assertEndState(world, label);
@@ -1173,6 +1309,9 @@ export function defineDrill02(stores: StoreFactory): void {
     return {
       k,
       when,
+      uncertain: isUncertain(dispatch, k, when),
+      // The dead process had already sent the rollback and the recovering one sent it again.
+      resent: rollbacksBefore > 0 && rollbacks() > rollbacksBefore,
       crashed,
       publication: `crashed:${base}`,
       decision,
@@ -1186,48 +1325,41 @@ export function defineDrill02(stores: StoreFactory): void {
   async function recoverySweep(): Promise<SweepCase[]> {
     const cases: SweepCase[] = [];
     for (const base of ["pre_propose", "orphaned_commit", "post_witness"] as const) {
-      for (let k = 0; k <= 8; k++) {
+      const dispatch = await measureTakeover(base);
+      // A takeover over an unactivated COMMIT waits for the primary and never calls rollback.
+      expect(Number.isNaN(dispatch.aboutToSend), base).toBe(base === "orphaned_commit");
+      for (let k = 0; k <= dispatch.writes; k++) {
         for (const when of ["before", "after"] as const) {
-          cases[cases.length] = await recoverySweepCase(base, k, when);
+          cases[cases.length] = await recoverySweepCase(base, dispatch, k, when);
         }
       }
     }
     return cases;
   }
 
-  const WEDGED_TAKEOVERS = [
+  // Today's behaviour, by crash point. In the guarantee these must all be empty.
+  const PROVEN_UNSENT_WEDGES = [
     "crashed:pre_propose k=4 after",
     "crashed:pre_propose k=5 before",
-    "crashed:pre_propose k=5 after",
     "crashed:post_witness k=2 after",
     "crashed:post_witness k=3 before",
-    "crashed:post_witness k=3 after",
   ].map((c) => `${c}: unsent_rollback_intent`);
+  const RESENT_ROLLBACKS = ["crashed:pre_propose k=6 before", "crashed:post_witness k=4 before"];
 
   describe("Drill 2: systematic crash sweeps (process death on the k-th store write)", () => {
     it("forward publication: for every k, before and after, safety holds and recovery reaches one terminal decision", async () => {
-      const cases = await forwardSweep();
+      const { dispatch, cases } = await forwardSweep();
       const summary = cases.map((c) => `${c.k}${c.when[0]}:${c.decision}:${c.wedge ?? c.statuses.join(">")}`);
 
-      // Writes: 0 lease, 1 payload blob, 2 PROPOSE, 3 decision mutex, 4 COMMIT, 5 lease release.
-      const decisionOf = (k: number, when: string) => cases.find((c) => c.k === k && c.when === when)!.decision;
-      expect(decisionOf(0, "before")).toBe("none");
-      for (const [k, when] of [[1, "before"], [1, "after"], [2, "before"], [2, "after"], [3, "before"]] as const) {
-        expect(decisionOf(k, when), `k=${k} ${when}`).toBe("ABORT");
-      }
-      for (const [k, when] of [[3, "after"], [4, "before"], [4, "after"], [5, "before"], [5, "after"], [6, "before"]] as const) {
-        expect(decisionOf(k, when), `k=${k} ${when}`).toBe("COMMIT");
-      }
-      // The no-crash control really is the 7th write index, and it goes LIVE.
-      expect(cases.filter((c) => c.k === 6).map((c) => [c.crashed, c.publication])).toEqual([
-        [false, "LIVE_VERIFIED"],
-        [false, "LIVE_VERIFIED"],
+      // The no-crash control is the first index past the last measured write, and it goes LIVE.
+      const control = cases.filter((c) => c.k === dispatch.writes);
+      expect(control.map((c) => [c.crashed, c.publication, c.decision])).toEqual([
+        [false, "LIVE_VERIFIED", "COMMIT"],
+        [false, "LIVE_VERIFIED", "COMMIT"],
       ]);
-      expect(cases.filter((c) => c.k < 6).every((c) => c.crashed)).toBe(true);
-      // Every crash at or after the promote request is resolved by takeovers alone.
-      expect(cases.filter((c) => c.wedge !== null).map((c) => `${c.k}${c.when[0]}`)).toEqual(["0a"]);
+      expect(cases.filter((c) => c.k < dispatch.writes).every((c) => c.crashed)).toBe(true);
       expect(cases.some((c) => c.staleReconcileLock)).toBe(false);
-      evidence.forward_sweep = { cases: cases.length, wedged: cases.filter((c) => c.wedge).length, summary };
+      evidence.forward_sweep = { about_to_send_write: dispatch.aboutToSend, cases: cases.length, wedged: cases.filter((c) => c.wedge).length, summary };
     });
 
     it("takeover crash sweep: a second takeover process keeps every safety invariant for every k", async () => {
@@ -1264,32 +1396,49 @@ export function defineDrill02(stores: StoreFactory): void {
 
     const describeWedges = (cases: SweepCase[]) =>
       cases.filter((c) => c.wedge !== null).map((c) => `${c.publication} k=${c.k} ${c.when}: ${c.wedge}`);
+    /** Wedges where durable state still proves the call was never sent. These must not happen. */
+    const provenUnsentWedges = (cases: SweepCase[]) => describeWedges(cases.filter((c) => !c.uncertain));
+    const resends = (cases: SweepCase[]) =>
+      cases.filter((c) => c.resent).map((c) => `${c.publication} k=${c.k} ${c.when}`);
 
-    // D2-F1a: the publisher dies after acquiring the lease, before POST /promote. No phase is
-    // recorded, so a takeover cannot tell "never sent" from "in flight" and freezes forever.
+    // D2-F1a: no durable step separates "lease taken" from "promote about to be sent", so a
+    // publication that died before the call can never be proven unsent.
     unresolved({
       guarantee:
-        "a PROMOTE durably proven never dispatched is resolved by a takeover; an ambiguous one stays frozen until durable proof or manual verification",
-      today: "a publisher that died before POST /promote leaves a lease every takeover freezes on",
+        "a PROMOTE durably proven never dispatched is resolved by a takeover; an uncertain one stays frozen with the lease held and is never sent again",
+      today: "the lease write is also the about-to-send step, so a lease without a promote call can only freeze",
       holds: async () => {
-        expect(describeWedges(await forwardSweep())).toEqual([]);
+        const { dispatch, cases } = await forwardSweep();
+        expect(dispatch.aboutToSend, "a durable step between taking the lease and the call").toBeGreaterThan(
+          dispatch.leaseWrite,
+        );
+        expect(provenUnsentWedges(cases)).toEqual([]);
       },
       observed: async () => {
-        expect(describeWedges(await forwardSweep())).toEqual(["SimulatedCrash k=0 after: unsent_promote_intent"]);
+        const { dispatch, cases } = await forwardSweep();
+        expect(dispatch.aboutToSend).toBe(dispatch.leaseWrite);
+        expect(provenUnsentWedges(cases)).toEqual([]);
+        expect(describeWedges(cases)).toEqual([
+          `SimulatedCrash k=${dispatch.aboutToSend} after: unsent_promote_intent`,
+        ]);
       },
     });
 
-    // D2-F1b: the same gap on the takeover side. The ROLLBACK intent is written into the lease before
-    // the EPOCH_INCREMENT and before POST /rollback.
+    // D2-F1b: the same gap on the takeover side. The ROLLBACK intent is written into the lease
+    // before the EPOCH_INCREMENT, and nothing durable marks the step where the call is about to go.
     unresolved({
       guarantee:
-        "a ROLLBACK durably proven never dispatched is resolved by a second takeover; an ambiguous one stays frozen until durable proof or manual verification",
+        "a ROLLBACK durably proven never dispatched is resolved by a second takeover; an uncertain one stays frozen with the lease held and is never sent again",
       today: "a takeover that died between taking the lease and POST /rollback leaves an unresolvable lease",
       holds: async () => {
-        expect(describeWedges(await recoverySweep())).toEqual([]);
+        const cases = await recoverySweep();
+        expect(provenUnsentWedges(cases)).toEqual([]);
+        expect(resends(cases)).toEqual([]);
       },
       observed: async () => {
-        expect(describeWedges(await recoverySweep())).toEqual(WEDGED_TAKEOVERS);
+        const cases = await recoverySweep();
+        expect(provenUnsentWedges(cases)).toEqual(PROVEN_UNSENT_WEDGES);
+        expect(resends(cases)).toEqual(RESENT_ROLLBACKS);
       },
     });
 
@@ -1340,9 +1489,8 @@ export function defineDrill02(stores: StoreFactory): void {
   });
 
   describe("Drill 2: findings on the reconcile path", () => {
-    // D2-F2: locks/wal-reconcile.json has no owner, TTL or fencing. A reconciler that dies holding it
-    // (here on the Log A append that would sequence the orphaned COMMIT) leaves it forever, and every
-    // later reconcile returns empty lists as if there were nothing to do.
+    // D2-F2: a reconciler that dies holding locks/wal-reconcile.json (here on the Log A append that
+    // would sequence the orphaned COMMIT) blocks others only until the lock expires.
     async function deadReconciler(): Promise<ChaosWorld> {
       const world = await crashedWorld({ op: "putIfAbsent", keyPrefix: "decisions/", when: "after" });
       // Writes of the first takeover: 0 reconcile lock, 1 COMMIT append (dies here, before it lands).

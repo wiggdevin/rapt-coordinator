@@ -100,7 +100,8 @@ export async function auditLedger(store: AuditableStore, witnessHead: WitnessHea
   for (const e of entries) {
     if (e.kind !== "COMMIT" && e.kind !== "ABORT") continue;
     const mutex = decisions.get(e.op_id);
-    if (!mutex || mutex.record.decision !== e.kind || e.decision_hash !== mutex.hash) {
+    if (!mutex || mutex.record.decision !== e.kind || e.decision_hash !== mutex.hash ||
+        mutex.record.ref_seq !== e.ref_seq || mutex.record.ref_intent_id !== e.ref_intent_id) {
       flag(mutexMismatches, e.op_id);
     }
     if (e.seq > witnessedSeq) flag(unwitnessedDecisions, e.op_id);

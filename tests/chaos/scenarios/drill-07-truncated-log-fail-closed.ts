@@ -627,6 +627,27 @@ export function defineDrill07(stores: StoreFactory): void {
       await expectFailClosed(host2.ledger, /COMMIT op-pending-c invalid proposal association/);
     });
 
+    // The entry and its decision_hash are right; only what the mutex itself points at is wrong.
+    it.each(["COMMIT", "ABORT", "ABORT of a pre-PROPOSE intent"] as const)(
+      "a %s whose mutex references something else than its entry fails closed and is audited",
+      async (form) => {
+        const w = await buildBase();
+        const host = await fork(w);
+        const intent = form === "ABORT of a pre-PROPOSE intent";
+        const kind = form === "COMMIT" ? "COMMIT" : "ABORT";
+        const opId = intent ? "op-intent-only" : "op-pending-c";
+        const ref = intent ? { ref_intent_id: "intent-a" } : { ref_seq: (await proposalOf(host.logA, opId)).seq };
+        const wrong = intent ? { ref_intent_id: "intent-b" } : { ref_seq: 1 };
+        expect(ref).not.toEqual(wrong);
+        const mutex = await host.ledger.writeAtomicDecision({ op_id: opId, decision: kind, ...wrong });
+        const forged = await appendRaw(host.logA, { epoch: 1, kind, op_id: opId, ...ref, decision_hash: mutex.hash });
+        await forceWitnessTo(host.witness, forged);
+        await expectFailClosed(host.ledger, /Atomic decision mutex mismatch/);
+        expect((await auditLedger(host.logA, await host.witness.peekHead())).mutexMismatches).toEqual([opId]);
+        count("decision_reference_cases_checked");
+      },
+    );
+
     it("duplicate PROPOSE for one op_id fails closed", async () => {
       const w = await buildBase();
       const host = await fork(w);
