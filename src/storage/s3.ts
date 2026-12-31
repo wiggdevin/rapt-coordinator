@@ -33,6 +33,17 @@ export function validatePath(path: string) {
 type Query = Record<string, string>;
 type Options = { signal?: AbortSignal; query?: Query; body?: string; headers?: Record<string, string>; allowMissing?: boolean };
 
+// Built-in fetch must verify chunked framing at EOF. Keep in sync with engines.node.
+function supportsStorage(version: unknown) {
+  if (typeof version !== "string") return false;
+  const parts = version.split(".");
+  if (parts.length !== 3 || !parts.every(part => /^(0|[1-9]\d*)$/.test(part))) return false;
+  if (parts.some(part => !Number.isSafeInteger(Number(part)))) return false;
+  const [major = 0, minor = 0] = parts.map(Number);
+  return (major === 22 && minor >= 23) || (major === 24 && minor >= 17) ||
+    (major === 26 && minor >= 2) || major > 26;
+}
+
 export class S3Client {
   readonly #client: AwsClient;
   readonly #base: string;
@@ -41,10 +52,7 @@ export class S3Client {
   readonly #maxKeys: number;
 
   constructor(config: S3Options, private readonly runtime: StorageRuntime = {}) {
-    // Require built-in fetch to verify chunked framing at EOF. Keep in sync with engines.node.
-    const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
-    if (!((major === 22 && minor >= 23) || (major === 24 && minor >= 17) ||
-          (major === 26 && minor >= 2) || major > 26)) {
+    if (!supportsStorage(globalThis.process?.versions?.node)) {
       throw new RecoveryFailClosedError("Unsupported Node.js version for storage");
     }
     this.#prefix = config.prefix ?? "";
@@ -107,7 +115,15 @@ export class S3Client {
       let bytes: Uint8Array;
       try {
         response = await (this.runtime.fetch ?? fetch)(request);
+        const read = method === "GET" && response.status === 200;
+        const encoding = response.headers.get("content-encoding");
+        if (read && encoding !== null && encoding.toLowerCase() !== "identity") {
+          void response.body?.cancel().catch(() => {});
+          throw new StorageResponseError("Unsupported S3 content encoding");
+        }
         bytes = await boundedBody(response);
+        const length = response.headers.get("content-length");
+        if (read && length !== null && (!/^\d+$/.test(length) || bytes.byteLength !== Number(length))) continue;
       } catch (error) {
         if (error instanceof StorageResponseError) throw error;
         continue; // Never propagate provider errors, which may include the signed request.
