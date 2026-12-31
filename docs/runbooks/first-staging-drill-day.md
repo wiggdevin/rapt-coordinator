@@ -4,27 +4,24 @@ For the first runs of the "Staging drills" workflow. The full rules are in
 [Staging drills](../ops/STAGING-DRILLS.md). For a red step, use
 [A failed staging drill](failed-staging-drill.md).
 
-Checked on 2026-12-31 against `main` `ef5476e`, PR 7 `8b8dbad` and PR 9
-`9df9aad`. The red output below comes from running the simulated suites locally.
+Checked on 2026-12-31 against `main` `2e1e823`, PR 7 `8b8dbad` and PR 13
+`d381f21`. The red output below comes from running the simulated suites locally.
 No live suite was run and nothing was dispatched.
 
-**Expect red today.** Only a `live` run can pass. `chaos`, `load` and `all` stay
-red until PR 7 merges and its unmet guarantees are fixed (confirm after merge:
-PR 7). Once #9 lands, `live` turns red too (section 4).
+**Expect red today.** No suite can pass on `main`. `live` waits for PR 13.
+`chaos` and `load` wait for PR 7 and for fixes to the guarantees it reports as
+unmet. `all` needs both (confirm after merge: PR 7, PR 13).
 
 ## 1. Before the first dispatch
 
 - [ ] The `staging` environment exists (Settings, Environments) and only `main`
-  may deploy to it. A run that names a missing environment creates one with no
-  protection rules and no secrets. A required reviewer holds every suite,
-  `chaos` and `load` too.
+  may deploy to it. Set this up before the first run. A required reviewer holds
+  every suite, `chaos` and `load` too.
 - [ ] The variable and nine secrets under
   [Before dispatch](../ops/STAGING-DRILLS.md#before-dispatch) are set on the
   `staging` environment only. Identifiers are secrets, not variables.
-- [ ] The storage keys reach staging only. Check at each provider. A bucket
-  name suffix does not prove it.
-- [ ] The witness endpoint's host, region and bucket are checked by hand. No
-  guard checks where it points.
+- [ ] The storage keys reach staging only. Check at each provider.
+- [ ] The witness endpoint's host, region and bucket are checked by hand.
 - [ ] You noted the commit under test:
   `gh api repos/{owner}/{repo}/commits/main --jq .sha`
 
@@ -39,7 +36,7 @@ without an error.
 | Order | Suite | What it tells you | Today |
 | --- | --- | --- | --- |
 | 1 | `chaos` | The workflow and artifact upload work. Uses no secrets. | Red |
-| 2 | `live` | The storage checks pass on the real staging providers. | Can pass until #9 lands |
+| 2 | `live` | The storage checks pass on the real staging providers. | Red until PR 13 |
 | 3 | `load` | The simulated customer day. Uses no secrets. | Red |
 | 4 | `all` | The gate. Only this counts. | Red |
 
@@ -86,8 +83,7 @@ budgets": `gh run view <run-id> --log-failed`
 | No PR 7 | `Missing <path>` for every drill and load file, and `no tests found (or all skipped)`. `load` adds `Missing or invalid load metrics`. The test steps themselves pass. |
 | PR 7 (confirm after merge: PR 7) | The 14 failed tests below, and `expected N passes, got M` for drills 1, 2, 4 and `findings`. |
 
-The 14 are all guarantees that `src/` does not meet. PR 7's description says what
-each needs.
+These 14 are the guarantee tests that PR 7 lists as failing.
 
 | File | Failed test numbers | Also prints |
 | --- | --- | --- |
@@ -99,11 +95,10 @@ each needs.
 A suite with failed tests also prints `test step did not succeed`,
 `<path> failed` and `unsuccessful or inconsistent report`.
 
-**Once #9 lands**, `live` and `all` also print
-`tests/storage/live/staging.test.ts test #1 failed` and `test #2 failed`.
-`staging` then needs `WAL_CHECKPOINT_LEDGER_ID` and
-`WAL_CHECKPOINT_PUBLIC_KEY_PEM`, and the workflow passes neither. The workflow
-needs a change.
+**Until PR 13 merges**, `live` and `all` also print
+`tests/storage/live/staging.test.ts test #1 failed` and `test #2 failed`,
+because the workflow does not pass the checkpoint settings yet. Do not add them
+by hand: PR 13 makes new ones for each run (confirm after merge: PR 13).
 
 **Anything else is new.** That includes another file or test number,
 `unhandled error`, `retried`, `unexpected skip/todo`,
