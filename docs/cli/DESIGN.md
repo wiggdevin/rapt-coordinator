@@ -1,10 +1,10 @@
 # Operator CLI design (`rapt-ops`)
 
 A read-only command-line tool for incidents. "PR 4" and similar mean pull
-requests in this repository. Written against `main` `508f6fc`, PR 4 `c565f37`,
-PR 5 `2f08ddc`, PR 6 `0e72d43`, PR 8 `6652c99` and PR 9 `61abba8`. All of those
-are unmerged, so check each fact from them again after they land. The runbooks
-named below arrive with PR 8, in `docs/runbooks/`.
+requests in this repository. Written against `main` `99f9321`, which has PR 4 and
+PR 6. PR 5 (`b52a8d2`), PR 8 (`6652c99`) and PR 9 (`61abba8`) are unmerged, so
+check each fact from them again after they land. The runbooks named below arrive
+with PR 8, in `docs/runbooks/`.
 
 ## Where it runs
 
@@ -40,7 +40,7 @@ rapt-ops lease show
 rapt-ops freeze explain [--replay] [--expect SEQ:HASH]
 ```
 
-All of them read only PR 4's stores. `queue depth` (PR 6) comes later; see
+All of them read only the two stores. `queue depth` comes later; see
 [Later](#later).
 
 ## Read-only, enforced three times
@@ -126,9 +126,10 @@ it looks like one (`dpl_…`). Every list stops at 50 rows and gives the total.
 
 ## The checks
 
-Every `ledger` command except `head`, and `freeze explain`, walks the whole
-ledger first, so each of them exits non-zero on any integrity failure. The walk
-reports every bad entry. `reconstruct()` stops at the first.
+Every `ledger` command except `head` (and `verify` with a range), and
+`freeze explain`, walks the whole ledger first, so each of them exits non-zero on
+any integrity failure. The walk reports every bad entry. `reconstruct()` stops at
+the first.
 
 The witness comes first, from `witnessB.getHistory()`, which verifies forks,
 gaps, delete markers and record form. It stops at the first witness problem, and
@@ -168,11 +169,14 @@ own record.
 
 ### When something cannot be read
 
-- One object that cannot be read does not stop the run. It is `unknown`, with its
-  sequence. After 20 such failures the rest are not tried (`reads_abandoned`).
-- What depends on a missing object is not guessed. Orphaned decisions, open
-  proposals and the latest baseline come out as `null`, "not checked". So does
-  anything that needs a witness that could not be read.
+- One object that cannot be read does not stop the run. It is `unknown`, with a
+  sequence number for an entry or a payload. After 20 such failures the rest are
+  not tried (`reads_abandoned`). A listing that fails does stop the run, and the
+  output says so.
+- What depends on an entry that is lost, unusable or unread is not guessed.
+  Orphaned decisions, open proposals, the latest baseline and the lease's
+  operation come out as `null`, "not checked". So does anything that needs a
+  witness that could not be read, including how far behind it is.
 - An object whose bytes are not text is a finding for that object. One that is
   too large is `unknown`.
 - A log shorter than the witness is reported before any entry is read.
@@ -202,8 +206,8 @@ bundle past the end of the log, or with the wrong hash, is a finding. The bundle
 are listed before the walk, so one written during the run is not taken for a lost
 one.
 
-**`lease show`** reports each lock as `absent`, `released`, `held` or
-`malformed`. For a held shell lease: generation, times and the intent (`action`,
+**`lease show`** reports each lock as `absent`, `released`, `held`, `malformed`
+or `unread`. For a held shell lease: generation, times and the intent (`action`,
 `expected_epoch`, deployment IDs, `started_at`, the previous alias request). It
 always adds that expiry is not enforced, so waiting does not free the lease. A
 held or malformed shell lease is a finding, and so is a reconcile lock that is
@@ -263,8 +267,9 @@ a held lease the summary also says that any write first needs a passing
 `--replay` and `--expect`.
 
 Exit 0 only for `no_lease` with nothing orphaned or unwitnessed and no malformed
-or unexpired held reconcile lock. If something could not be read and no damage
-was found, it prints the lock facts it has and no verdict.
+or unexpired held reconcile lock. If anything could not be read or checked (a
+lock, an entry, `--replay`, `--expect`) and no damage was found, it prints the
+lock facts it has and no verdict.
 
 ## The workflow file
 
@@ -383,7 +388,7 @@ tests/cli/*.test.ts   in-memory fakes only
 ```
 
 Tests cover each command on healthy and damaged ledgers, show that no run sends
-anything but `GET`, and put a marker in every identifier and setting to show
+anything but `GET`, and put a marker in the identifiers and settings to show
 none reaches the output.
 
 ## Needed from outside `src/cli`
@@ -396,9 +401,9 @@ none reaches the output.
 
 ## Later
 
-- `queue depth`, after PR 6: counts only, in a read-only transaction. It must not
-  call `PostgresPrintQueue.open`, which writes. It needs a database role with
-  `SELECT` only in the same environments, which the Lead has not ruled on.
+- `queue depth`: counts only, in a read-only transaction. It must not call
+  `PostgresPrintQueue.open`, which writes. It needs a database role with `SELECT`
+  only in the same environments, which the Lead has not ruled on.
 - After PR 9: `ledger head` can use range reads, `--replay` should call `audit()`
   so it stays a full check, and `ledger checkpoint` should report the signed
   checkpoint. That needs the public key and ledger ID, never the private key.
