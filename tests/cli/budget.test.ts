@@ -75,6 +75,28 @@ describe("the limits", () => {
     expect(await reads.close()).toBe(true);
   });
 
+  it("counts bytes across the storage client's retry backoff", async () => {
+    let sent = 0;
+    const reads = budget(async () => {
+      sent++;
+      return new Response("ab", { status: 503 });
+    }, { bytes: 5 }, { sleep: async () => {} });
+    try {
+      await expect(client(reads.runtime).get("key")).rejects.toThrow(REACHED);
+      expect(sent).toBe(3);
+      expect(reads.spent()).toBe("bytes");
+    } finally { await reads.close(); }
+  });
+
+  it("counts a four-byte chunk before handing it to the reader", async () => {
+    const reads = budget(async () => new Response("abcd"), { bytes: 3 });
+    try {
+      const response = await reads.runtime.fetch(ask());
+      await expect(response.body!.getReader().read()).rejects.toThrow(REACHED);
+      expect(reads.spent()).toBe("bytes");
+    } finally { await reads.close(); }
+  });
+
   it("sends nothing more once one limit is spent, whichever it was", async () => {
     let sent = 0;
     const reads = budget(async () => (sent++, new Response("12345678")), { bytes: 4 });
@@ -218,6 +240,23 @@ describe("the limits", () => {
     await expect(first.text()).rejects.toThrow("timed out");
     expect(reads.spent()).toBeNull();
     await reads.close();
+  });
+
+  it("keeps the request limit when a cancelled fetch fails past the deadline", async () => {
+    let time = 0;
+    const reads = budget(request => new Promise<Response>((_, reject) => {
+      request.signal.addEventListener("abort", () => {
+        time = 6_000;
+        reject(new Error("late failure"));
+      });
+    }), { requests: 1, milliseconds: 5_000 }, { now: () => new Date(time) });
+    try {
+      const first = reads.runtime.fetch(ask());
+      const next = reads.runtime.fetch(ask());
+      await Promise.all([first, next].map(read => expect(read).rejects.toThrow(REACHED)));
+      expect(time).toBe(6_000);
+      expect(reads.spent()).toBe("requests");
+    } finally { await reads.close(); }
   });
 
   it("stops for the reason it met first", async () => {
