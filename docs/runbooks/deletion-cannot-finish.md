@@ -4,11 +4,16 @@ Customer media deletion is `RaceFreeDeletionFence` in `rapt-private`
 (`src/deletion/fence.ts`). The print vendor's copy is `requestDeletion` here. No
 protected workflow runs the fence yet.
 
-`DELETING` is final. Today starting a deletion saves no receipt, so a missing
-one is not proof that no deletion started. `finalizeSweepAndIssueReceipt` saves
-the first one. A receipt is `PROVISIONAL` while any outside digital copy (AI
-vendor, downloaded print composite, print vendor) is `outstanding`, and `FINAL`
-once none is, which can be on the first run.
+`DELETING` is final. The exported fence saves its first receipt during
+finalization. The separate in-memory deletion store creates a `PROVISIONAL`
+revision at initiation and records incidents. No protected production operation
+exists. Where this page does not say which, it means the fence.
+
+With the fence, a missing receipt is not proof that no deletion started.
+`finalizeSweepAndIssueReceipt` saves the first one. That receipt is
+`PROVISIONAL` while any outside digital copy (AI vendor, downloaded print
+composite, print vendor) is `outstanding`, and `FINAL` once none is, which can
+be on the first run.
 
 ## How you notice
 

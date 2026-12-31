@@ -1,8 +1,8 @@
 # Mail provider key and webhook secret rotation
 
-For Resend. `rapt-private` `main` has the webhook handler
-(`ResendWebhookHandler`) and the suppression list, and nothing that sends mail.
-No mail host exists yet.
+For Resend. The code is in `rapt-private`, under `src/mailer/`. Main contains a
+working Resend sender and webhook handler. No production mail host exists yet.
+Neither has been tried against the real Resend service.
 
 | Setting | Notes |
 | --- | --- |
@@ -64,17 +64,25 @@ Do not change the sender name, domain or reply-to address in the same release.
    [API keys](https://resend.com/api-keys) page, then the key's More options,
    **Remove API key**. It takes effect at once.
 2. **Prove it:** the key is no longer listed, a send with it is refused (HTTP
-   401, or 400 "API key is invalid"), and a send with the new key and the same
-   settings succeeds. Keep the old secret saved until both have run. No workflow
-   runs these checks yet, so record the revocation as not proven. Also check
+   401, or 400 "API key is invalid", which the sender reports as
+   `api_key_rejected`), and a send with the new key and the same settings
+   succeeds. Keep the old secret saved until both have run. No workflow runs
+   these checks yet, so record the revocation as not proven. Also check
    Logs for later successful requests, if the filter still offers the key.
 3. Check the Resend logs for mail you did not send. If it was a full-access key,
    also check API keys, domains and webhooks, and rotate the webhook secret.
 4. Escalate to have a new key deployed, ideally within 23 hours.
 
-Tell the owner from when to when the key was refused, so that mail can be sent
-again. Check the Resend logs before you send any mail again, and use a new
-idempotency key. No command does this yet, so escalate.
+Tell the owner from when to when the key was refused. The sender defers mail
+that Resend refuses for its key (HTTP 401 or 403, or `api_key_rejected`), and
+`dispatchDue` retries it. The sender gives up on a mail 7 days after storing it,
+or 23 hours after the first try with an unknown result, whichever comes first.
+The only outbox on `main` is in memory, so follow the
+[restart rule](#know-this-first) before any restart. Reconcile the outbox and
+provider logs before resending. Resume deferred messages under their original
+idempotency keys. A new idempotency key can duplicate a message that is still
+waiting for its automatic retry. No production mail host or protected operation
+does this yet, so escalate.
 
 ## Webhook secret: planned or leaked
 
@@ -118,10 +126,12 @@ verifies. Never set a leaked value again.
 - A test mail is accepted and shows in the Resend logs.
 - A webhook delivery succeeds.
 - The old key is gone in Resend.
+- No mail failed with `expired_in_outbox` or `outcome_unknown` during the
+  change.
 
 A rejected key sends nothing, so it causes no duplicate. A retried mail with an
-unknown first result could go out twice with a new key: Resend does not say
-whether it matches repeats per key.
+unknown first result could go out twice with a new API key: Resend does not say
+whether it matches repeats per API key.
 
 ## If a key or secret is lost
 

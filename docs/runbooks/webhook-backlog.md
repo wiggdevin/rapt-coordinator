@@ -7,9 +7,12 @@ either repository serves it. Neither has a database inbox, a webhook queue or a
 backlog metric. Today a backlog waits at the provider.
 
 - **Stripe:** `createStripeWebhookHandler` checks the signature, stores the
-  event, with a pending hold for a refund or dispute, then answers 200.
-  `StripeInboxProcessor.drain()` acts on it later. Its inbox and order store
-  have in-memory versions only. The same event delivered twice is stored once.
+  event and any pending hold, then answers 200. `StripeInboxProcessor.drain()`
+  acts on the event later. Its inbox and order store have in-memory versions
+  only. The same event delivered twice is stored once. A refund or dispute
+  creates a pending hold only when it identifies a payment. With both references
+  null, processing reports `no_payment_reference` with no hold. Escalate and
+  block affected orders independently.
 - **Prodigi:** `verifyWebhook` checks the callback `token`. No endpoint calls it
   yet. Cardly callbacks are disabled.
 

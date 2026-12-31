@@ -109,8 +109,7 @@ and escalate. The steps below are requirements on that workflow.
 | Code | Cause | Before redrive |
 | --- | --- | --- |
 | `timeout`, `http_5xx` | Vendor down too long, or a non-JSON 500 | Confirm the vendor is back. On a submit the order may exist. For `http_500`, check the order itself too. |
-| `uncertain_create` | The reply to a submit, or to a search for the order, stayed unreadable through every retry | The order may exist. Check with the vendor. |
-| `uncertain_cancel` | A cancel stayed unconfirmed through every retry | Treat the order as not cancelled. Check with the vendor. |
+| `uncertain_create`, `uncertain_cancel` | The final attempt reported `uncertain_create` or `uncertain_cancel` after exhausting the retry budget. Earlier attempts may have failed differently. | For `uncertain_create` the order may exist. For `uncertain_cancel` treat the order as not cancelled. Check with the vendor. |
 | `invalid_response`, `response_too_large`, other `http_4xx` | Unreadable reply or refused request | On a submit the order may exist. Check with the vendor and fix the cause. |
 | `http_401`, `http_403` | API key | The key must be fixed in its protected environment. A rejected key can dead-letter jobs immediately. Check active, retrying and dead jobs. Some polls continue after a 403, and an uncertain cancellation can retry. Verify every cancellation with the vendor. Redrive only confirmed dead jobs after fixing the key, cancellations first. |
 | `http_409` | Conflict | Look for an existing order first. |
@@ -126,7 +125,11 @@ and escalate. The steps below are requirements on that workflow.
    the current generation, with no withdrawal, refund, dispute or deletion hold.
    `print.cancel` and `print.vendor-deletion` are cleanup: held, withdrawn and
    deleting orders still need them.
-3. Check with the vendor whether the order already exists.
+3. Check with the vendor whether the order already exists. If Cardly confirms an
+   existing order but its local ID mapping is missing, restore and verify that
+   mapping before redriving the submit. Without it, `lookup` returns `null` and
+   another placement can follow. No protected workflow restores the mapping, so
+   keep the job held and escalate.
 4. Fix the cause.
 5. Redrive one exact task: `queue.redrive({ orderId, generation, vendor, type })`.
    It returns `1` when the job moved and `0` when it did not. With no saved

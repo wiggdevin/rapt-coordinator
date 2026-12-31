@@ -24,9 +24,13 @@ The Lead's rule for this case:
   default, and the operator is to be alerted.
 
 **Today no protected operation does all of this**
-([superseding the receipt](#superseding-the-receipt)). Checked on 2026-12-31
-against `rapt-private` `main` `cc9eb47`, which has `rapt-private` PR 14
-(corrected receipt email). `rapt-private` PRs 4, 5 and 9 closed without merging.
+([superseding the receipt](#superseding-the-receipt)). The exported fence saves
+its first receipt during finalization. Its receipts have no revision number. The
+separate in-memory deletion store creates a `PROVISIONAL` revision at initiation
+and records incidents. No protected production operation exists. Checked on
+2026-12-31 against `rapt-private` `main` `ec48dfa`, which has `rapt-private`
+PR 14 (corrected receipt email). `rapt-private` PRs 4, 5 and 9 closed without
+merging.
 
 ## How you notice
 
@@ -61,11 +65,13 @@ confirmation frozen. See
      whether the customer was emailed it
    - each action from here on, with its time
 
-   Neither repository has a place for this record. Ask the Lead where it goes
-   and keep it private. Order IDs, receipt IDs (treat them like order IDs), storage
-   keys and vendor asset IDs stay in protected storage. Never put them in this
-   repository, a pull request or chat. **Never save the found file as
-   evidence.** That makes one more copy.
+   No durable place holds this record yet. The in-memory store's incidents hold
+   only a revision number, a time, copy IDs and a file count, and a restart
+   loses them. Ask the Lead where the record goes and keep it private. Order
+   IDs, receipt IDs (treat them like order IDs), storage keys and vendor asset
+   IDs stay in protected storage. Never put them in this repository, a pull
+   request or chat. **Never save the found file as evidence.** That makes one
+   more copy.
 3. **Get the copy deleted, with proof** dated after it was found.
 
    First make sure it is this order's copy (its prefix, asset ID or print job),
@@ -123,8 +129,9 @@ the owner decides.
 - Before anything is sent, check yourself what was already sent for this receipt.
   Do not rely on the software to stop a second send.
 - `main` can render a corrected receipt. It is off. Turning
-  `allowCorrectedReceipts` on is the owner's decision. Nothing on `main` sends
-  email. Do not send a correction another way.
+  `allowCorrectedReceipts` on is the owner's decision. Main contains a working
+  Resend sender and webhook handler. No production mail host exists yet. Do not
+  send a correction another way.
 - Every revision sent after a `FINAL` must carry `revision`,
   `correctsRevision` and `correctionOpenedAt`, which is when the superseding
   `PROVISIONAL` revision was recorded. Take them from the revision history,
