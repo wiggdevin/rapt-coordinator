@@ -27,7 +27,7 @@
     "expected_passed": 36
   },
   "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": {
-    "expected_passed": 11
+    "expected_passed": 12
   },
   "tests/load/load-1k.test.ts": {
     "expected_passed": 5
