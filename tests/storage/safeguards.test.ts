@@ -1,5 +1,5 @@
 import { inspect } from "node:util";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createStoresFromEnv, readStorageConfig } from "../../src/config/index.js";
 import { acquireReconcileLock, releaseLease } from "../../src/ledger/lease.js";
 import {
@@ -98,12 +98,14 @@ it("waits a second after a 429 and retries release before the next reconciliatio
 
 it("bounds a silent witness across three sequence collisions and cancels its in-flight request", async () => {
   const fake = new FakeS3();
+  const inFlight = Promise.withResolvers<void>();
   let witnessCalls = 0;
   let puts = 0;
   let aborted = false;
   const { logA, witnessB, cipher } = createStoresFromEnv(testEnv(), { ...runtime, fetch: async req => {
     if (new URL(req.url).hostname === "witness.invalid") {
       witnessCalls++;
+      inFlight.resolve();
       return new Promise<Response>((_, reject) => req.signal.addEventListener("abort", () => {
         aborted = true;
         reject(new Error());
@@ -113,14 +115,22 @@ it("bounds a silent witness across three sequence collisions and cancels its in-
     return fake.fetch(req);
   } });
   const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, restrictionPreflightMs: 50 });
-  const started = performance.now();
-  expect((await ledger.recordRestriction(withdraw)).witnessed).toBe(false);
-  expect(performance.now() - started).toBeLessThan(1000);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const restriction = ledger.recordRestriction(withdraw);
+    await inFlight.promise;
+    vi.advanceTimersByTime(49);
+    expect(aborted).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect((await restriction).witnessed).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
   expect(puts).toBe(4);
   expect(witnessCalls).toBe(1);
   expect(aborted).toBe(true);
   expect(await logA.list("log/")).toHaveLength(1);
-}, 2000);
+});
 
 it("times out an uncooperative witness even if it ignores cancellation", async () => {
   const { logA, witnessB, cipher } = fakeStores();

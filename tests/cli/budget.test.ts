@@ -13,6 +13,11 @@ function budget(fetch: Fetch, limits: Partial<Limits> = {}, runtime: StorageRunt
   return budgeted({ ...runtime, fetch }, { ...LIMITS, ...limits }, grace);
 }
 
+const client = (runtime: StorageRuntime) => new R2ObjectStore({
+  endpoint: "https://example.invalid", region: "test", bucket: "bucket",
+  accessKeyId: "fixture", secretAccessKey: "fixture",
+}, runtime);
+
 /** A body that is never finished. `cancelled` counts the cancellations that have ended. */
 function hanging(cancelTakes = 0) {
   const seen = { cancelled: 0 };
@@ -70,6 +75,28 @@ describe("the limits", () => {
     expect(await reads.close()).toBe(true);
   });
 
+  it("counts bytes across the storage client's retry backoff", async () => {
+    let sent = 0;
+    const reads = budget(async () => {
+      sent++;
+      return new Response("ab", { status: 503 });
+    }, { bytes: 5 }, { sleep: async () => {} });
+    try {
+      await expect(client(reads.runtime).get("key")).rejects.toThrow(REACHED);
+      expect(sent).toBe(3);
+      expect(reads.spent()).toBe("bytes");
+    } finally { await reads.close(); }
+  });
+
+  it("counts a four-byte chunk before handing it to the reader", async () => {
+    const reads = budget(async () => new Response("abcd"), { bytes: 3 });
+    try {
+      const response = await reads.runtime.fetch(ask());
+      await expect(response.body!.getReader().read()).rejects.toThrow(REACHED);
+      expect(reads.spent()).toBe("bytes");
+    } finally { await reads.close(); }
+  });
+
   it("sends nothing more once one limit is spent, whichever it was", async () => {
     let sent = 0;
     const reads = budget(async () => (sent++, new Response("12345678")), { bytes: 4 });
@@ -84,6 +111,152 @@ describe("the limits", () => {
     expect(await (await reads.runtime.fetch(ask())).text()).toBe("12345678");
     await expect((await reads.runtime.fetch(ask())).body!.getReader().read()).rejects.toThrow(REACHED);
     await reads.close();
+  });
+
+  it.each<[string, Partial<Limits>, string]>([
+    ["requests", { requests: 2 }, "?more"],
+    ["pages", { pages: 0 }, "?list-type=2"],
+    ["bytes", { bytes: 4 }, "?more"],
+  ])("ends every read still going at the first limit to run out: %s", async (reason, limits, trigger) => {
+    const reads = budget(async (request) => {
+      const { search } = new URL(request.url);
+      // As a socket does: no answer until the signal ends it.
+      if (search === "?silent") {
+        return new Promise<Response>((_resolve, reject) => {
+          request.signal.addEventListener("abort", () => reject(request.signal.reason));
+        });
+      }
+      return search === "?stalled" ? hanging().response() : new Response("12345678");
+    }, limits);
+    const silent = expect(reads.runtime.fetch(ask("?silent"))).rejects.toThrow(REACHED);
+    const stalled = expect((await reads.runtime.fetch(ask("?stalled"))).text()).rejects.toThrow(REACHED);
+    await expect(reads.runtime.fetch(ask(trigger)).then((answer) => answer.text())).rejects.toThrow(REACHED);
+    await Promise.all([silent, stalled]);
+    expect(reads.spent()).toBe(reason);
+    expect(await reads.close()).toBe(true);
+  });
+
+  it("calls a body cut off on the client's last attempt a budget stop, not an outage", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let sent = 0;
+      let third!: () => void;
+      const arrived = new Promise<void>((resolve) => {
+        third = resolve;
+      });
+      const reads = budget(async () => {
+        if (++sent < 3) throw new TypeError("reset");
+        third();
+        return hanging().response();
+      }, { milliseconds: 60_000 }, {
+        now: () => new Date(0), sleep: async () => {}, random: () => 0, timeoutMs: 120_000,
+      });
+      const failed = expect(client(reads.runtime).get("key")).rejects.toThrow(REACHED);
+      await arrived;
+      await delay(10);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await failed;
+      expect(sent).toBe(3);
+      expect(reads.spent()).toBe("time");
+      vi.useRealTimers();
+      await reads.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("calls a body that fails past the deadline, before its timer, a budget stop", async () => {
+    let time = 0;
+    let sent = 0;
+    const reads = budget(async () => {
+      if (++sent < 3) throw new TypeError("reset");
+      return new Response(new ReadableStream({
+        pull(controller) {
+          time = 10_000;
+          controller.error(new TypeError("reset"));
+        },
+      }, { highWaterMark: 0 }));
+    }, { milliseconds: 5_000 }, { now: () => new Date(time), sleep: async () => {}, random: () => 0 });
+    await expect(client(reads.runtime).get("key")).rejects.toThrow(REACHED);
+    expect(sent).toBe(3);
+    await reads.close();
+  });
+
+  /** A body whose cancellation ends when the test says so. */
+  function slow() {
+    let ends = () => {};
+    const response = () => new Response(new ReadableStream({
+      cancel: () => new Promise<void>((resolve) => {
+        ends = resolve;
+      }),
+    }));
+    return { response, end: () => ends() };
+  }
+
+  it("frees the place of a cancelled body only once the cancellation has ended", async () => {
+    let sent = 0;
+    const { response, end } = slow();
+    const reads = budget(async () => (sent++ ? new Response("{}") : response()), { concurrent: 1 });
+    const first = await reads.runtime.fetch(ask());
+    const second = reads.runtime.fetch(ask());
+    void first.body!.cancel();
+    await delay(10);
+    expect(sent).toBe(1);
+    end();
+    await (await second).text();
+    expect(sent).toBe(2);
+    await reads.close();
+  });
+
+  it("holds the place of an answer that came too late until its body is cancelled", async () => {
+    let sent = 0;
+    let answer!: (response: Response) => void;
+    const { response, end } = slow();
+    // A fetch that does not heed the signal.
+    const reads = budget(() => (sent++ ? Promise.resolve(new Response("{}")) : new Promise((resolve) => {
+      answer = resolve;
+    })), { concurrent: 1 }, { timeoutMs: 20 });
+    const first = expect(reads.runtime.fetch(ask())).rejects.toThrow("timed out");
+    const second = reads.runtime.fetch(ask());
+    await first;
+    await delay(10);
+    expect(sent).toBe(1);
+    answer(response());
+    await delay(10);
+    expect(sent).toBe(1);
+    end();
+    await (await second).text();
+    expect(sent).toBe(2);
+    expect(await reads.close()).toBe(true);
+  });
+
+  it("ends a body nobody reads when its attempt times out, and frees the place", async () => {
+    let sent = 0;
+    const { seen, response } = hanging();
+    const reads = budget(async () => (sent++, response()), { concurrent: 1 }, { timeoutMs: 30 });
+    const first = await reads.runtime.fetch(ask());
+    await reads.runtime.fetch(ask());
+    expect([sent, seen.cancelled]).toEqual([2, 1]);
+    await expect(first.text()).rejects.toThrow("timed out");
+    expect(reads.spent()).toBeNull();
+    await reads.close();
+  });
+
+  it("keeps the request limit when a cancelled fetch fails past the deadline", async () => {
+    let time = 0;
+    const reads = budget(request => new Promise<Response>((_, reject) => {
+      request.signal.addEventListener("abort", () => {
+        time = 6_000;
+        reject(new Error("late failure"));
+      });
+    }), { requests: 1, milliseconds: 5_000 }, { now: () => new Date(time) });
+    try {
+      const first = reads.runtime.fetch(ask());
+      const next = reads.runtime.fetch(ask());
+      await Promise.all([first, next].map(read => expect(read).rejects.toThrow(REACHED)));
+      expect(time).toBe(6_000);
+      expect(reads.spent()).toBe("requests");
+    } finally { await reads.close(); }
   });
 
   it("stops for the reason it met first", async () => {
@@ -139,10 +312,7 @@ describe("the limits", () => {
       });
     });
     const reads = budget(answer, { concurrent: 1 }, { timeoutMs: 400 });
-    const store = new R2ObjectStore({
-      endpoint: "https://example.invalid", region: "test", bucket: "bucket",
-      accessKeyId: "fixture", secretAccessKey: "fixture",
-    }, reads.runtime);
+    const store = client(reads.runtime);
     await Promise.all([1, 2, 3, 4, 5, 6].map((n) => store.get(`key-${n}`)));
     expect(sent).toBe(6);
     await reads.close();
@@ -150,10 +320,7 @@ describe("the limits", () => {
 
   it("is passed on by the storage client as a budget stop", async () => {
     const reads = budget(async () => new Response("busy", { status: 503 }), { requests: 2 }, { sleep: async () => {} });
-    const store = new R2ObjectStore({
-      endpoint: "https://example.invalid", region: "test", bucket: "bucket",
-      accessKeyId: "fixture", secretAccessKey: "fixture",
-    }, reads.runtime);
+    const store = client(reads.runtime);
     await expect(store.get("key")).rejects.toThrow(REACHED);
     await reads.close();
   });
@@ -315,9 +482,9 @@ describe("the deadline", () => {
     const reads = budget(async () => new Response("{}"), { milliseconds: 5_000 }, {
       now: () => new Date(0), sleep: async (ms) => void waits.push(ms),
     });
-    await reads.sleep(10);
+    await reads.runtime.sleep(10);
     await reads.runtime.sleep(20);
-    await expect(reads.sleep(5_001)).rejects.toThrow(REACHED);
+    await expect(reads.runtime.sleep(5_001)).rejects.toThrow(REACHED);
     expect(waits).toEqual([10, 20]);
     expect(reads.spent()).toBe("time");
     await reads.close();
@@ -325,11 +492,10 @@ describe("the deadline", () => {
 });
 
 describe("a wait", () => {
-  it("is refused without waiting once a limit is spent, by either name", async () => {
+  it("is refused without waiting once a limit is spent", async () => {
     const waits: number[] = [];
     const reads = budget(async () => new Response("{}"), { requests: 0 }, { sleep: async (ms) => void waits.push(ms) });
     await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
-    await expect(reads.sleep(5)).rejects.toThrow(REACHED);
     await expect(reads.runtime.sleep(5)).rejects.toThrow(REACHED);
     expect(waits).toEqual([]);
     await reads.close();
@@ -337,7 +503,7 @@ describe("a wait", () => {
 
   it("does not outlast the run, even when the sleep given ignores that", async () => {
     const reads = budget(async () => new Response("{}"), {}, { sleep: () => new Promise(() => {}) });
-    const waited = expect(reads.sleep(10)).rejects.toThrow(REACHED);
+    const waited = expect(reads.runtime.sleep(10)).rejects.toThrow(REACHED);
     await delay(5);
     await reads.close();
     await waited;
@@ -347,12 +513,27 @@ describe("a wait", () => {
     const reads = budget(async () => new Response("{}"), {}, { sleep: async () => {
       throw new Error("no timer");
     } });
-    await expect(reads.sleep(1)).rejects.toThrow("no timer");
+    await expect(reads.runtime.sleep(1)).rejects.toThrow("no timer");
     await reads.close();
   });
 });
 
 describe("closing", () => {
+  it("leaves no timer behind a cancellation that never ends", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stuck = () => new Response(new ReadableStream({ cancel: () => new Promise<void>(() => {}) }));
+      const reads = budget(async () => stuck(), {}, { timeoutMs: 60_000 }, 10);
+      await reads.runtime.fetch(ask());
+      const closing = reads.close();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await closing).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("gives up after ten seconds by default", async () => {
     vi.useFakeTimers();
     try {
@@ -415,7 +596,7 @@ describe("closing", () => {
     const timers = () => process.getActiveResourcesInfo().filter((name) => name === "Timeout").length;
     const before = timers();
     const reads = budget(async () => new Response("{}"), { milliseconds: 60_000 });
-    const waited = expect(reads.sleep(60_000)).rejects.toThrow(REACHED);
+    const waited = expect(reads.runtime.sleep(60_000)).rejects.toThrow(REACHED);
     await reads.close();
     await waited;
     expect(timers()).toBe(before);
@@ -450,7 +631,7 @@ describe("closing", () => {
   it("ends a wait and lets nothing more be sent", async () => {
     let sent = 0;
     const reads = budget(async () => (sent++, new Response("{}")));
-    const waited = expect(reads.sleep(60_000)).rejects.toThrow(REACHED);
+    const waited = expect(reads.runtime.sleep(60_000)).rejects.toThrow(REACHED);
     await reads.close();
     await waited;
     await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
