@@ -50,8 +50,15 @@ function indexedTests(items) {
 
 function checkReport(suite, report, counts) {
   const expected = new Set(Object.keys(manifest).filter(path => path.startsWith(folders[suite])));
-  const { files, unhandled_errors, staging } = json(join(temp, suite + "-failures.json"));
-  if ((suite === "chaos" || suite === "load") && staging !== true) fail(suite + ": staging flag was not set");
+  const { files, unhandled_errors, staging, staging_error } = json(join(temp, suite + "-failures.json"));
+  if (staging !== true) {
+    const reasons = new Map([
+      ["node", "NODE_OPTIONS, Node arguments or diff"], ["shell", "npm_config_script_shell"],
+      ["reporters", "reporters"], ["pool", "pool, isolation or single worker"], ["project", "project settings"],
+    ]);
+    const reason = reasons.get(staging_error);
+    fail(suite + ": RAPT_LIVE_STAGING must be 1 without configuration overrides" + (reason ? " (" + reason + ")" : ""));
+  }
   if (!Number.isSafeInteger(unhandled_errors) || unhandled_errors < 0) throw new Error();
   counts.unhandled_errors = unhandled_errors;
   if (unhandled_errors) fail(suite + ": unhandled error");
@@ -153,7 +160,7 @@ for (const suite of selected) {
   try {
     checkReport(suite, json(join(temp, suite + ".json")), counts);
   } catch {
-    fail(suite + ": missing or invalid report");
+    fail(suite + ": missing or invalid report. See docs/ops/STAGING-DRILLS.md");
   }
   if (suite === "load") {
     try {
@@ -165,3 +172,4 @@ for (const suite of selected) {
 }
 summary.deployment_gate = SUITE === "all" && summary.ref === "refs/heads/main" && summary.success;
 retain("summary", summary);
+console.log("deployment_gate: " + summary.deployment_gate);
