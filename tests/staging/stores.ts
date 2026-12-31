@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { writeSync } from "node:fs";
 import { readStorageConfig } from "../../src/config/index.js";
-import { TwoPhaseLedger } from "../../src/ledger/wal.js";
+import { TwoPhaseLedger, type CacheEvent, type PrimaryDurableHook } from "../../src/ledger/wal.js";
 import { B2WitnessStore, R2ObjectStore } from "../../src/storage/index.js";
 import { S3Client } from "../../src/storage/s3.js";
 import { requireStaging } from "../storage/staging-guard.js";
@@ -15,7 +15,7 @@ export type Fault = {
   fired?: boolean;
 };
 
-export const requests = { logA: 0, witnessB: 0 };
+export const requests = { logA: 0, witnessB: 0, postgres: 0 };
 export const removed = { logA: 0, witnessB: 0 };
 export const started = Date.now();
 const child = process.argv[2] === "writer";
@@ -68,11 +68,16 @@ function stop(): never {
   process.exit(86);
 }
 
-export function open(drill: string, fault?: Fault) {
+export function open(drill: string, fault?: Fault, options: {
+  primaryHook?: PrimaryDurableHook; readOnly?: boolean; onCacheEvent?: (event: CacheEvent) => void;
+} = {}) {
   const { r2, b2, cipher, checkpoints } = config(drill);
   const logA = new R2ObjectStore(r2, transport("logA", fault));
   const witnessB = new B2WitnessStore(b2, transport("witnessB", fault));
-  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints });
+  const ledger = new TwoPhaseLedger(logA, witnessB, {
+    cipher, checkpoints: options.readOnly ? { ...checkpoints, privateKey: undefined } : checkpoints,
+    primaryHook: options.primaryHook, onCacheEvent: options.onCacheEvent,
+  });
   return { logA, witnessB, ledger };
 }
 

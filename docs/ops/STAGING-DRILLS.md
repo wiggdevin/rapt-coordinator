@@ -112,8 +112,8 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-The `all` job currently runs provider drills **02, 06 and 07** on R2 and B2.
-The gate reports seven missing proofs even if all three pass. The runner
+The `all` job currently runs provider drills **02, 03, 05, 06 and 07** on R2 and B2, with disposable Postgres for 03 and 05.
+The gate reports five missing proofs even if all five pass. The runner
 uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
 It deletes objects and B2 versions and verifies both inventories before
 writing proof. After an interruption, check that prefix for leftovers.
