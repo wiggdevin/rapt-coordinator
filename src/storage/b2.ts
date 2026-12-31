@@ -10,19 +10,25 @@ function witnessKey(seq: number) {
 export class B2WitnessStore extends VersionedWitnessStore {
   private readonly client: S3Client;
   readonly #cache = new Map<string, string>();
+  #primed?: Map<string, string>;
 
   constructor(config: S3Options, runtime?: StorageRuntime) {
     super();
     this.client = new S3Client(config, runtime);
   }
 
-  resetVersions() { this.#cache.clear(); }
+  resetVersions() { this.#cache.clear(); this.#primed = undefined; }
 
   exportVersions() { return [...this.#cache.entries()]; }
 
   primeVersions(versions: Array<[string, string]>) {
-    for (const [key, body] of versions) {
-      if (!this.#cache.has(key)) this.#cache.set(key, body);
+    this.#primed = new Map(versions);
+  }
+
+  protected verifiedVersions(versions: WitnessVersion[]) {
+    for (const { seq, id, body } of versions) {
+      const token = JSON.stringify([witnessKey(seq), id]);
+      if (!this.#cache.has(token)) this.#cache.set(token, body);
     }
   }
 
@@ -33,6 +39,9 @@ export class B2WitnessStore extends VersionedWitnessStore {
   protected async readVersions(onlySeq?: number, first = 1, signal?: AbortSignal): Promise<WitnessVersion[]> {
     const prefix = onlySeq ? witnessKey(onlySeq) : "witness/";
     const marker = first > 1 ? witnessKey(first - 1) : undefined;
+    // Reuse candidates across confirmation passes, but keep them local until verification.
+    const pending = this.#primed ?? new Map<string, string>();
+    this.#primed = undefined;
     let items = await this.client.list(prefix, true, marker, signal);
     for (let pass = 0; pass < 8; pass++) {
       let fetched = false;
@@ -43,7 +52,7 @@ export class B2WitnessStore extends VersionedWitnessStore {
           throw new LedgerIntegrityError("Invalid Witness B version");
         }
         const token = JSON.stringify([key, versionId]);
-        let body = this.#cache.get(token);
+        let body = this.#cache.get(token) ?? pending.get(token);
         if (body === undefined) {
           fetched = true;
           const res = await this.client.request("GET", key, { query: { versionId }, signal });
@@ -51,7 +60,7 @@ export class B2WitnessStore extends VersionedWitnessStore {
             throw new StorageResponseError("Missing or hidden Witness B version");
           }
           body = res.body;
-          this.#cache.set(token, body);
+          pending.set(token, body);
         }
         return { seq, id: versionId, body };
       });
