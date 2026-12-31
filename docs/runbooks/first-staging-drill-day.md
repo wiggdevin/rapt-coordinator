@@ -4,7 +4,7 @@ For the first runs of the "Staging drills" workflow. The full rules are in
 [Staging drills](../ops/STAGING-DRILLS.md). For a red step, use
 [A failed staging drill](failed-staging-drill.md).
 
-Checked on 2026-12-31 against `main` `2e1e823`, PR 7 `8b8dbad` and PR 13
+Checked on 2026-12-31 against `main` `2e1e823`, PR 7 `d7afeb1` and PR 13
 `d381f21`. The red output below comes from running the simulated suites locally.
 No live suite was run and nothing was dispatched.
 
@@ -68,7 +68,7 @@ A green gate is an `all` run on `main` with every line true:
   the others.
 - [ ] `passed` is 2 for `live`. For `chaos` and `load` it is the sum of
   `expected_passed` in [drill-manifest.json](../ops/drill-manifest.json):
-  319 and 7 on `main` today, 339 and 11 once PR 7 merges.
+  319 and 7 on `main` today, 352 and 11 once PR 7 merges.
 - [ ] All ten `drill-NN-*.json` files have `unresolved_guarantees: 0`.
 - [ ] `load-metrics.json` is within
   [load-thresholds.json](../ops/load-thresholds.json).
@@ -92,8 +92,8 @@ These 14 are the guarantee tests that PR 7 lists as failing.
 | File | Failed test numbers | Also prints |
 | --- | --- | --- |
 | `drill-01-vercel-settlement` | 8, 9, 57 | `unresolved_guarantees must be numeric zero` |
-| `drill-02-wal-takeover-crash` | 23, 26, 30, 31, 33 | the same |
-| `drill-04-ops-offline-litmus` | 12, 21, 26, 27 | the same |
+| `drill-02-wal-takeover-crash` | 28, 31, 35, 36, 38 | the same |
+| `drill-04-ops-offline-litmus` | 13, 22, 27, 28 | the same |
 | `load/findings` | 5, 6 | |
 
 A suite with failed tests also prints `test step did not succeed`,
