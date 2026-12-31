@@ -11,8 +11,6 @@
  * Recovery never activates the primary without an independently verified, sequenced, WITNESSED
  * COMMIT, and the shell and lease invariant is asserted after every recovery step, before any
  * operator intervention. Operator repair is counted separately in the evidence.
- *
- * Guarantees `src/` does not yet meet are registered with `unresolved(...)`.
  */
 import { StorageUnavailableError } from "../../../src/ledger/errors.js";
 import { ReconcileBusyError } from "../../../src/ledger/errors.js";
@@ -53,7 +51,6 @@ import {
   resolvePlay,
   seededRandom,
   stateDigest,
-  unresolved,
   decisionRecord,
 } from "../support/index.js";
 import { keepCapabilities, peekHeldLease } from "../support/stores.js";
@@ -952,27 +949,11 @@ export function defineDrill02(stores: StoreFactory): void {
       return world;
     }
 
-    unresolved({
-      guarantee:
-        "an emergency rollback completes while the primary is unavailable",
-      today: "not met yet",
-      holds: async () => {
-        const world = await primaryUnavailable();
-        await takeover(world, { primaryDbRecovered: false });
-        expect(world.vercel.productionDeploymentId).toBe("dpl-A");
-        expect(await readLease(world)).toBeNull();
-      },
-      observed: async () => {
-        const world = await primaryUnavailable();
-        const result = await settle(takeover(world, { primaryDbRecovered: false }));
-        expect(result.ok).toBe(false);
-        const error = (result as { error: Error }).error;
-        expect(error.name).toBe("PrimaryHookError");
-        expect(error.message).toBe("Failed to mark restriction pending");
-        expect(await readLease(world)).toMatchObject({ lease_generation: 2, intent: { action: "PROMOTE" } });
-        expect(world.vercel.mutationCalls().map((c) => c.method)).toEqual(["promote"]);
-        expect(world.vercel.productionDeploymentId).toBe("dpl-B");
-      },
+    it("guarantee: an emergency rollback completes while the primary is unavailable", async () => {
+      const world = await primaryUnavailable();
+      await takeover(world, { primaryDbRecovered: false });
+      expect(world.vercel.productionDeploymentId).toBe("dpl-A");
+      expect(await readLease(world)).toBeNull();
     });
   });
 
@@ -1056,23 +1037,11 @@ export function defineDrill02(stores: StoreFactory): void {
       return world;
     }
 
-    unresolved({
-      guarantee:
-        "an emergency rollback completes after the takeover credential is replaced",
-      today: "not met yet",
-      holds: async () => {
-        const world = await credentialReplaced();
-        await takeover(world, freshCredential(world));
-        expect(world.vercel.productionDeploymentId).toBe("dpl-A");
-        expect(await readLease(world)).toBeNull();
-      },
-      observed: async () => {
-        const world = await credentialReplaced();
-        const retry = await settle(takeover(world, freshCredential(world)));
-        expectFrozen(retry);
-        expect(world.vercel.productionDeploymentId).toBe("dpl-B");
-        expect((await readLease(world))!.intent.action).toBe("ROLLBACK");
-      },
+    it("guarantee: an emergency rollback completes after the takeover credential is replaced", async () => {
+      const world = await credentialReplaced();
+      await takeover(world, freshCredential(world));
+      expect(world.vercel.productionDeploymentId).toBe("dpl-A");
+      expect(await readLease(world)).toBeNull();
     });
   });
 
@@ -1410,26 +1379,13 @@ export function defineDrill02(stores: StoreFactory): void {
     }
 
     // Interrupted forward publication. Its guarantee is named below.
-    unresolved({
-      guarantee:
-        "an interrupted publication is resolved without an operator, and an uncertain one stays frozen with the lease held",
-      today: "not met yet",
-      holds: async () => {
-        const { dispatch, cases } = await forwardSweep();
-        expect(dispatch.aboutToSend, "a durable step between taking the lease and the call").toBeGreaterThan(
-          dispatch.leaseWrite,
-        );
-        expect(unexpectedWedges(cases)).toEqual([]);
-        expectUncertainHandled(cases);
-      },
-      observed: async () => {
-        const { dispatch, cases } = await forwardSweep();
-        expect(dispatch.aboutToSend).toBe(dispatch.leaseWrite);
-        expect(unexpectedWedges(cases)).toEqual([]);
-        expect(describeWedges(cases)).toEqual([
-          `SimulatedCrash k=${dispatch.aboutToSend} after: frozen_publication`,
-        ]);
-      },
+    it("guarantee: an interrupted publication is resolved without an operator, and an uncertain one stays frozen with the lease held", async () => {
+      const { dispatch, cases } = await forwardSweep();
+      expect(dispatch.aboutToSend, "a durable step between taking the lease and the call").toBeGreaterThan(
+        dispatch.leaseWrite,
+      );
+      expect(unexpectedWedges(cases)).toEqual([]);
+      expectUncertainHandled(cases);
     });
 
     // The takeover side of the same rule. A second takeover confirms what the provider holds: it
