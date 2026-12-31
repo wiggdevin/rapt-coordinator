@@ -1,25 +1,40 @@
 {
   "name": "@rapt/coordinator",
-  "version": "0.1.0",
-  "description": "Rapt AR Cards — Two-phase WAL (Log A + Witness B), atomic decision mutex, serialized Vercel staged promotion coordinator, and PrintFulfillmentAdapter (Prodigi v5)",
+  "version": "1.0.0",
+  "description": "Rapt AR Cards — Two-phase WAL (Log A + Witness B), atomic decision mutex, serialized Vercel staged promotion coordinator, and PrintFulfillmentAdapter (Prodigi v4.0)",
   "type": "module",
   "license": "MIT",
   "exports": {
     ".": "./dist/index.js",
-    "./contract": "./dist/contract/jan-v1-contract.js"
+    "./contract": "./dist/contract/jan-v1-contract.js",
+    "./contract/provisional": "./dist/contract/provisional.js"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:live": "vitest run tests/storage/live/ --passWithNoTests",
+    "test:chaos": "vitest run tests/chaos/ --passWithNoTests",
+    "test:load": "vitest run tests/load/ --passWithNoTests"
   },
   "dependencies": {
+    "aws4fetch": "^1.0.20",
+    "pg-boss": "12.43.0",
+    "saxes": "^6.0.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
     "@types/node": "^22.10.5",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
     "typescript": "^5.7.3",
     "vitest": "^3.0.4"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.12"
   }
 }
