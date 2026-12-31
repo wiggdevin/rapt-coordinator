@@ -135,31 +135,55 @@ describe.skipIf(!url)("pg-boss print queue", { timeout: wait.timeout + 5000 }, (
     } };
     const first = await open(options);
     const second = await open(options);
-    const calls = { prodigi: [] as number[], cardly: [] as number[] };
+    const calls: { generation: number; at: number; held: boolean }[] = [];
+    const cardly: number[] = [];
     const active = { prodigi: 0, cardly: 0 };
     let peak = 0;
-    const attempts: number[] = [];
-    for (const vendor of ["prodigi", "cardly"] as const) {
-      for (const generation of [1, 2, 3]) await first.enqueue({ ...task, vendor, generation, orderId: vendor });
-    }
+    let rejectedAt: number | undefined;
+    // Force the previously intermittent order. Only generation 2 is initially eligible.
+    await first.enqueue({ ...task, generation: 2 });
     for (const q of [first, second]) {
       await q.work(async ({ vendor, generation }, _key, _signal, attempt) => {
         await attempt.beforeRequest();
-        calls[vendor].push(Date.now());
+        const at = performance.now();
         peak = Math.max(peak, ++active[vendor]);
-        await new Promise(resolve => setTimeout(resolve, 50));
-        active[vendor]--;
-        if (vendor === "prodigi" && generation === 1 && attempts.push(Date.now()) === 1)
-          throw new PrintHttpError(429, 4300);
+        try {
+          const [rate] = await query(`SELECT clock_timestamp() < blocked_until AS held
+            FROM ${schema}.vendor_rate WHERE vendor='prodigi'`);
+          if (vendor === "cardly") {
+            if (rate.held) cardly.push(at);
+            return;
+          }
+          calls.push({ generation, at, held: rate.held });
+          if (generation === 2) await first.enqueue(task);
+          if (generation === 1 && rejectedAt === undefined) {
+            await first.enqueue({ ...task, generation: 3 });
+            rejectedAt = performance.now();
+            throw new PrintHttpError(429, 4300);
+          }
+        } finally {
+          active[vendor]--;
+        }
       });
     }
+    // Requests already on their way cannot be recalled. The hold begins when the 429 is recorded.
+    await vi.waitFor(async () => expect((await first.stats()).retrying).toBe(1), wait);
+    await second.enqueue({ ...task, generation: 4 });
+    for (const generation of [1, 2, 3])
+      await second.enqueue({ ...task, vendor: "cardly", orderId: "cardly", generation });
     await vi.waitFor(async () => {
       expect(await first.stats()).toMatchObject({ active: 0, pending: 0, retrying: 0, dead: 0 });
     }, wait);
     expect(peak).toBe(1);
-    expect(calls.prodigi[1]! - calls.prodigi[0]!).toBeGreaterThanOrEqual(4250);
-    expect(attempts[1]! - attempts[0]!).toBeGreaterThanOrEqual(4250);
-    expect(calls.cardly[2]! - calls.cardly[0]!).toBeGreaterThanOrEqual(450);
+    expect(calls.slice(0, 2).map(c => c.generation)).toEqual([2, 1]);
+    const after = calls.slice(2);
+    expect(after.map(c => c.generation).sort()).toEqual([1, 3, 4]);
+    for (const call of after) {
+      expect(call.at - rejectedAt!).toBeGreaterThanOrEqual(4250);
+      expect(call.held).toBe(false);
+    }
+    expect(cardly).toHaveLength(3);
+    expect(cardly[2]! - cardly[0]!).toBeGreaterThanOrEqual(450);
   }, 35000);
 
   it("waits for running handlers during shutdown and refuses active cancellation", async () => {
@@ -201,8 +225,7 @@ describe.skipIf(!url)("pg-boss print queue", { timeout: wait.timeout + 5000 }, (
       expect(await q.stats()).toMatchObject({ pending: 0, active: 0, retrying: 0, dead: 0 });
     }, wait);
     expect(peak).toBe(1);
-    expect(new Set(seen.slice(0, 2))).toEqual(new Set(["print.cancel", "print.vendor-deletion"]));
-    expect(seen.slice(2)).toEqual(["print.submit", "print.reconcile"]);
+    expect(seen).toEqual([...types]);
     expect(await query(`select * from ${schema}.vendor_rate`)).toHaveLength(0);
     // PostgreSQL 16 cannot subtract an infinite timestamp from a finite one.
     const [column] = await query(`select column_default from information_schema.columns
@@ -221,7 +244,7 @@ describe.skipIf(!url)("pg-boss print queue", { timeout: wait.timeout + 5000 }, (
     freshSchema();
     const opts = { limits: { prodigi: { concurrency, requestsPerHour: 700 } } };
     const [first, second] = await Promise.all([open(opts), open(opts)]);
-    const ids = Array.from({ length: 40 }, (_, i) => String(i));
+    const ids = Array.from({ length: 10 * concurrency }, (_, i) => String(i));
     for (const orderId of ids) await first.enqueue({ ...task, orderId });
 
     const completed: string[] = [];
