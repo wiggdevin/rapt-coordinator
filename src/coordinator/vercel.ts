@@ -430,7 +430,9 @@ export class SerializedShellCoordinator {
       throw new PublicationRejectedError("Owner approval expired");
     }
 
+    const snapshot = await this.journal.snapshot();
     if ((await this.ledger.reconstruct()).epoch > approval.release_epoch) {
+      this.journal.vacancy(snapshot); // A held lease takes precedence over a stale approval.
       throw new PublicationRejectedError("Approval release epoch superseded");
     }
     const preCheck = await params.primary.validatePreconditions(approval);
@@ -455,8 +457,7 @@ export class SerializedShellCoordinator {
       started_at: this.now().toISOString(),
     };
 
-    const slot = this.journal.vacancy(await this.journal.snapshot());
-    let held = await this.journal.acquire(slot, {
+    let held = await this.journal.acquire(this.journal.vacancy(snapshot), {
       holderId: params.holderId, tokenId: tokenLabel(params.tokenId, params.token),
     }, intent, {
       kind: "publication", approval_hash: sha256Hex(canonicalJson({ approval, minShellVersion: params.minShellVersion })),
@@ -1019,29 +1020,43 @@ export class SerializedShellCoordinator {
     if (auth.lease_generation !== slot.generation + 1) {
       throw new PublicationRejectedError("Emergency authorization has a mismatched lease generation");
     }
-    await this.ledger.reconcilePendingDecisions(auth.expected_epoch);
-    const state = await this.ledger.reconstruct();
-    if (state.epoch !== auth.expected_epoch || state.logASeq !== state.witnessedSeq ||
-        state.orphanedDecisions.size || state.pendingLogACommits.size) {
-      throw new SettlementFreezeError("Emergency ledger baseline is not confirmed");
-    }
-    for (const minimum of [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)]) {
-      if (!validShellVersion(minimum) || compareSemver(auth.target_shell_version, minimum) < 0) {
-        throw new IncompatibleShellError(`Invalid or incompatible emergency minimum ${minimum}`);
+    const checkBaseline = async (state: ReconstructedLedgerState, allowPending: boolean) => {
+      if (state.epoch !== auth.expected_epoch || (!allowPending && state.logASeq !== state.witnessedSeq) ||
+          state.orphanedDecisions.size || state.pendingLogACommits.size) {
+        throw new SettlementFreezeError("Emergency ledger baseline is not confirmed");
       }
-    }
-    if (params.primaryDbRecovered) {
-      // A previous rollback can remove the primary pointer while its edition remains in Log A.
-      for (const { approval_id, release_epoch } of state.editions.values()) {
-        if (release_epoch >= state.epoch && approval_id && !await params.primary?.isPointerActivatedAndApprovalConsumed(approval_id)) {
-          throw new SettlementFreezeError("Primary activation unconfirmed");
+      for (const minimum of [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)]) {
+        if (!validShellVersion(minimum) || compareSemver(auth.target_shell_version, minimum) < 0) {
+          throw new IncompatibleShellError(`Invalid or incompatible emergency minimum ${minimum}`);
         }
       }
-    }
-    const info = await this.vercel.getSettlementInfo(this.projectId, params.token);
-    if (info.productionDeploymentId !== auth.source_deployment_id ||
-        (info.lastAliasRequest && !["succeeded", "failed", "skipped"].includes(info.lastAliasRequest.jobStatus ?? ""))) {
-      throw new SettlementFreezeError("Emergency baseline is not confirmed");
+      if (params.primaryDbRecovered) {
+        // A previous rollback can remove the primary pointer while its edition remains in Log A.
+        for (const { approval_id, release_epoch } of state.editions.values()) {
+          if (release_epoch >= state.epoch && approval_id && !await params.primary?.isPointerActivatedAndApprovalConsumed(approval_id)) {
+            throw new SettlementFreezeError("Primary activation unconfirmed");
+          }
+        }
+      }
+      const info = await this.vercel.getSettlementInfo(this.projectId, params.token);
+      if (info.productionDeploymentId !== auth.source_deployment_id ||
+          (info.lastAliasRequest && !["succeeded", "failed", "skipped"].includes(info.lastAliasRequest.jobStatus ?? ""))) {
+        throw new SettlementFreezeError("Emergency baseline is not confirmed");
+      }
+      return info;
+    };
+    const state = await this.ledger.reconstruct();
+    const pendingEpoch = slot.generation > 0 && state.epoch > 0 && state.logASeq > state.witnessedSeq;
+    let info = await checkBaseline(state, pendingEpoch);
+    if (pendingEpoch) {
+      // A retry can finish witnessing the prior epoch after verifying its authorization and baseline.
+      if (Date.parse(auth.expires_at) <= this.now().getTime()) {
+        throw new PublicationRejectedError("Emergency authorization expired");
+      }
+      await this.ledger.reconcilePendingDecisions(auth.expected_epoch);
+      const confirmed = await this.ledger.reconstruct();
+      if (confirmed.logASeq !== state.logASeq) throw new SettlementFreezeError("Emergency ledger baseline changed");
+      info = await checkBaseline(confirmed, false);
     }
     const hash = sha256Hex(canonicalJson(auth));
     const op = `emergency-${hash}`;

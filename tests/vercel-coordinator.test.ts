@@ -2025,6 +2025,23 @@ describe("standalone emergency rollback", () => {
       });
   }
 
+  it("confirms the same emergency baseline after witness reconciliation", async () => {
+    const f = emergency();
+    f.fake.failWrites = true;
+    await expect(f.run()).rejects.toThrow(/NOT confirmed/);
+    f.fake.failWrites = false;
+    Object.assign(f.params.authorization, { lease_generation: 2, expected_epoch: 1 });
+    const reconcile = vi.spyOn(f.ledger, "reconcilePendingDecisions");
+    f.verify.mockResolvedValueOnce(false);
+    await expect(f.run()).rejects.toBeInstanceOf(PublicationRejectedError);
+    expect(reconcile).not.toHaveBeenCalled();
+    reconcile.mockResolvedValueOnce({ drivenCommits: [], drivenAborts: [] });
+    await expect(f.run()).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(reconcile).toHaveBeenCalledWith(1);
+    expect(await f.coord.readLease()).toBeNull();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+
   type Fixture = ReturnType<typeof emergency>;
 
   async function retry(f: Fixture, loseReceipt: boolean) {
