@@ -32,7 +32,7 @@ These are exact fake-store counts at both 2,500 and 10,000 entries with one vers
 
 The retry cost is independent of the distance back to the entry. A first read of an uncached version adds a pinned GET and a confirming list. Cold counts include 32 recovery requests in this fixture. Actual recovery costs vary with checkpoint segments, suffix length, pending operations and pagination. Extra versions at the target key also require verification.
 
-The verified window advances only on recovery or confirmation of a newer restriction or COMMIT. If an instance only looks up or retries while another writer appends, it lists about two more pages per 1,000 new records since the window last moved, regardless of total ledger size. With suffix bodies cached, 0, 1,500 and 2,500 external appends cost 5, 7 and 9 calls for an older restriction retry or 3, 5 and 7 for a lookup. A new confirmed restriction on that instance resets the counts to 5 and 3. Reading uncached suffix bodies costs extra.
+The verified window advances only on recovery, a full audit or confirmation of a newer restriction or COMMIT. If an instance only looks up or retries while another writer appends, it lists about two more pages per 1,000 new records since the window last moved, regardless of total ledger size. With suffix bodies cached, 0, 1,500 and 2,500 external appends cost 5, 7 and 9 calls for an older restriction retry or 3, 5 and 7 for a lookup of an unknown operation ID. Looking up a committed grant costs 5, 7 and 9, plus one call to read its payload. A new confirmed restriction on that instance resets the counts to their first values. Reading uncached suffix bodies costs extra.
 
 ### Capacity and checkpoint cadence
 
@@ -42,12 +42,12 @@ Each segment holds up to 2 MiB before encoding and encryption. We measured encry
 
 | Workload | Stored bytes per entry | 100,000 entries | 500,000 entries | 1,000,000 entries (over limit) | Approximate 64-segment limit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 4 withdrawals : 1 intent ABORT, UUID identifiers | ≈326 | 32.5 MB | 163.7 MB | 326 MB | 730,000 entries |
-| `WITHDRAW_COPY` only, UUID operation and copy IDs | 355–358 | 35.5 MB | 179.2 MB | 358 MB | 666,000 entries |
-| `EDITION_POINTER_SET` with approval ID | 463–466 | 46.5 MB | 233.1 MB | 466 MB | 512,000 entries |
-| `CREDENTIAL_MAPPED` with copy ID | 383–386 | 38.5 MB | 193.1 MB | 386 MB | 618,000 entries |
+| 4 withdrawals : 1 intent ABORT, UUID identifiers | 325–327 | 32.5 MB | 163.7 MB | 328 MB | 728,000 entries |
+| `WITHDRAW_COPY` only, UUID operation and copy IDs | 355–358 | 35.5 MB | 179.2 MB | 358 MB | 665,000 entries |
+| `EDITION_POINTER_SET` with approval ID | 463–466 | 46.5 MB | 233.1 MB | 466 MB | 511,000 entries |
+| `CREDENTIAL_MAPPED` with copy ID | 383–386 | 38.5 MB | 193.1 MB | 386 MB | 617,000 entries |
 | `BATCH_MINTED` with edition ID and count | 340–344 | 34.2 MB | 171.8 MB | 344 MB | 694,000 entries |
-| `BATCH_MINTED` also carrying key ID and manifest hash | 424–427 | 42.6 MB | 213.6 MB | 427 MB | 559,000 entries |
+| `BATCH_MINTED` also carrying key ID and manifest hash | 424–427 | 42.6 MB | 213.6 MB | 427 MB | 558,000 entries |
 
 The publication pointer uses a 64-character bundle hash, shell version `1.0.0`, revision and epoch 1, and a unique edition and approval per grant. Credential mappings store a 64-character `credential_hash` and `copy_id`. Both batch examples store `batch_id`, `edition_id` and `count` of 500. The larger batch adds `kid` of `k1` and a 64-character `manifest_hash`. Its measured 424–427 bytes per entry replace the earlier generic grant estimate of 420–427.
 
@@ -64,7 +64,7 @@ The local fake started with 8,000 withdrawals and 2,000 intent ABORTs, all with 
 | GET responses including listings | 5.9 | 15.7 | 32.3 | 66.9 |
 | GET responses including listings plus PUT uploads | 9.1 | 18.9 | 35.7 | 70.4 |
 
-The following daily projections count only segment downloads for issuance at 60,000 entries with 2,000 new records per day in the same mix. Independent audits add their own downloads.
+The following daily projections count only segment downloads for issuance at 60,000 entries with 2,000 new records per day at 427 bytes per entry (the larger batch grant). Independent audits add their own downloads.
 
 | Records per checkpoint | Segment reads per day | Download per day |
 | ---: | ---: | ---: |
