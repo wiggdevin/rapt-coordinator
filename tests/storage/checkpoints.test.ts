@@ -1,4 +1,4 @@
-import { StorageResponseError } from "../../src/storage/index.js";
+import { ConditionalRequestConflictError, StorageResponseError } from "../../src/storage/index.js";
 import { StorageAuthError, StorageUnavailableError } from "../../src/ledger/errors.js";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { expect, it, vi } from "vitest";
@@ -720,4 +720,28 @@ it("rechecks the fence before each B2 write in a signed batch", async () => {
   });
   await expect(ledger.reconcilePendingDecisions(1)).rejects.toThrow(/fork/);
   expect(witnessB.commitHead).toHaveBeenCalledTimes(1);
+});
+
+it.each(["outage", "conflict"])("keeps local refusal and retries fence persistence after %s", async mode => {
+  const { ledger, fake, logA } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.recordRestriction({ ...restrict, op_id: "two" });
+  await ledger.writeBaselineCheckpoint(1, "base");
+  await ledger.reconstruct();
+  fake.addVersion(fake.versions.at(-1)!.key, "fork");
+  const put = logA.putIfAbsent.bind(logA);
+  let attempts = 0;
+  vi.spyOn(logA, "putIfAbsent").mockImplementation(async (key, body) => {
+    if (key === "audit/fence.json") {
+      attempts++;
+      if (mode === "outage") throw new StorageUnavailableError();
+      if (attempts === 1) throw new ConditionalRequestConflictError();
+    }
+    return put(key, body);
+  });
+  await expect(ledger.audit()).rejects.toThrow();
+  await expect.soft(ledger.proposeGrant(grant)).rejects.toThrow();
+  expect(attempts).toBeGreaterThan(1);
+  expect(fake.r2.has("run/audit/fence.json")).toBe(mode === "conflict");
+  expect((await ledger.recordRestriction({ ...restrict, op_id: "safe" })).witnessed).toBe(false);
 });
