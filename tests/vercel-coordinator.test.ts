@@ -101,6 +101,34 @@ class FakeVercelApiClient implements VercelApiClient {
   }
 }
 
+describe("compareSemver", () => {
+  it("rejects invalid core components before comparing digit lengths", () => {
+    expect(() => compareSemver("unknown", "2.0.0")).toThrow(IncompatibleShellError);
+    expect(() => compareSemver("01.0.0", "2.0.0")).toThrow(IncompatibleShellError);
+  });
+
+  it.each([
+    ["1.0.0-rc-1", "1.0.0-rc-2"],
+    ["1.0.0-rc-1", "1.0.0"],
+    ["1.0.0+build.1", "1.0.1"],
+    ["1.0.0-rc.1+build.7", "1.0.0-rc.2"],
+    ["1.0.0-Z", "1.0.0-a"],
+    ["1.0.0-9007199254740992", "1.0.0-9007199254740993"],
+    ["1.0.9007199254740992", "1.0.9007199254740993"],
+  ])("orders %s before %s", (earlier, later) => {
+    expect(compareSemver(earlier, later)).toBeLessThan(0);
+    expect(compareSemver(later, earlier)).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ["1.0.0+build.1", "1.0.0+build.2"],
+    ["1.0.0+build-1", "1.0.0"],
+    ["1.0.0-rc-1.2+build.3", "1.0.0-rc-1.2"],
+  ])("ignores build metadata in %s and %s", (a, b) => {
+    expect(compareSemver(a, b)).toBe(0);
+  });
+});
+
 describe.each([
   { name: "memory", stores: () => ({ logA: new InMemoryObjectStore(), witnessB: new InMemoryWitnessStore() }) },
   { name: "R2 + B2", stores: () => fakeStores() },

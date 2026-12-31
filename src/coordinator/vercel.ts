@@ -120,14 +120,28 @@ export class HttpVercelApiClient implements VercelApiClient {
   }
 }
 
-/** Semver 2.0 comparator supporting numeric prerelease identifiers (rc.2 < rc.10 < release). */
+function precedenceParts(version: string) {
+  const [value = ""] = version.split("+", 1);
+  const dash = value.indexOf("-");
+  const core = dash < 0 ? value : value.slice(0, dash);
+  if (!/^(0|[1-9]\d*)(\.(0|[1-9]\d*))*$/.test(core)) {
+    throw new IncompatibleShellError("Invalid numeric shell version core");
+  }
+  return { core: core.split("."), pre: dash < 0 ? "" : value.slice(dash + 1) };
+}
+
+// SemVer numeric identifiers have no leading zeroes and can exceed Number.MAX_SAFE_INTEGER.
+function compareDigits(a: string, b: string): number {
+  if (a.length !== b.length) return a.length - b.length;
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
+/** SemVer 2.0 precedence, treating omitted core components as zero. */
 export function compareSemver(a: string, b: string): number {
-  const [aCore = "", aPre = ""] = a.split("-", 2);
-  const [bCore = "", bPre = ""] = b.split("-", 2);
-  const pa = aCore.split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const pb = bCore.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const { core: pa, pre: aPre } = precedenceParts(a);
+  const { core: pb, pre: bPre } = precedenceParts(b);
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    const diff = compareDigits(pa[i] ?? "0", pb[i] ?? "0");
     if (diff !== 0) return diff;
   }
   if (!aPre && !bPre) return 0;
@@ -143,13 +157,12 @@ export function compareSemver(a: string, b: string): number {
     const aNum = /^\d+$/.test(ai);
     const bNum = /^\d+$/.test(bi);
     if (aNum && bNum) {
-      const diff = Number(ai) - Number(bi);
+      const diff = compareDigits(ai, bi);
       if (diff !== 0) return diff;
     } else if (aNum !== bNum) {
       return aNum ? -1 : 1;
-    } else {
-      const cmp = ai.localeCompare(bi);
-      if (cmp !== 0) return cmp;
+    } else if (ai !== bi) {
+      return ai < bi ? -1 : 1;
     }
   }
   return 0;
