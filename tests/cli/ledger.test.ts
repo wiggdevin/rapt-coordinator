@@ -20,7 +20,7 @@ describe("a healthy ledger", () => {
     const w = await healthy();
     const before = w.writes();
     const report = await w.run(command);
-    expect(report).toMatchObject({ status: "ok", exit_code: 0, command, environment: "staging" });
+    expect(report).toMatchObject({ status: "ok", exit_code: 0, command, environment: "local" });
     expect(report.findings.total).toBe(0);
     expect(report.unknowns.total).toBe(0);
     expect(w.writes()).toBe(before);

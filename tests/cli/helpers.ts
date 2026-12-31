@@ -1,6 +1,6 @@
 /** Ledgers on the in-memory fake S3, built with the real stores and writer. */
 import { createStoresFromEnv } from "../../src/config/index.js";
-import { inspect, type CommandName, type Options, type Stores } from "../../src/cli/index.js";
+import { inspect, type CommandName, type Env, type Options, type Stores } from "../../src/cli/index.js";
 import { entryKey } from "../../src/ledger/protocol.js";
 import { canonicalJson, sha256Hex, TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { fakeStores, runtime } from "../storage/fakes.js";
@@ -34,7 +34,7 @@ export function world(prefix = "") {
       set(entryKey(seq), JSON.stringify({ ...entry, entry_hash: rehash ? sha256Hex(canonicalJson(entry)) : entry_hash }));
     },
     run(command: CommandName, options: Options = {}, stores: Partial<Stores> = {}) {
-      return inspect(command, { ...open(), now: () => NOW, sleep: runtime.sleep, ...stores }, options, "staging");
+      return inspect(command, { ...open(), now: () => NOW, sleep: runtime.sleep, ...stores }, options, "local");
     },
     /** Keys of the witness records, newest first. */
     witnessKey: (seq: number) => `witness/${String(seq).padStart(20, "0")}.json`,
@@ -43,6 +43,53 @@ export function world(prefix = "") {
 }
 
 export type World = ReturnType<typeof world>;
+
+/** The workflow's environment for the fake stores: the CLI's own credential names, no payload key. */
+export function workflow(w: World, change: Env = {}): Env {
+  const {
+    R2_ACCESS_KEY_ID: _a, R2_SECRET_ACCESS_KEY: _b, WITNESS_B_ACCESS_KEY_ID: _c, WITNESS_B_SECRET_ACCESS_KEY: _d,
+    WAL_AES_GCM_KEY_HEX: _key, ...targets
+  } = w.env;
+  const first = w.fake.r2.get(targets.RAPT_STORE_PREFIX + entryKey(1));
+  return {
+    ...targets,
+    ...(!targets.RAPT_STORE_PREFIX && { RAPT_OPS_PREFIX_IS_ROOT: "true" }),
+    RAPT_OPS_R2_ACCESS_KEY_ID: "log-key-id-marker",
+    RAPT_OPS_R2_SECRET_ACCESS_KEY: "log-secret-marker",
+    RAPT_OPS_WITNESS_B_ACCESS_KEY_ID: "witness-key-id-marker",
+    RAPT_OPS_WITNESS_B_SECRET_ACCESS_KEY: "witness-secret-marker",
+    RAPT_OPS_LEDGER_ANCHOR: first && `1:${(JSON.parse(first.body) as { entry_hash: string }).entry_hash}`,
+    GITHUB_ACTIONS: "true",
+    GITHUB_EVENT_NAME: "workflow_dispatch",
+    ...change,
+  };
+}
+
+/** A local S3-compatible server in front of the fake stores, and the settings that reach it. */
+export function localServer(w: World) {
+  const env: Env = {
+    RAPT_ENVIRONMENT: "local", RAPT_OPS_LOCAL_ENDPOINT: "http://127.0.0.1:59321",
+    RAPT_OPS_LOCAL_LOG_BUCKET: "log-local", RAPT_OPS_LOCAL_WITNESS_BUCKET: "history-local",
+    RAPT_OPS_LOCAL_LOG_ACCESS_KEY_ID: "local-log-id", RAPT_OPS_LOCAL_LOG_SECRET_ACCESS_KEY: "local-log-secret",
+    RAPT_OPS_LOCAL_WITNESS_ACCESS_KEY_ID: "local-witness-id",
+    RAPT_OPS_LOCAL_WITNESS_SECRET_ACCESS_KEY: "local-witness-secret",
+    RAPT_OPS_LOCAL_PREFIX: w.env.RAPT_STORE_PREFIX,
+    RAPT_OPS_LOCAL_WAL_KEY_HEX: w.env.WAL_AES_GCM_KEY_HEX,
+  };
+  const seen: string[] = [];
+  // One server holds both buckets. The fake tells the stores apart by host.
+  const fetch = async (request: Request) => {
+    const url = new URL(request.url);
+    seen.push(`${request.method} ${url.origin}`);
+    const [, bucket, ...key] = url.pathname.split("/");
+    const witness = bucket === "history-local";
+    const target = new URL(witness ? "https://witness.invalid" : "https://log.invalid");
+    target.pathname = [witness ? "history-staging" : "log-staging", ...key].join("/");
+    target.search = url.search;
+    return w.fake.fetch(new Request(target, { method: request.method, headers: request.headers }));
+  };
+  return { env, fetch, seen };
+}
 
 export const pointer = (n: number, ids: { op?: string; edition?: string; approval?: string } = {}) => ({
   epoch: 1,

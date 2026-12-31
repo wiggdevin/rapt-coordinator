@@ -37,26 +37,34 @@ export function guardTransport(runtime: StorageRuntime = {}, plainHttp = false) 
   return { runtime: guarded, refused: () => refused };
 }
 
-export function readOnlyObjects(store: ConditionalObjectStore): ConditionalObjectStore {
-  return {
-    ...(store.listObjects && { listObjects: store.listObjects.bind(store) }),
-    get: store.get.bind(store),
-    list: store.list.bind(store),
-    putIfAbsent: async () => refuse(),
-    putIfMatch: async () => refuse(),
-    deleteIfMatch: async () => refuse(),
+/** A write call is counted before it throws: some callers catch what a write throws. */
+function refusing(attempted: () => void) {
+  return async (): Promise<never> => {
+    attempted();
+    refuse();
   };
 }
 
-export function readOnlyWitness(store: WitnessStore): WitnessStore {
+// Only the reads a command needs. Without the optional listing and cache methods
+// a replay reads everything and imports no cached copy.
+
+export function readOnlyObjects(store: ConditionalObjectStore, attempted = () => {}): ConditionalObjectStore {
+  const write = refusing(attempted);
   return {
-    // These three only fill or empty an in-memory cache.
-    ...(store.exportVersions && { exportVersions: store.exportVersions.bind(store) }),
-    ...(store.resetVersions && { resetVersions: store.resetVersions.bind(store) }),
-    ...(store.primeVersions && { primeVersions: store.primeVersions.bind(store) }),
+    get: store.get.bind(store),
+    list: store.list.bind(store),
+    putIfAbsent: write,
+    putIfMatch: write,
+    deleteIfMatch: write,
+  };
+}
+
+export function readOnlyWitness(store: WitnessStore, attempted = () => {}): WitnessStore {
+  const write = refusing(attempted);
+  return {
     ...(store.getHistory && { getHistory: store.getHistory.bind(store) }),
     getHead: store.getHead.bind(store),
-    commitHead: async () => refuse(),
-    commitBatch: async () => refuse(),
+    commitHead: write,
+    commitBatch: write,
   };
 }

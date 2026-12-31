@@ -1,13 +1,14 @@
 /** `lease show` and `freeze explain`. */
-import type { LogAEntry } from "../contract/jan-v1-contract.js";
+import type { DecisionValue, LogAEntry } from "../contract/jan-v1-contract.js";
 import { VERCEL_STALE_JOB_MS } from "../coordinator/vercel.js";
 import { entryKey } from "../ledger/protocol.js";
 import { record } from "./classify.js";
 import { checkExpect, replay, type Context, type Options } from "./ledger.js";
-import { deploymentId, readLocks, reportLocks } from "./locks.js";
+import { readLocks, reportLocks, type ShellLock } from "./locks.js";
 import { Reads } from "./reads.js";
 import type { Collector } from "./report.js";
-import { bySequence, isDecision, readDecision, walkLedger, type Walk } from "./walk.js";
+import { timestamp } from "./safe.js";
+import { isDecision, notReplayed, readDecision, steady, walkLedger, type Walk } from "./walk.js";
 
 export async function leaseShow(ctx: Context, _options: Options, out: Collector) {
   const locks = await readLocks(ctx.logA, out);
@@ -22,13 +23,18 @@ export async function leaseShow(ctx: Context, _options: Options, out: Collector)
 const NOT_DAMAGE = new Set(["unwitnessed", "orphaned_decision"]);
 
 const SAYS = {
-  ledger_fail_closed: "Go to witness-fork-or-gap.md. Do not reconcile, take over or release.",
-  unclear: "The lease or its operation's decision changed during the run. Run again.",
+  ledger_fail_closed: "Go to witness-fork-or-gap.md. Do not reconcile, take over, roll back or release.",
+  unclear: "The lease or a decision changed during the run, or the records disagree. " +
+    "Do not roll back or release. Run again, then escalate.",
+  commit_pending_witness: "A COMMIT is waiting to be sequenced or witnessed. Do not roll back or release the lease. " +
+    "Go to stuck-shell-lease.md.",
+  commit_requires_primary_confirmation: "The COMMIT is witnessed. Do not roll back or release the lease until the " +
+    "primary pointer and the approval are confirmed. Go to stuck-shell-lease.md.",
   malformed_lease: "Do not edit the lease. Escalate.",
   no_lease: "No shell lease is held.",
   wait: "The publisher may still be working. Run again.",
-  committed: "A COMMIT is recorded. Go to stuck-shell-lease.md. Do not run a takeover only to free the lease.",
-  check_console: "Find the alias request below in the Vercel console, then take the matching row.",
+  check_console: "No COMMIT is recorded for this operation. Find the alias request in the Vercel console, " +
+    "then take the matching row.",
 } as const;
 
 type Verdict = keyof typeof SAYS;
@@ -36,13 +42,15 @@ type Verdict = keyof typeof SAYS;
 const CONSOLE_ROWS = {
   PROMOTE: [
     "Matching promote still pending: wait and run again.",
-    "Matching promote succeeded: emergency-rollback.md.",
+    "Matching promote succeeded: check that production points to the intended deployment, " +
+      "then emergency-rollback.md.",
     "Matching promote failed or was skipped, production unchanged: stuck-shell-lease.md, manual release.",
     "No matching request: stuck-shell-lease.md. No code clears this.",
   ],
   ROLLBACK: [
     "Matching rollback still pending: wait and run again.",
-    "Matching rollback succeeded: stuck-shell-lease.md, manual release. Do not run the takeover again.",
+    "Matching rollback succeeded: check that production points to the intended deployment, then " +
+      "stuck-shell-lease.md, manual release. Do not run the takeover again.",
     "Matching rollback failed or was skipped: emergency-rollback.md.",
     "No matching request: stuck-shell-lease.md. No code clears this.",
   ],
@@ -52,38 +60,77 @@ const CONSOLE_ROWS = {
 // its PROMOTE lease if that fails. A takeover cannot settle such a lease.
 const REVERSION_ROWS = [
   "Rollback still pending: wait and run again.",
-  "Rollback succeeded: stuck-shell-lease.md, manual release. Do not run a takeover.",
+  "Rollback succeeded: check that production points to the previous deployment, then stuck-shell-lease.md, " +
+    "manual release. Do not run a takeover.",
   "Rollback failed or was skipped: freeze. Revert the primary pointers, then the shell, by hand. " +
     "Then stuck-shell-lease.md, manual release.",
   "No such rollback: take the matching promote row.",
 ];
 
-function operation(walk: Walk, entries: LogAEntry[], opId: string) {
-  const own = entries.filter((entry) => entry.op_id === opId);
-  const sequenced = own.find(isDecision);
-  const object = walk.decisions.get(opId)?.record;
+/** What one operation's records say about its decision. Nothing is set aside because of its time. */
+async function decisionGate(ctx: Context, out: Collector, walk: Walk | undefined, opId: string) {
+  // Read again after the walk: a decision can be sealed while it runs.
+  const fresh = await readDecision(new Reads(ctx.logA, out), opId);
+  const own = [...(walk?.entries.values() ?? [])].filter((entry) => entry.op_id === opId)
+    .sort((a, b) => a.seq - b.seq);
+  const sequenced: LogAEntry[] = own.filter(isDecision);
+  const object = fresh?.found ? fresh.decision : undefined;
+  const walked = walk?.decisions.get(opId);
+  const commit = sequenced.find((entry) => entry.kind === "COMMIT");
+  const values = [
+    object?.record.decision, walked?.record.decision, ...sequenced.map((entry) => entry.kind as DecisionValue),
+  ].filter((value): value is DecisionValue => value !== undefined);
   return {
-    // The object says when the decision was made. Its entry can be appended later.
-    made: object ? { kind: object.decision, at: object.decided_at }
-      : sequenced && { kind: sequenced.kind, at: sequenced.ts },
-    shown: {
-      proposal_seq: own.find((entry) => entry.kind === "PROPOSE")?.seq ?? null,
-      decision: sequenced?.kind ?? object?.decision ?? null,
-      decision_seq: sequenced?.seq ?? null,
-    },
+    proposal_seq: own.find((entry) => entry.kind === "PROPOSE")?.seq ?? null,
+    decision: (commit ?? sequenced[0])?.kind ?? null,
+    decision_seq: (commit ?? sequenced[0])?.seq ?? null,
+    decision_object: object?.record.decision ?? null,
+    commit_recorded: values.includes("COMMIT"),
+    commit_witnessed: commit !== undefined && walk?.witnessed(commit.seq) === true,
+    // An object that does not parse, two sequenced decisions, or records that disagree.
+    conflict: (fresh?.found === true && !object) || sequenced.length > 1 || new Set(values).size > 1,
+    // Sealed, or replaced, since the walk listed the decisions.
+    changed: fresh !== undefined && walk?.complete === true && object?.hash !== walked?.hash,
+    /** True when every place a COMMIT could be was read. */
+    checked: fresh !== undefined && walk !== undefined && walk.complete && walk.witness !== null,
+    made: object?.record.decided_at ?? sequenced[0]?.ts,
   };
+}
+
+type Gate = Awaited<ReturnType<typeof decisionGate>>;
+
+/** Null when nothing about the decision could be established. */
+function shown({ proposal_seq, decision, decision_seq, decision_object, commit_recorded, checked }: Gate) {
+  if (!checked && !commit_recorded) return null;
+  return { proposal_seq, decision, decision_seq, decision_object, commit_recorded, checked };
+}
+
+/** The request the operator must find in the console. Deployment IDs stay in the lease. */
+function describeRequest(shell: Extract<ShellLock, { state: "held" }>, aborted: boolean, out: Collector) {
+  const { intent } = shell.lease;
+  const since = timestamp(intent.started_at);
+  const type = intent.action === "PROMOTE" ? "promote" : "rollback";
+  out.data.look_for = { type, made_after: since, previous_request_exists: Boolean(intent.prev_last_alias_request) };
+  if (aborted) {
+    out.data.look_first = { type: "rollback", made_after: since };
+    out.say("An ABORT is recorded, so the publisher may have sent its own rollback. Look for that first.");
+    out.say(`look first for: a rollback from the target back to the previous deployment, made after ${since}`);
+  }
+  out.say(`look for: a ${type} from the previous to the target deployment, made after ${since}`);
+  out.say("Compare the deployment IDs with the lease privately. This output never carries them.");
+  if (intent.prev_last_alias_request) out.say("The lease records an earlier alias request. A match is a newer one.");
 }
 
 export async function freezeExplain(ctx: Context, options: Options, out: Collector) {
   // Stays unless a replay passes, also when the walk stops early.
-  out.unchecked.add("payload contents and baselines (use --replay)");
+  out.unchecked.add(notReplayed(ctx));
   out.unchecked.add("whether the holder process is alive, and whether its token is revoked");
   out.unchecked.add("whether the primary database activated the pointer");
   out.unchecked.add("what Vercel did");
   const before = await readLocks(ctx.logA, out);
   let walk: Walk | undefined;
   try {
-    walk = await walkLedger(ctx, out);
+    walk = await steady(ctx, out, (attempt) => walkLedger(ctx, attempt));
     if (options.replay) await replay(ctx, out);
   } catch (error) {
     record(out, error);
@@ -92,89 +139,92 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
     ? await checkExpect(ctx, options.expect, walk?.witness?.length ?? null, out) : false;
   const damaged = out.findings.some((finding) => !NOT_DAMAGE.has(finding.code));
 
-  // Read the lease again: it, or its decision, may have moved during the walk.
+  // Read the lease again: it, or a decision, may have moved during the walk.
   const after = await readLocks(ctx.logA, out);
   const shell = after.shell.state === "unread" ? before.shell : after.shell;
   const reconcile = after.reconcile.state === "unread" ? before.reconcile : after.reconcile;
-  // A read that failed also shows here, but it is unknown and gives no verdict first.
-  let changed = before.shell.body !== after.shell.body;
-  if (walk && shell.state === "held") {
+
+  // The operation the lease names and, for a takeover, the one it took over.
+  const gates: Gate[] = [];
+  if (shell.state === "held") {
     const { op_id } = shell.lease.intent;
-    const fresh = await readDecision(new Reads(ctx.logA, out), op_id);
-    if (fresh?.found && fresh.decision?.hash !== walk.decisions.get(op_id)?.hash) changed = true;
+    const ids = [op_id, ...(op_id.startsWith("rb-op-") ? [op_id.replace(/^(rb-op-)+/, "")] : [])];
+    for (const id of ids) gates.push(await decisionGate(ctx, out, walk, id));
   }
   reportLocks({ shell, reconcile }, ctx.now(), out);
 
-  let committed = false;
-  let aborted = false;
-  if (walk && shell.state === "held" && !walk.complete) {
-    out.data.operation = null;
-    out.data.ledger_epoch = null;
-    out.say("operation: not checked, not every entry could be used");
-  } else if (walk && shell.state === "held") {
-    const { intent } = shell.lease;
-    const entries = bySequence(walk.entries);
-    const own = operation(walk, entries, intent.op_id);
-    // A decision older than the intent belongs to an earlier use of the same ID.
-    const current = own.made !== undefined && Date.parse(own.made.at) >= Date.parse(intent.started_at);
-    const publishing = intent.action === "PROMOTE" && current;
-    committed = publishing && own.made?.kind === "COMMIT";
-    aborted = publishing && own.made?.kind === "ABORT";
-    const reused = own.made?.kind === "COMMIT" && !current;
-    const ledgerEpoch = entries.reduce((max, entry) => Math.max(max, entry.epoch), 0);
-    out.data.operation = { ...own.shown, reused_id: reused };
-    out.data.ledger_epoch = ledgerEpoch;
-    if (intent.op_id.startsWith("rb-op-")) {
-      out.data.original_operation = operation(walk, entries, intent.op_id.replace(/^(rb-op-)+/, "")).shown;
+  // A read that failed is unknown, which is not a change.
+  const leaseChanged = before.shell.state !== "unread" && after.shell.state !== "unread" &&
+    before.shell.body !== after.shell.body;
+  const changed = leaseChanged || walk?.changed === true || gates.some((gate) => gate.changed);
+  let conflict = gates.some((gate) => gate.conflict);
+  const committed = gates.some((gate) => gate.commit_recorded);
+  const checked = gates.length > 0 && gates.every((gate) => gate.checked);
+  // A COMMIT of any operation that is still on its way is reconciled before anything is rolled back.
+  const commits = !walk ? 0 : walk.orphans.filter(({ record: { decision } }) => decision === "COMMIT").length +
+    walk.unwitnessed.filter(({ kind }) => kind === "COMMIT").length;
+  const onItsWay = shell.state === "held" && commits > 0;
+
+  if (shell.state === "held") {
+    const [own, original] = gates as [Gate, Gate | undefined];
+    // A decision older than the lease means the operation ID was used before. It is not set aside.
+    if (own.made !== undefined && Date.parse(own.made) < Date.parse(shell.lease.intent.started_at)) {
+      conflict = true;
+      out.say("A decision of this operation is older than the lease, so its ID may have been used before. Escalate.");
     }
-    if (reused) {
-      out.say("The operation ID was reused, so its old COMMIT does not count.");
-      out.say("A takeover looks a COMMIT up by operation ID alone and would still count it.");
-    }
-  }
-  if (shell.state === "held" && (!out.data.replay || !matched)) {
-    out.unchecked.add("before any write, run again with --replay and --expect");
-    out.say("Before any write, run again with --replay and --expect.");
+    out.data.operation = shown(own);
+    if (original) out.data.original_operation = shown(original);
+    out.data.ledger_epoch = walk?.complete
+      ? [...walk.entries.values()].reduce((max, entry) => Math.max(max, entry.epoch), 0) : null;
+    if (!checked) out.say("decisions: not checked, not everything could be read");
   }
 
   let verdict: Verdict | null;
   if (damaged) verdict = "ledger_fail_closed";
-  else if (out.unknowns.length) verdict = null;
-  else if (changed) verdict = "unclear";
+  else if (changed || conflict) verdict = "unclear";
+  else if (onItsWay) verdict = "commit_pending_witness";
+  else if (committed) {
+    const open = gates.filter((gate) => gate.commit_recorded && !gate.commit_witnessed);
+    // "Pending" is only said when everywhere the entry and its witness could be was read.
+    verdict = !open.length ? "commit_requires_primary_confirmation"
+      : open.every((gate) => gate.checked) ? "commit_pending_witness" : null;
+  } else if (out.unknowns.length) verdict = null;
   else if (shell.state === "malformed") verdict = "malformed_lease";
   else if (shell.state !== "held") verdict = "no_lease";
   else if (ctx.now().getTime() - Date.parse(shell.lease.acquired_at) < VERCEL_STALE_JOB_MS) verdict = "wait";
-  else verdict = committed ? "committed" : "check_console";
+  // The recovery rows need every place a COMMIT could be to have been read.
+  else verdict = checked ? "check_console" : null;
 
   out.data.verdict = verdict;
-  if (verdict === "unclear") out.unknown("lease_changed");
+  if (verdict === "unclear") out.unknown("records_changed_or_disagree");
   out.say(verdict ? `verdict ${verdict}: ${SAYS[verdict]}` : "no verdict: not everything could be read");
+  if (committed && !verdict?.startsWith("commit_")) {
+    out.say("A COMMIT is recorded for this operation. Do not roll back or release the lease.");
+  }
+  if (shell.state === "held") {
+    out.say("This tool cannot see whether the primary database activated the pointer, or what Vercel did.");
+  }
 
   if (verdict === "check_console" && shell.state === "held") {
     const { intent } = shell.lease;
-    const newerThan = intent.prev_last_alias_request?.requestedAt ?? 0;
-    const lookFor = {
-      type: intent.action === "PROMOTE" ? "promote" : "rollback",
-      from: deploymentId(intent.prev_deployment_id),
-      to: deploymentId(intent.target_deployment_id),
-      newer_than_ms: newerThan,
-    };
-    const newer = newerThan ? `, newer than ${new Date(newerThan).toISOString()}` : "";
+    const aborted = intent.action === "PROMOTE" &&
+      (gates[0]!.decision === "ABORT" || gates[0]!.decision_object === "ABORT");
+    describeRequest(shell, aborted, out);
     const next = [...CONSOLE_ROWS[intent.action]];
     if (intent.action === "PROMOTE" && intent.expected_epoch < Number(out.data.ledger_epoch)) {
       next.push("The lease's epoch is below the ledger's: if the promote succeeded, roll back by hand " +
         "and use the manual release, not a takeover.");
     }
-    out.data.look_for = lookFor;
-    if (aborted) {
-      out.data.look_first = { type: "rollback", from: lookFor.to, to: lookFor.from, newer_than_ms: newerThan };
-      next.unshift(...REVERSION_ROWS);
-      out.say("An ABORT is recorded, so the publisher may have sent its own rollback. Look for that first.");
-      out.say(`look first for: rollback from ${lookFor.to} to ${lookFor.from}${newer}`);
-    }
+    if (aborted) next.unshift(...REVERSION_ROWS);
     out.data.next = next;
-    out.say(`look for: ${lookFor.type} from ${lookFor.from} to ${lookFor.to}${newer}`);
     for (const row of next) out.say(row);
+  }
+
+  if (shell.state === "held" && (!out.data.replay || !matched)) {
+    const how = ctx.replayAvailable ? "run again with --replay and --expect"
+      : "run again with --expect. Replay is off here, so payloads and baselines stay unchecked";
+    out.unchecked.add(`before any write, ${how}`);
+    out.say(`Before any write, ${how}.`);
   }
   if (reconcile.state === "malformed" || reconcile.state === "held") {
     out.say(`See "The reconcile lock" in stuck-shell-lease.md.`);
@@ -183,6 +233,7 @@ export async function freezeExplain(ctx: Context, options: Options, out: Collect
     out.data.waiting = {
       orphaned_decisions: walk.complete ? walk.orphans.length : null,
       unwitnessed: walk.unwitnessedKnown ? walk.unwitnessed.length : null,
+      commits,
     };
     out.say('Before reconciling, see "Before you reconcile" in witness-fork-or-gap.md.');
   }

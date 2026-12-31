@@ -1,0 +1,191 @@
+/** The read budget, changes seen during a run, and what a partial or unverified read may claim. */
+import { describe, expect, it } from "vitest";
+import { LIMITS, run, type Limits, type Report } from "../../src/cli/index.js";
+import { entryKey } from "../../src/ledger/protocol.js";
+import { StorageUnavailableError, type ConditionalObjectStore, type WitnessStore } from "../../src/ledger/wal.js";
+import { runtime } from "../storage/fakes.js";
+import {
+  codes, healthy, lease, pointer, SHELL, unknownCodes, workflow, world, type World,
+} from "./helpers.js";
+
+const COMMANDS = [
+  "ledger head", "ledger verify", "ledger proposals", "ledger pending", "ledger checkpoint", "lease show",
+  "freeze explain",
+];
+
+/** Runs a command against the fake stores, counting requests and how many were in flight at once. */
+async function measured(w: World, line: string, limits?: Partial<Limits>, now = runtime.now) {
+  let requests = 0;
+  let active = 0;
+  let most = 0;
+  const report = await run(line.split(" "), workflow(w), {
+    ...runtime,
+    now,
+    fetch: async (request) => {
+      requests++;
+      most = Math.max(most, ++active);
+      try {
+        await new Promise((resolve) => setImmediate(resolve));
+        return await w.fake.fetch(request);
+      } finally {
+        active--;
+      }
+    },
+  }, limits && { ...LIMITS, ...limits });
+  return { report, requests, most };
+}
+
+/** Claims that need the whole ledger. A run that stopped early must make none of them. */
+function claimsNothing(report: Report, label: string) {
+  expect(report.status, label).not.toBe("ok");
+  expect(["check_console", "no_lease", "wait"], label).not.toContain(report.data.verdict);
+}
+
+describe("the read budget", () => {
+  it.each(COMMANDS)("is never ok when %s runs out of requests", async (command) => {
+    const w = await healthy();
+    const full = await measured(w, command);
+    expect(full.report.status).toBe("ok");
+    for (let limit = 0; limit < full.requests; limit++) {
+      const { report, requests } = await measured(w, command, { requests: limit });
+      expect(requests, `${command} at ${limit}`).toBeLessThanOrEqual(limit);
+      expect(unknownCodes(report), `${command} at ${limit}`).toContain("read_budget_requests");
+      claimsNothing(report, `${command} at ${limit}`);
+    }
+  });
+
+  it("keeps what was already found", async () => {
+    const w = await healthy();
+    w.fake.r2.delete(entryKey(3));
+    const full = await measured(w, "ledger verify");
+    const { report } = await measured(w, "ledger verify", { requests: full.requests - 1 });
+    expect(codes(report)).toContain("log_truncated");
+    expect(unknownCodes(report)).toContain("read_budget_requests");
+    expect(report.exit_code).toBe(1);
+  });
+
+  it("stops at its page limit", async () => {
+    const w = await healthy();
+    const { report } = await measured(w, "ledger verify", { pages: 1 });
+    expect(unknownCodes(report)).toContain("read_budget_pages");
+    claimsNothing(report, "pages");
+  });
+
+  it("stops at its byte limit", async () => {
+    const w = await healthy();
+    const { report } = await measured(w, "ledger verify", { bytes: 300 });
+    expect(unknownCodes(report)).toContain("read_budget_bytes");
+    claimsNothing(report, "bytes");
+  });
+
+  it("stops at its time limit", async () => {
+    const w = await healthy();
+    let time = runtime.now().getTime();
+    const { report } = await measured(w, "ledger verify", { milliseconds: 2_500 }, () => new Date(time += 1_000));
+    expect(unknownCodes(report)).toContain("read_budget_time");
+    claimsNothing(report, "time");
+  });
+
+  it("counts every attempt at a read that keeps failing", async () => {
+    const w = await healthy();
+    let attempts = 0;
+    const report = await run(["lease", "show"], workflow(w), {
+      ...runtime, fetch: async () => (attempts++, new Response("busy", { status: 503 })),
+    }, { ...LIMITS, requests: 4 });
+    expect(attempts).toBe(4);
+    expect(unknownCodes(report)).toEqual(expect.arrayContaining(["storage_unavailable", "read_budget_requests"]));
+  });
+
+  it("covers a large ledger with the published limits", async () => {
+    const w = world();
+    w.fake.pageSize = 1000;
+    for (let i = 1; i <= 300; i++) {
+      await w.ledger.recordRestriction({
+        epoch: 1, op_id: `withdraw-${i}`, op_type: "WITHDRAW_COPY", payload: { copy_id: `copy-${i}` },
+      });
+    }
+    w.set(SHELL, lease());
+    const { report, requests, most } = await measured(w, "freeze explain");
+    expect(report.unknowns.rows).toEqual([]);
+    expect(report.data.verdict).toBe("check_console");
+    expect(requests).toBeLessThan(LIMITS.requests / 100);
+    expect(most).toBeGreaterThan(1);
+    expect(most).toBeLessThanOrEqual(LIMITS.concurrent);
+    const narrow = await measured(w, "ledger verify", { concurrent: 2 });
+    expect(narrow.most).toBe(2);
+    expect(narrow.report.status).toBe("ok");
+  });
+});
+
+/** A witness that shows one record more or less each time it is read. */
+function flickering(w: World): WitnessStore {
+  const { witnessB } = w.open();
+  let reads = 0;
+  return {
+    getHead: () => witnessB.getHead(),
+    commitHead: (head) => witnessB.commitHead(head),
+    getHistory: async () => (await witnessB.getHistory()).slice(0, 1 + (reads++ % 2)),
+  };
+}
+
+describe("records that keep changing during a run", () => {
+  it.each(["ledger head", "ledger verify", "ledger proposals", "ledger pending", "ledger checkpoint"] as const)(
+    "make %s unknown after a second try", async (command) => {
+      const w = await healthy();
+      const report = await w.run(command, {}, { witnessB: flickering(w) });
+      expect(unknownCodes(report)).toContain("changed_during_check");
+      expect(report.status).not.toBe("ok");
+    });
+
+  it("give freeze explain no all-clear", async () => {
+    const w = await healthy();
+    w.set(SHELL, lease());
+    const report = await w.run("freeze explain", {}, { witnessB: flickering(w) });
+    expect(report.data.verdict).toBe("unclear");
+    expect(report.data.next).toBeUndefined();
+  });
+});
+
+describe("what is valid", () => {
+  it("is an open proposal and an ABORT that names only an intent", async () => {
+    const w = await healthy();
+    await w.ledger.proposeGrant(pointer(2));
+    await w.ledger.abortGrant({ epoch: 1, op_id: "publish-3", ref_intent_id: "intent-3" });
+    expect(await w.run("ledger verify")).toMatchObject({ status: "ok" });
+    expect(await w.run("ledger verify", { replay: true })).toMatchObject({ status: "ok" });
+    expect(await w.run("ledger pending")).toMatchObject({ status: "ok" });
+    const open = await w.run("ledger proposals");
+    expect(open).toMatchObject({ status: "ok", data: { open_proposals: { total: 1 } } });
+  });
+});
+
+describe("what was not verified", () => {
+  it("is never the saved head record", async () => {
+    const w = await healthy();
+    const { logA } = w.open();
+    const unreadable: ConditionalObjectStore = {
+      get: async (key) => {
+        if (key === entryKey(3)) throw new StorageUnavailableError("S3 unavailable");
+        return logA.get(key);
+      },
+      list: (prefix) => logA.list(prefix),
+      putIfAbsent: (key, body) => logA.putIfAbsent(key, body),
+      putIfMatch: (key, body, etag) => logA.putIfMatch(key, body, etag),
+      deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
+    };
+    expect((await w.run("ledger head", {}, { logA: unreadable })).data.record).toBeNull();
+    w.rewrite(3, { ts: "2025-12-31T00:00:00.000Z" });
+    const changed = await w.run("ledger head");
+    expect(codes(changed)).toContain("witness_mismatch");
+    expect(changed.data.record).toBeNull();
+  });
+
+  it("includes what a checkpoint covers and what its bundle holds", async () => {
+    const w = await healthy();
+    await w.ledger.writeBaselineCheckpoint(1, "baseline-1");
+    const report = await w.run("ledger checkpoint");
+    expect(report.status).toBe("ok");
+    expect(report.unchecked).toContain("what each baseline covers, and what the cache bundles contain");
+    expect(report.data.latest_baseline).not.toHaveProperty("checkpoint_seq");
+  });
+});

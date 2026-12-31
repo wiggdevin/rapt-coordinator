@@ -1,7 +1,7 @@
 /**
  * The output of the operator CLI. It is treated as public: it goes to the logs
- * of a public repository. Nothing read from a store is copied into it unless it
- * is a number, a timestamp, a schema enum, a hash or a Vercel deployment ID.
+ * of a public repository. It is built from fixed words, safe integers, booleans,
+ * timestamps in one form and verified ledger digests. See safe.ts.
  */
 export type Status = "ok" | "finding" | "unknown" | "usage";
 
@@ -68,6 +68,15 @@ export class Collector {
 
   say(line: string) {
     this.lines.push(line);
+  }
+
+  /** Takes over what one attempt at a check collected. */
+  merge(other: Collector) {
+    this.findings.push(...other.findings);
+    this.unknowns.push(...other.unknowns);
+    for (const line of other.unchecked) this.unchecked.add(line);
+    Object.assign(this.data, other.data);
+    this.lines.push(...other.lines);
   }
 
   report(command: string | null, environment: string | null, forced?: Status): Report {

@@ -1,22 +1,27 @@
 /**
- * The read-only operator CLI, as a library. `inspect` runs a command against
- * stores the caller supplies; `run` takes its target from the environment.
+ * The read-only operator CLI, as a library. `run` takes its target from the
+ * environment and is the way to reach a store. `inspect` takes stores the caller
+ * has built, such as the in-memory fakes.
  */
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { AesGcmPayloadCipher, type PayloadCipher } from "../ledger/cipher.js";
+import { entryKey } from "../ledger/protocol.js";
 import type { ConditionalObjectStore, WitnessStore } from "../ledger/wal.js";
 import type { StorageRuntime } from "../storage/index.js";
-import { record } from "./classify.js";
+import type { Limits, Spent } from "./budget.js";
+import { isEncodingError, record } from "./classify.js";
 import { freezeExplain, leaseShow } from "./lease.js";
 import { checkpoint, head, pending, proposals, verify, type Context, type Options } from "./ledger.js";
 import { readOnlyObjects, readOnlyWitness } from "./readonly.js";
 import { Collector, type Report } from "./report.js";
-import { environmentName, readTarget, UsageError, type Env } from "./settings.js";
+import { environmentName, parseAnchor, readTarget, UsageError, type Anchor, type Env } from "./settings.js";
+import { judgeEntry } from "./walk.js";
 
-export type { Options, Report, Env, StorageRuntime };
+export type { Options, Report, Env, StorageRuntime, Limits, Anchor };
 export type { Issue, Rows, Status } from "./report.js";
+export { LIMITS } from "./budget.js";
 
 type OptionName = keyof Options;
 
@@ -38,6 +43,7 @@ export const USAGE = [
   "rapt-ops ledger proposals | pending | checkpoint",
   "rapt-ops lease show",
   "rapt-ops freeze explain [--replay] [--expect SEQ:HASH]",
+  "--replay runs only against a local store.",
 ];
 
 export interface Stores {
@@ -50,28 +56,75 @@ export interface Stores {
   sleep?: (ms: number) => Promise<void>;
   /** How many requests other than GET were refused under these stores. */
   refused?: () => number;
+  /** Which part of the read budget ran out, if any. */
+  exhausted?: () => Spent | null;
+  /** A head recorded earlier that the log must still hold. Null: one is required and none is configured. */
+  anchor?: Anchor | null;
+}
+
+/**
+ * A wrong bucket or prefix can hold another, healthy ledger. A head recorded
+ * earlier tells them apart. False when this is shown to be another one.
+ */
+async function checkTarget(context: Context, anchor: Anchor | null, out: Collector) {
+  if (!anchor) {
+    out.unknown("target_unverified");
+    out.say("No RAPT_OPS_LEDGER_ANCHOR is set, so nothing shows this is the ledger you mean.");
+    return true;
+  }
+  let body: string | null;
+  try {
+    const stored = await context.logA.get(entryKey(anchor.seq));
+    body = stored?.body ?? null;
+  } catch (error) {
+    if (!isEncodingError(error)) {
+      record(out, error);
+      out.unknown("target_unverified");
+      return true;
+    }
+    body = null;
+  }
+  const entry = body === null ? undefined : judgeEntry({ body }, anchor.seq, new Collector());
+  if (entry?.entry_hash === anchor.hash) return true;
+  out.finding("target_anchor_mismatch");
+  out.say("The log does not hold the recorded head. It may be another ledger, or it may have been rewritten.");
+  out.say("Nothing else was read. Check the target settings, then witness-fork-or-gap.md.");
+  out.unchecked.add("everything else");
+  return false;
 }
 
 export async function inspect(
   name: CommandName, stores: Stores, options: Options = {}, environment: string | null = null,
 ): Promise<Report> {
   const out = new Collector();
+  const live = environment === "staging" || environment === "production";
+  if (live && options.replay) {
+    out.say("--replay runs only against a local store: live replay is off");
+    return out.report(name, environment, "usage");
+  }
+  let writes = 0;
+  const attempted = () => void writes++;
   // Commands only ever see views that refuse to write.
   const context: Context = {
-    logA: readOnlyObjects(stores.logA),
-    witnessB: readOnlyWitness(stores.witnessB),
+    logA: readOnlyObjects(stores.logA, attempted),
+    witnessB: readOnlyWitness(stores.witnessB, attempted),
     cipher: stores.cipher ?? new AesGcmPayloadCipher(randomBytes(32), "staging"),
     now: stores.now ?? (() => new Date()),
     sleep: stores.sleep ?? ((ms) => delay(ms)),
+    replayAvailable: !live,
   };
   try {
-    await COMMANDS[name].execute(context, options, out);
+    if (stores.anchor === undefined || await checkTarget(context, stores.anchor, out)) {
+      await COMMANDS[name].execute(context, options, out);
+    }
   } catch (error) {
     record(out, error);
     out.unchecked.add("the command stopped early: what comes after the failure was not checked");
   }
-  // A request other than GET was attempted. That is a bug: the run is not ok.
-  if (stores.refused?.()) out.unknown("write_refused");
+  // A write was attempted. That is a bug: the run is not ok, even if the refusal was caught on the way.
+  if (writes || stores.refused?.()) out.unknown("write_refused");
+  const spent = stores.exhausted?.();
+  if (spent) out.unknown(`read_budget_${spent}`);
   return out.report(name, environment);
 }
 
@@ -109,20 +162,21 @@ function parse(argv: string[]) {
     throw new UsageError("--from is after --to");
   }
   if (expect !== undefined) {
-    const match = /^([1-9]\d{0,14}):([a-f0-9]{64})$/.exec(expect);
-    if (!match) throw new UsageError("--expect takes SEQ:HASH, as `ledger head` prints it");
-    options.expect = { seq: Number(match[1]), hash: match[2]! };
+    const anchor = parseAnchor(expect);
+    if (!anchor) throw new UsageError("--expect takes SEQ:HASH, as `ledger head` prints it");
+    options.expect = anchor;
   }
   if (replay) options.replay = true;
   return { command, options };
 }
 
 /** Runs one command against the target named by `env`. Never throws. */
-export async function run(argv: string[], env: Env, runtime?: StorageRuntime): Promise<Report> {
+export async function run(argv: string[], env: Env, runtime?: StorageRuntime, limits?: Limits): Promise<Report> {
   const environment = environmentName(env);
   try {
     const { command, options } = parse(argv);
-    const target = readTarget(env, { replay: options.replay === true }, runtime);
+    // Fresh stores for every run: nothing read before is reused.
+    const target = readTarget(env, { replay: options.replay === true }, runtime, limits);
     return await inspect(command, { ...target, now: runtime?.now, sleep: runtime?.sleep }, options, environment);
   } catch (error) {
     const out = new Collector();

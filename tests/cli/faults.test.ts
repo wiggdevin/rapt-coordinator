@@ -14,7 +14,7 @@ import {
 } from "../../src/ledger/wal.js";
 import { runtime } from "../storage/fakes.js";
 import {
-  codes, healthy, lease, minutesAgo, NOW, pointer, RECONCILE, SHELL, unknownCodes, world, type World,
+  codes, healthy, lease, localServer, minutesAgo, NOW, pointer, RECONCILE, SHELL, unknownCodes, world, type World,
 } from "./helpers.js";
 
 /** Log A with one method call replaced or preceded by a hook. */
@@ -379,26 +379,28 @@ describe("a publication that rolled itself back", () => {
     const report = await w.run("freeze explain", {}, { now: () => new Date(NOW.getTime() + 600_000) });
     expect(report.data).toMatchObject({
       verdict: "check_console", operation: { decision: "ABORT" },
-      look_first: { type: "rollback", from: "dpl_new", to: "dpl_old" },
-      look_for: { type: "promote", from: "dpl_old", to: "dpl_new" },
+      look_first: { type: "rollback" },
+      look_for: { type: "promote", previous_request_exists: false },
     });
     expect((report.data.next as string[])[2]).toContain("Rollback failed or was skipped: freeze.");
-    expect(report.summary.join("\n")).toContain("look first for: rollback from dpl_new to dpl_old");
+    expect(report.summary.join("\n")).toContain("look first for: a rollback from the target back");
+    expect(JSON.stringify(report)).not.toContain("dpl_");
   });
 
-  it("is not assumed from an ABORT older than the intent", async () => {
+  it("is not assumed from an ABORT older than the intent, which is escalated", async () => {
     const w = await healthy();
     await w.ledger.proposeGrant(pointer(2));
     await w.ledger.abortGrant({ epoch: 1, op_id: "publish-2", ref_seq: 4 });
     w.set(SHELL, lease({}, { op_id: "publish-2", started_at: minutesAgo(-1) }));
     const report = await w.run("freeze explain");
-    expect(report.data).toMatchObject({ verdict: "check_console" });
+    expect(report.data).toMatchObject({ verdict: "unclear" });
     expect(report.data.look_first).toBeUndefined();
+    expect(report.data.next).toBeUndefined();
   });
 });
 
 describe("a decision's age", () => {
-  it("is when it was made, not when its entry was appended", async () => {
+  it("is when it was made, not when its entry was appended, and never sets a COMMIT aside", async () => {
     const w = await healthy();
     await w.ledger.proposeGrant(pointer(2));
     const { logA, witnessB, cipher } = w.open();
@@ -408,8 +410,9 @@ describe("a decision's age", () => {
     w.set(SHELL, lease({}, { op_id: "publish-2" }));
     const report = await w.run("freeze explain");
     expect(report.data).toMatchObject({
-      verdict: "check_console", operation: { decision: "COMMIT", decision_seq: 5, reused_id: true },
+      verdict: "unclear", operation: { decision: "COMMIT", decision_seq: 5, commit_recorded: true },
     });
+    expect(report.summary.join("\n")).toContain("A COMMIT is recorded for this operation. Do not roll back");
   });
 });
 
@@ -429,33 +432,19 @@ describe("what a message may carry", () => {
 describe("local mode", () => {
   it("reads historical payload keys as the runtime does", async () => {
     const w = await healthy();
+    const local = localServer(w);
     const env: Env = {
-      RAPT_ENVIRONMENT: "local", RAPT_OPS_LOCAL_ENDPOINT: "http://127.0.0.1:9000",
-      R2_BUCKET_WAL: "log-local", WITNESS_B_BUCKET: "history-local",
-      RAPT_OPS_R2_ACCESS_KEY_ID: "a", RAPT_OPS_R2_SECRET_ACCESS_KEY: "b",
-      RAPT_OPS_WITNESS_B_ACCESS_KEY_ID: "c", RAPT_OPS_WITNESS_B_SECRET_ACCESS_KEY: "d",
-      WAL_AES_GCM_KEY_HEX: sha256Hex("new key"), WAL_AES_GCM_KEY_ID: "new",
-      WAL_AES_GCM_HISTORICAL_KEYS_JSON: JSON.stringify({ default: w.env.WAL_AES_GCM_KEY_HEX }),
+      ...local.env, RAPT_OPS_LOCAL_WAL_KEY_HEX: sha256Hex("new key"), RAPT_OPS_LOCAL_WAL_KEY_ID: "new",
+      RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON: JSON.stringify({ default: w.env.WAL_AES_GCM_KEY_HEX }),
     };
-    // One local server holds both buckets. The fake tells the stores apart by host.
-    const fetch = async (request: Request) => {
-      const url = new URL(request.url);
-      const [, bucket, ...key] = url.pathname.split("/");
-      const witness = bucket === "history-local";
-      const target = new URL(witness ? "https://witness.invalid" : "https://log.invalid");
-      target.pathname = [witness ? "history-staging" : "log-staging", ...key].join("/");
-      target.search = url.search;
-      return w.fake.fetch(new Request(target, { method: request.method, headers: request.headers }));
-    };
-    const ok = await run(["ledger", "verify", "--replay"], env, { ...runtime, fetch });
-    expect(ok).toMatchObject({ status: "ok", environment: "local" });
-    const without = await run(["ledger", "verify", "--replay"], { ...env, WAL_AES_GCM_HISTORICAL_KEYS_JSON: "" },
-      { ...runtime, fetch });
-    expect(unknownCodes(without)).toContain("replay_payload_decryption_failed");
-    const bad = await run(["ledger", "verify", "--replay"], { ...env, WAL_AES_GCM_HISTORICAL_KEYS_JSON: "[" },
-      { ...runtime, fetch });
+    const replay = (change: Env) =>
+      run(["ledger", "verify", "--replay"], { ...env, ...change }, { ...runtime, fetch: local.fetch });
+    expect(await replay({})).toMatchObject({ status: "ok", environment: "local" });
+    expect(unknownCodes(await replay({ RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON: "" })))
+      .toContain("replay_payload_decryption_failed");
+    const bad = await replay({ RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON: "[" });
     expect(bad).toMatchObject({ exit_code: 64 });
-    expect(bad.summary).toContain("Invalid WAL_AES_GCM_HISTORICAL_KEYS_JSON");
+    expect(bad.summary).toContain("Invalid RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON");
   });
 });
 
@@ -492,9 +481,20 @@ describe("lost or unread entries", () => {
     expect((await w.run("ledger checkpoint")).data).toMatchObject({ latest_baseline: null, baselines: null });
   });
 
-  it("leave the lease's operation unchecked", async () => {
+  it("leave the lease's operation unchecked, with the COMMIT still blocking", async () => {
     const w = await healthy();
     w.set(SHELL, lease({}, { op_id: "publish-1" }));
+    const logA = hooked(w, { get: unavailable(entryKey(2)) });
+    const report = await w.run("freeze explain", {}, { logA });
+    expect(report.data).toMatchObject({
+      verdict: null, ledger_epoch: null, operation: { decision_object: "COMMIT", commit_recorded: true, checked: false },
+    });
+    expect(report.summary.join("\n")).toContain("Do not roll back or release the lease.");
+  });
+
+  it("show nothing about an operation that could not be looked up", async () => {
+    const w = await healthy();
+    w.set(SHELL, lease());
     const logA = hooked(w, { get: unavailable(entryKey(2)) });
     const report = await w.run("freeze explain", {}, { logA });
     expect(report.data).toMatchObject({ verdict: null, operation: null, ledger_epoch: null });
@@ -582,7 +582,7 @@ describe("how far behind the witness is", () => {
       },
     };
     const report = await w.run("freeze explain", {}, { witnessB: failing });
-    expect(report.data.waiting).toEqual({ orphaned_decisions: 1, unwitnessed: null });
+    expect(report.data.waiting).toEqual({ orphaned_decisions: 1, unwitnessed: null, commits: 0 });
   });
 });
 

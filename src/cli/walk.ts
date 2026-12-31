@@ -12,7 +12,7 @@ import { checkEpoch, checkIds, entryKey, GENESIS_HASH, RestrictPayloadSchemas } 
 import { canonicalJson, decisionKey, sha256Hex, type ConditionalObjectStore, type WitnessStore } from "../ledger/wal.js";
 import { isEncodingError, record } from "./classify.js";
 import { Reads, type ReadObject } from "./reads.js";
-import type { Collector } from "./report.js";
+import { Collector } from "./report.js";
 
 /** A write is a decision, then the log, then the witness. This is long enough for one to finish. */
 export const SETTLE_MS = 5000;
@@ -21,6 +21,36 @@ export interface LedgerStores {
   logA: ConditionalObjectStore;
   witnessB: WitnessStore;
   sleep: (ms: number) => Promise<void>;
+  /** False against a live store, where payloads are never decrypted. */
+  replayAvailable: boolean;
+}
+
+export function notReplayed(stores: LedgerStores) {
+  return `payload contents and baselines (${stores.replayAvailable ? "use --replay" : "replay is off here"})`;
+}
+
+/**
+ * A write can land during a run, and two listings are not one snapshot. When the
+ * second look differs from the first, checks once more. If it still moves, the
+ * result is not to be relied on.
+ */
+export async function steady<T extends { changed: boolean }>(
+  stores: LedgerStores, out: Collector, check: (attempt: Collector) => Promise<T>,
+): Promise<T> {
+  let attempt = new Collector();
+  try {
+    let result = await check(attempt);
+    if (result.changed) {
+      await stores.sleep(SETTLE_MS);
+      attempt = new Collector();
+      result = await check(attempt);
+      if (result.changed) attempt.unknown("changed_during_check");
+    }
+    return result;
+  } finally {
+    // Also when the check stops early: what it found stands.
+    out.merge(attempt);
+  }
 }
 
 export interface Decision {
@@ -48,6 +78,8 @@ export interface Walk {
   complete: boolean;
   /** False when `unwitnessed` is not the whole story: entries are missing from it, or the witness was not read. */
   unwitnessedKnown: boolean;
+  /** True when a second look differed from the first. */
+  changed: boolean;
   /** Whether the witness holds this sequence. Null when that could not be read. */
   witnessed(seq: number): boolean | null;
 }
@@ -91,12 +123,18 @@ export async function readWitness(witnessB: WitnessStore, out: Collector): Promi
   }
 }
 
+/** The schema accepts integers too large to be read back exactly. They are refused: they are printed. */
+function checkIntegers(...values: Array<number | undefined>) {
+  if (values.some((value) => value !== undefined && !Number.isSafeInteger(value))) throw new Error();
+}
+
 /** Reports why an entry is not usable and returns undefined for it. */
 export function judgeEntry({ body }: ReadObject, seq: number, out: Collector) {
   let entry: LogAEntry;
   try {
     if (body === null) throw new Error();
     entry = LogAEntrySchema.parse(JSON.parse(body));
+    checkIntegers(entry.seq, entry.epoch, entry.ref_seq);
     checkIds(entry);
     checkEpoch(entry);
     if (entry.kind === "RESTRICT") {
@@ -133,6 +171,7 @@ function parseDecision({ body }: ReadObject): Decision | undefined {
   try {
     if (body === null) return undefined;
     const parsed = DecisionMutexSchema.parse(JSON.parse(body));
+    checkIntegers(parsed.ref_seq);
     checkIds(parsed);
     if ((parsed.decision === "COMMIT" && !parsed.ref_seq) || Boolean(parsed.ref_seq) === Boolean(parsed.ref_intent_id)) {
       return undefined;
@@ -225,6 +264,7 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
     if (head && !matchesWitness(entry, head)) out.finding("witness_mismatch", entry.seq);
   }
 
+  let changed = false;
   const unwitnessed: LogAEntry[] = [];
   // Undefined: not needed. Null: the witness could not be read a second time.
   let later: WitnessHead[] | null | undefined;
@@ -233,6 +273,7 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
     await sleep(SETTLE_MS);
     later = await readWitness(witnessB, out);
     if (later) {
+      changed = later.length !== witness.length;
       for (const entry of checked) {
         if (entry.seq <= witness.length) continue;
         const head = later[entry.seq - 1];
@@ -311,6 +352,7 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
       // Its entry may be about to be appended. Give the writer time and list again.
       await sleep(SETTLE_MS);
       const again = await listLog(logA);
+      if (again.length > length) changed = true;
       for (const seq of again.sequences.filter((s) => s > length)) {
         const entry = await readEntry(reads, seq, out);
         if (entry && isDecision(entry)) candidates = candidates.filter((c) => c.record.op_id !== entry.op_id);
@@ -337,7 +379,7 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
   if (!length && !witness?.length) out.unknown("no_ledger");
   if (!full && low > high) out.unknown("empty_range");
 
-  out.unchecked.add("payload contents and baselines (use --replay)");
+  out.unchecked.add(notReplayed(stores));
   out.unchecked.add("who wrote each entry");
   if (!full) {
     out.unchecked.add("duplicate operations and orphaned decisions (range run)");
@@ -351,6 +393,7 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
   return {
     entries, length, witness, decisions, orphans, unwitnessed,
     complete,
+    changed,
     unwitnessedKnown: complete && witness !== null && later !== null,
     witnessed(seq) {
       if (!witness) return null;

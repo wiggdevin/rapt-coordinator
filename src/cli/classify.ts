@@ -1,6 +1,7 @@
 import {
   PayloadDecryptionError, RecoveryFailClosedError, StorageAuthError, StorageSizeError, StorageUnavailableError,
 } from "../ledger/errors.js";
+import { ReadBudgetError } from "./budget.js";
 import type { Collector } from "./report.js";
 
 export interface Classified {
@@ -51,13 +52,14 @@ export function classify(error: unknown): Classified {
   if (error instanceof StorageUnavailableError) return { damage: false, code: "storage_unavailable" };
   if (error instanceof PayloadDecryptionError) return { damage: false, code: "payload_decryption_failed" };
   if (error instanceof StorageSizeError) return { damage: false, code: "storage_object_too_large" };
+  if (error instanceof ReadBudgetError) return { damage: false, code: "read_budget" };
   if (!(error instanceof RecoveryFailClosedError)) return { damage: false, code: "internal_error" };
   if (error.message === "S3 response exceeds size limit") return { damage: false, code: "storage_object_too_large" };
   const found = DAMAGE.find(([pattern]) => pattern.test(error.message));
   if (!found) return { damage: false, code: "unreadable" };
   // The mutex message ends with the operation ID, so no number in it is a sequence.
   const seq = found[1] === "decision_mismatch" ? undefined : /seq (\d+)$/.exec(error.message)?.[1];
-  return { damage: true, code: found[1], ...(seq !== undefined && { seq: Number(seq) }) };
+  return { damage: true, code: found[1], ...(Number.isSafeInteger(Number(seq)) && { seq: Number(seq) }) };
 }
 
 /** `at` is the sequence being read, used when the error does not name one. */
