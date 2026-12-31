@@ -59,6 +59,7 @@ export interface Transport {
 export interface PrintRequest {
   signal?: AbortSignal;
   beforeRequest?: () => Promise<void>;
+  dispatch?<T>(start: () => Promise<T>): Promise<T>;
   generation?: number;
   beforeSubmit?: () => Promise<boolean>;
 }
@@ -92,6 +93,12 @@ export async function requestJson(config: Transport, url: string, headers: Recor
   context?.signal?.throwIfAborted();
   await context?.beforeRequest?.();
   if (create && context?.beforeSubmit && !await context.beforeSubmit()) throw new SubmissionRefused();
+  const start = () => sendJson(config, url, headers, body, context, create);
+  return context?.dispatch ? context.dispatch(start) : start();
+}
+
+async function sendJson(config: Transport, url: string, headers: Record<string, string>,
+  body: object | undefined, context: PrintRequest | undefined, create: boolean) {
   context?.signal?.throwIfAborted();
   const timeout = AbortSignal.timeout(config.timeoutMs ?? (create ? 95000 : 20000));
   // Once sent, let a mutation finish so we can still journal its vendor ID.

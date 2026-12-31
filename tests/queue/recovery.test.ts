@@ -563,6 +563,40 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await vi.waitFor(() => expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: true }), wait);
   });
 
+  it.each([1, 2])("stops a create when a 429 commits during submission check %i", async pauseAt => {
+    await open({ limits: { prodigi: { concurrency: 2, requestsPerHour: 360000 } } });
+    const { work, store, fetchImpl } = setup(false);
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const next = { ...task, generation: 2 };
+    let checks = 0;
+    vi.spyOn(store, "canSubmit").mockImplementation(async t => {
+      if (t.generation === 2 && ++checks === pauseAt) {
+        checking.resolve();
+        await release.promise;
+      }
+      return true;
+    });
+    fetchImpl.mockImplementationOnce(async () => {
+      await checking.promise;
+      return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+    });
+    try {
+      await queue.enqueue(task);
+      await work();
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce(), wait);
+      await queue.enqueue(next);
+      await vi.waitFor(async () => expect((await queue.stats()).retrying).toBe(1), wait);
+    } finally {
+      checking.resolve();
+      release.resolve();
+    }
+    await vi.waitFor(async () => expect((await queue.stats()).active).toBe(0), wait);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(checks).toBe(pauseAt);
+    expect(await queue.cancel(next)).toBe(true);
+  });
+
   it("honors a cooldown imposed during an already reserved sleep", async () => {
     await open();
     await sql(`INSERT INTO ${schema}.vendor_rate(vendor,available_at) VALUES ('prodigi',now()+interval '1 second')`);
