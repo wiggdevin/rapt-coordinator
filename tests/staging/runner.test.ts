@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
@@ -28,6 +28,8 @@ let disconnect: (() => Promise<void>) | undefined;
 const prefix = "drills/123-2/providers/";
 let fail: "storage" | "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
 let outageUntil = 0;
+let edgeFault: string | undefined;
+let bundleCalls = 0;
 let buckets: Record<string, FakeS3>;
 let fault = "";
 const calls: string[] = [];
@@ -72,6 +74,14 @@ const server = createServer(async (req, res) => {
   const witness = bucket === "history" || bucket === "ownhistory";
   const target = buckets[bucket];
   if (!target) return reply(400);
+  if (bucket === "edge" && edgeFault) {
+    if (req.method === "DELETE" && (edgeFault === "delete" || edgeFault === "failure+delete")) return reply(403);
+    if (req.method === "GET" && url.pathname.includes("/bundles/")) {
+      bundleCalls++;
+      if (edgeFault === "bytes") return reply(200, "wrong");
+      if (edgeFault === "limited" || (edgeFault === "retry" && bundleCalls === 1)) return reply(429);
+    }
+  }
   const path = url.pathname.replace(/^\/[^/]+/, witness ? "/history-staging" : "/log-staging") + url.search;
   const request = new Request((witness ? "https://witness.invalid" : "https://log.invalid") + path, {
     method: req.method, headers: req.headers as Record<string, string>,
@@ -131,6 +141,8 @@ beforeEach(async () => {
   fault = "";
   buckets = { log: fake, history: fake, media: new FakeS3(), edge: new FakeS3(),
     ownlog: new FakeS3(), ownhistory: new FakeS3() };
+  edgeFault = undefined;
+  bundleCalls = 0;
   shell = new FakeShell();
   disconnect = undefined;
   fail = undefined;
@@ -146,7 +158,7 @@ afterEach(async () => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
-async function run(overrides = {}) {
+async function run(overrides = {}, scan = false) {
   const keys = generateKeyPairSync("ed25519");
   const env = {
     ...testEnv(), RAPT_LIVE_STAGING: "1", RAPT_STORE_PREFIX: "drills/123-2/",
@@ -169,9 +181,24 @@ async function run(overrides = {}) {
   for (const key of ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY"] as const) {
     env[key] = "synthetic";
   }
+  if (scan) {
+    const fixture = join(build, "tests/staging/scan-fixture.js");
+    writeFileSync(fixture, `
+      import { guard, cleanup, requests } from "./stores.js";
+      import { publishRestoredCards } from "./postgres.js";
+      guard();
+      try {
+        const result = await publishRestoredCards();
+        console.log(JSON.stringify({ result, requests }));
+      } finally { await cleanup(); }
+    `);
+    return promisify(execFile)(process.execPath, [
+      "--import", resolve("tests/staging/loopback.mjs"), fixture,
+    ], { cwd, env, timeout: 20_000 });
+  }
   return promisify(execFile)(process.execPath, [
     "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging/run.js"),
-  ], { env, timeout: fail === "slow" ? 240_000 : 45_000 });
+  ], { env, cwd: edgeFault === "proof" || edgeFault === "failure" || edgeFault === "failure+delete" ? cwd : undefined, timeout: fail === "slow" ? 240_000 : 45_000 });
 }
 
 function verifyCleanup() {
@@ -201,10 +228,12 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   expect(stderr).toBe("");
   const { requests, removed } = JSON.parse(stdout);
   expect(shell.refused).toEqual(["GET", "POST"]);
+  expect(shell.rollbacks).toBe(1);
+  expect(shell.starts).toEqual([initial, initial]);
   expect(shell.conflicts).toBe(5);
   expect(shell.served).toBe("a");
   const count = (...names: string[]) => calls.filter(call => names.includes(call.split(":")[1]!)).length;
-  expect(requests).toEqual({ postgres: 0, logA: count("log", "ownlog"), witnessB: count("history", "ownhistory"),
+  expect(requests).toEqual({ postgres: 0, edge: 0, logA: count("log", "ownlog"), witnessB: count("history", "ownhistory"),
     media: count("media"), edgeStorage: count("edge"), vercel: shell.calls + count("vercel", "ownProject") });
   const denied = calls.filter(call => call.startsWith("agent:") && !call.startsWith("agent:own"));
   expect(denied).toEqual([
@@ -233,12 +262,16 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   verifyCleanup();
   const dir = join(cwd, "provider-proofs");
   const files = readdirSync(dir).filter(name => name.startsWith("drill-")).sort();
-  expect(files.map(name => name.slice(6, 8))).toEqual(["01", "02", "06", "07", "09"]);
+  expect(files.map(name => name.slice(6, 8))).toEqual(["01", "02", "04", "06", "07", "09"]);
   const proofs = [];
   for (const name of files) {
     const body = readFileSync(join(dir, name), "utf8");
     expect(body).not.toMatch(/fixture|prj_|dpl_|vercel\.app|synthetic|staging|\.invalid|drills\//);
     const proof = JSON.parse(body);
+    if (proof.drill === "drill-04-ops-offline-litmus") {
+      expect(proof.checks).toEqual({ offline_rollback: true, incompatible_shell_refused: true });
+      expect(proof.requests.vercel).toBeGreaterThan(0);
+    }
     proofs.push(proof);
     expect(proof).toMatchObject({ run_id: "123", attempt: "2", commit_sha: "a".repeat(40) });
     expect(proof.requests.logA).toBeGreaterThan(0);
@@ -255,6 +288,17 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   expect(result.accepted).toEqual(proofs.map(proof => proof.drill));
   expect(result.issues).toHaveLength(10 - proofs.length);
   for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
+}, 30_000);
+
+it.each(["a", "b"])("restores %s after losing the rollback response", async initial => {
+  shell.target = shell.served = initial;
+  shell.failAfterRollback = true;
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(shell.rollbacks).toBe(1);
+  expect(shell.served).toBe(initial);
+  expect(shell.target).toBe(initial);
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+  verifyCleanup();
 }, 30_000);
 
 it.each([
@@ -328,7 +372,7 @@ it.each(["AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKE
     GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
     PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: readFileSync(join(cwd, "out"), "utf8").trim().slice(7),
   }, () => {});
-  expect(result.accepted.map((name: string) => name.slice(6, 8))).toEqual(["01", "02", "06", "07"]);
+  expect(result.accepted.map((name: string) => name.slice(6, 8))).toEqual(["01", "02", "04", "06", "07"]);
   expect(result.issues).toContainEqual({ drill: "drill-09-agent-isolation-negative", reason: "missing proof" });
   verifyCleanup();
 }, 30_000);
@@ -380,7 +424,7 @@ it("requires a refusal and never retries a denial probe on conflict", async () =
   expect(shell.refused).toEqual(["GET", "POST"]);
   expect(shell.served).toBe("a");
   verifyCleanup();
-});
+}, 30_000);
 
 it("restores a even if the response after moving the target to b fails", async () => {
   shell.failAfterPromote = true;
@@ -473,7 +517,7 @@ if (pgPort) {
       PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: readFileSync(join(cwd, "out"), "utf8").trim().slice(7),
     }, () => {});
     expect(result.accepted).toEqual(expect.arrayContaining(proofs.map(proof => proof.drill)));
-    expect(result.accepted.map((name: string) => name.slice(6, 8))).toEqual(["01", "02", "03", "05", "06", "07", "09"]);
+    expect(result.accepted.map((name: string) => name.slice(6, 8))).toEqual(["01", "02", "03", "04", "05", "06", "07", "09"]);
     for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
   }, 30_000);
 
@@ -496,6 +540,92 @@ if (pgPort) {
       expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
     } finally { await client.end(); }
   }, 30_000);
+
+  it("retains other proofs when the public address is missing", async () => {
+    shell.delay = 1;
+    const { stderr } = await run({ ...postgres, GITHUB_ACTIONS: "true", EDGE_PUBLIC_BASE_URL: "" });
+    expect(stderr.trim()).toBe("Provider drill failed: drill-10-scan-matrix-dr-restore missing EDGE_PUBLIC_BASE_URL");
+    expect(readdirSync(join(cwd, "provider-proofs")).map(name => name.slice(6, 8)).sort())
+      .toEqual(["01", "02", "03", "04", "05", "06", "07", "09"]);
+    verifyCleanup();
+  }, 30_000);
+
+  it.each(["ok", "retry", "limited", "proof", "undercount", "checkpoint", "occupied", "failure", "failure+delete", "warnings", "unavailable", "hash", "ledger", "generation", "bytes", "delete"])(
+    "verifies the restored edge matrix and cleans only this attempt (%s)", async fault => {
+      edgeFault = fault;
+      const edge = buckets.edge!;
+      edge.r2.set("drills/123-1/providers/drill-10/keep", { body: "", etag: '"keep"' });
+      const childFailure = fault === "failure" || fault === "failure+delete";
+      const deleteFailure = fault === "delete" || fault === "failure+delete";
+      const fullRunner = fault === "proof" || childFailure;
+      if (fullRunner) symlinkSync(resolve("docs"), join(cwd, "docs"), "dir");
+      const current = prefix + "drill-10/";
+      if (fault === "checkpoint") fail = "checkpoint";
+      if (fault === "occupied") edge.r2.set(current + "head", { body: "", etag: '"old"' });
+      mkdirSync(join(cwd, "rapt-private/dist/drills"), { recursive: true });
+      writeFileSync(join(cwd, "rapt-private/dist/drills/edge.js"), `
+        const fs = require("node:fs");
+        const input = JSON.parse(fs.readFileSync(0, "utf8"));
+        fs.writeFileSync("called", JSON.stringify(input));
+        const fault = ${JSON.stringify(fault)};
+        if (${childFailure}) {
+          console.error("Edge drill failed: R2 get failed: 200 NoUsableETag");
+          process.exit(1);
+        }
+        const cards = input.cards.map(({ copy_id, edition_id, state, bundle_sha256 }) => ({
+          copy_id, edition_id, allowed: state === "allowed", detail: null, requests: 2,
+          reason: state === "allowed" ? "active" : state,
+          bundle_sha256: state === "allowed" ? bundle_sha256 : null,
+          generation: input.generation, ledger: input.ledger,
+        }));
+        if (fault === "unavailable") cards[1].reason = "unavailable";
+        if (fault === "hash") cards[0].bundle_sha256 = cards[1].bundle_sha256;
+        if (fault === "ledger") cards[1].ledger.seq--;
+        if (fault === "generation") cards[0].generation++;
+        const warnings = fault === "warnings" ? { rejected: 1 } : {};
+        console.log(JSON.stringify({ requests: fault === "undercount" ? 8 : 9, result: { warnings, cards } }));
+      `);
+      const child = run({ ...postgres, R2_BUCKET_EDGE: "edge-staging-abcdef", EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/" }, !fullRunner);
+      if (fault === "proof") {
+        const { stdout } = await child;
+        const proof = JSON.parse(readFileSync(join(cwd, "provider-proofs/drill-10-scan-matrix-dr-restore.json"), "utf8"));
+        expect(proof.adapters.edge).toBe("edge-delivery");
+        expect(proof.checks).toEqual({ restored_restrictions_enforced: true, allowed_scan_resolves: true });
+        expect(proof.requests.edge).toBe(JSON.parse(stdout).requests.edge);
+        expect(proof.requests.edge).toBeGreaterThan(9);
+      } else if (childFailure) {
+        await expect(child).rejects.toMatchObject({
+          code: 1,
+          stderr: "Provider drill failed: drill-10-scan-matrix-dr-restore Edge drill failed: R2 get failed: 200 NoUsableETag\n" +
+            (deleteFailure ? "Provider drill failed: drill-10-scan-matrix-dr-restore edge cleanup failed\n" : ""),
+        });
+        expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+      } else if (["ok", "occupied", "retry"].includes(fault)) {
+        const { stdout } = await child;
+        const { result, requests } = JSON.parse(stdout);
+        const input = JSON.parse(readFileSync(join(cwd, "rapt-private/called"), "utf8"));
+        expect(input).toMatchObject({ prefix: current, ledger: { epoch: 1, seq: 20 }, generation: 1 });
+        expect(input.cards).toMatchObject(["before", "late"].map(id => ({
+          edition_id: id, copy_id: createHash("sha256").update("card-" + id).digest("hex"),
+          bundle_sha256: createHash("sha256").update(id).digest("hex"),
+          state: ["early", "late"].includes(id) ? "withdrawn_edition" : "allowed",
+          bundle_url: "https://delivery.invalid/" + current + "bundles/" + id,
+        })));
+        expect(result).toEqual({ restored_restrictions_enforced: true, allowed_scan_resolves: true });
+        expect(requests.edge).toBe(9 + calls.filter(call => call.startsWith("shop:edge:")).length);
+        expect(bundleCalls).toBe(fault === "retry" ? 2 : 1);
+        for (const key of ["logA", "witnessB", "postgres"]) expect(requests[key]).toBeGreaterThan(0);
+      } else {
+        await expect(child).rejects.toMatchObject({ code: 1 });
+      }
+      if (fault === "checkpoint") expect(readdirSync(join(cwd, "rapt-private"))).not.toContain("called");
+      if (fault === "limited") expect(bundleCalls).toBe(2);
+      if (deleteFailure) expect(edge.r2.has(current + "bundles/before")).toBe(true);
+      else expect([...edge.r2.keys()]).toEqual(["drills/123-1/providers/drill-10/keep"]);
+      expect(fake.requests.some(r => r.key.includes("drill-10-") && r.key.includes("checkpoint-segments/"))).toBe(true);
+      edge.r2.delete("drills/123-1/providers/drill-10/keep");
+      if (!deleteFailure) verifyCleanup();
+    }, 30_000);
 
   it("withholds proof and cleans both stores after a damaged checkpoint", async () => {
     fail = "checkpoint";

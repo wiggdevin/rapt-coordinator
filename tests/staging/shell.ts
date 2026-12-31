@@ -7,6 +7,7 @@ import { open, requests, started } from "./stores.js";
 
 export const shell = "drill-01-vercel-settlement";
 const project = process.env.VERCEL_PROJECT_ID!;
+const invalid = "invalid-drill-token";
 const team = process.env.VERCEL_TEAM_ID!;
 const token = process.env.VERCEL_TOKEN!;
 type Version = "a" | "b";
@@ -48,13 +49,13 @@ async function checkRefusal(response: Response) {
   assert((await response.json())?.error?.invalidToken === true);
 }
 
-class DrillCoordinator extends SerializedShellCoordinator {
+export class DrillCoordinator extends SerializedShellCoordinator {
   override waitForPositiveSettlement(params: Parameters<SerializedShellCoordinator["waitForPositiveSettlement"]>[0]) {
     return super.waitForPositiveSettlement({ ...params, maxPolls: params.maxPolls ?? 60 });
   }
 }
 
-export async function settlement() {
+export async function shellFixture(drill: string) {
   const info = async () => {
     const value = await read("/v9/projects/" + project + "?rollbackInfo=true");
     assert.equal(value.id, project);
@@ -93,7 +94,6 @@ export async function settlement() {
     throw new Error("Alias still unsettled");
   }
 
-  const invalid = "invalid-drill-token";
   const denied = new Error("Promotion refused");
   let conflicts = 0;
   const provider: VercelApiClient = {
@@ -109,13 +109,19 @@ export async function settlement() {
       await res.body?.cancel();
       return { status: res.status };
     },
-    async rollback() { throw new Error("Unexpected rollback"); },
+    async rollback(id, target, auth) {
+      assert.equal(id, project);
+      assert.equal(target, ids.get("a"));
+      const res = await api("/v1/projects/" + project + "/rollback/" + target, "POST", auth);
+      await res.body?.cancel();
+      return { status: res.status };
+    },
   };
 
   // Each independent publication uses a disposable primary and a real
   // ledger. A frozen lease must never be released to make cleanup succeed.
   async function publish(target: Version, operation: string) {
-    const prefix = shell + "/" + operation;
+    const prefix = drill + "/" + operation;
     const { ledger, logA } = open(prefix);
     const coordinator = new DrillCoordinator(project, provider, logA, ledger);
     const deployment = ids.get(target)!;
@@ -176,6 +182,34 @@ export async function settlement() {
     assert.equal(await coordinator.readLease(), null);
   }
 
+  async function restore(original: Version, failure?: unknown) {
+    restoring = true;
+    try {
+      if (await live() !== original) await publish(original, "restore");
+      assert.equal(await live(), original);
+    } catch (restoreError) {
+      // Storage can be unavailable after the forward POST. Only restore
+      // this staging project's known baseline. A rescue never earns proof.
+      const baseline = ids.get(original)!;
+      while (Date.now() < started + 360_000 && requests.vercel < 500) {
+        try {
+          const state = await info();
+          if (state.productionDeploymentId !== baseline) {
+            const { status } = await provider.promote(project, baseline, token);
+            if (status === 201 && await live() === original) break;
+          } else if (await live() === original) break;
+        } catch { /* Re-read the target after a failed read or uncertain POST. */ }
+        const remaining = started + 360_000 - Date.now();
+        if (remaining > 0) await sleep(Math.min(500, remaining));
+      }
+      throw failure ?? restoreError;
+    } finally { restoring = false; }
+  }
+  return { ids, live, publish, restore, provider, project, token };
+}
+
+export async function settlement() {
+  const { live, publish, restore } = await shellFixture(shell);
   let failure: unknown;
   try {
     if (await live() === "b") await publish("a", "normalize");
@@ -189,27 +223,7 @@ export async function settlement() {
     failure = error;
     throw error;
   } finally {
-    restoring = true;
-    try {
-      if (await live() === "b") await publish("a", "restore");
-      assert.equal(await live(), "a");
-    } catch (restoreError) {
-      // Storage can be unavailable after the forward POST. Only restore
-      // this staging project's known baseline. A rescue never earns proof.
-      const baseline = ids.get("a")!;
-      while (Date.now() < started + 360_000 && requests.vercel < 500) {
-        try {
-          const state = await info();
-          if (state.productionDeploymentId !== baseline) {
-            const { status } = await provider.promote(project, baseline, token);
-            if (status === 201 && await live() === "a") break;
-          } else if (await live() === "a") break;
-        } catch { /* Re-read the target after a failed read or uncertain POST. */ }
-        const remaining = started + 360_000 - Date.now();
-        if (remaining > 0) await sleep(Math.min(500, remaining));
-      }
-      throw failure ?? restoreError;
-    }
+    await restore("a", failure);
   }
   return { alias_settled: true, conflict_frozen: true, invalid_token_refused: true };
 }

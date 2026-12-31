@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("f64dd65846288c06643d8704dd5e814e66f29a6fa60c3af1d4193a02450f0ff4");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("84174a61a88479e7adb05d1a56dc87735c8d2ef45d35c80e5c930acce9d2d435");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -99,7 +99,7 @@ it("confines shell and isolation secrets to the guarded provider step", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
   const secrets = Object.keys(storage);
-  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(32);
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(33);
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
@@ -113,7 +113,7 @@ it("confines shell and isolation secrets to the guarded provider step", () => {
   const isolation = [
     "AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKET",
     "AGENT_WITNESS_B_ACCESS_KEY_ID", "AGENT_WITNESS_B_SECRET_ACCESS_KEY", "AGENT_WITNESS_B_BUCKET",
-    "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE",
+    "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL",
   ];
   for (const key of isolation) {
     writeFileSync(join(cwd, "results/summary.json"), JSON.stringify({ value: "synthetic-value" }));
@@ -336,4 +336,17 @@ it("screens raw provider proofs before the uncredentialed gate reads them", () =
   const env = { SUITE: "all", VERCEL_TEAM_ID: "team_synthetic" };
   writeFileSync(join(dir, "drill-01-vercel-settlement.json"), JSON.stringify(env));
   expect(run("scan-providers", env, false)).toBe("VERCEL_TEAM_ID");
+});
+
+it("checks for a plain public HTTPS address and a separate edge bucket for the hosted provider job", () => {
+  const env = {
+    ...live, SUITE: "all", GITHUB_ACTIONS: "true", VERCEL_TEAM_ID: "team_fixture",
+    VERCEL_PROJECT_ID: "prj_fixture", VERCEL_PRODUCTION_PROJECT_ID: "prj_other", VERCEL_TOKEN: "synthetic-vercel",
+    R2_BUCKET_EDGE: "edge-staging-abcdef", EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/",
+  };
+  run("preflight-providers", env, true);
+  for (const address of ["http://delivery.invalid", "https://test@delivery.invalid", "https://delivery.invalid/?bad"]) {
+    expect(run("preflight-providers", { ...env, EDGE_PUBLIC_BASE_URL: address }, false)).toBe("EDGE_PUBLIC_BASE_URL");
+  }
+  run("preflight-providers", { ...env, R2_BUCKET_EDGE: env.R2_BUCKET_WAL }, false);
 });
