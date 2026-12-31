@@ -1433,6 +1433,58 @@ const successor = (target: string, primary?: PrimaryPublicationAdapter) => ({
   pollIntervalMs: 0, retryBackoffMs: 0,
 });
 
+const leaseChanged = new SettlementFreezeError("Lease changed before rollback");
+
+async function replaceHolder({ coord, logA }: ReturnType<typeof publication>) {
+  const { lease, etag } = (await coord.readLease())!;
+  await writeLease(logA, SHELL_LEASE_KEY, { ...lease, holder_id: "other" }, etag);
+}
+
+it("stops before the rollback POST when ownership changes during pointer reversion", async () => {
+  const f = await heldMutation("PROMOTE");
+  f.primary.revertEditionPointersBeforeShellRollback = () => replaceHolder(f);
+  await expect(f.recover(f.primary)).rejects.toThrow(leaseChanged);
+  expect(f.provider.rollbackCalls).toEqual([]);
+});
+
+it("stops before retrying when ownership changes during 409 backoff", async () => {
+  const f = await heldMutation("PROMOTE");
+  f.provider.rollback409Count = 1;
+  const first = Promise.withResolvers<void>();
+  const send = f.provider.rollback.bind(f.provider);
+  vi.spyOn(f.provider, "rollback").mockImplementationOnce(async (...args) => {
+    const conflict = await send(...args);
+    first.resolve();
+    return conflict;
+  });
+  vi.useFakeTimers();
+  try {
+    const result = f.coord.recoverOrEmergencyRollback({ ...successor("dpl-A"), retryBackoffMs: 250 });
+    await first.promise;
+    await vi.advanceTimersByTimeAsync(249);
+    expect(f.provider.rollbackCalls).toEqual(["dpl-A"]);
+    await replaceHolder(f);
+    const stopped = expect(result).rejects.toThrow(leaseChanged);
+    await vi.advanceTimersByTimeAsync(1);
+    await stopped;
+    expect(f.provider.rollbackCalls).toEqual(["dpl-A"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([2, 3])("checks ownership before reverting a publication invalidated at check %i", async check => {
+  const f = publication();
+  let calls = 0;
+  f.primary.validatePreconditions = async () => {
+    if (++calls !== check) return { ok: true };
+    await replaceHolder(f);
+    return { ok: false, reason: "withdrawn" };
+  };
+  await expect(f.forward()).rejects.toThrow(leaseChanged);
+  expect(f.provider.rollbackCalls).toEqual([]);
+});
+
 it.each([undefined, "DISPATCHING", "ACCEPTED"])("finishes a rollback without a second POST (%s)", async phase => {
   const { provider, recover, coord, ledger, logA, primary } = await heldMutation("PROMOTE");
   const send = provider.rollback.bind(provider);
@@ -1496,7 +1548,7 @@ it("stops a late holder when a successor finishes the settled rollback and relea
     }
     return stored;
   };
-  await expect(coord.recoverOrEmergencyRollback(successor("dpl-B", primary))).rejects.toBeInstanceOf(SettlementFreezeError);
+  await expect(coord.recoverOrEmergencyRollback(successor("dpl-B", primary))).rejects.toThrow(leaseChanged);
   expect(winnerPrimary.revertEditionPointersBeforeShellRollback).toHaveBeenCalledExactlyOnceWith(2);
   expect(revert).not.toHaveBeenCalled();
   expect(provider.rollbackCalls).toEqual([]);
