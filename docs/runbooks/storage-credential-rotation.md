@@ -170,8 +170,8 @@ nothing about the key.
   its own makes the ledger unreadable. Changing the payload key is a
   separate, owner-approved change with no protected workflow either, so
   escalate. This page does not give the steps, and a wrong order can destroy the
-  only working key. They are on the payload key rotation page, which comes with
-  the key rotation runbooks.
+  only working key. They are in
+  [payload key rotation](payload-key-rotation.md).
 - Changing `RAPT_ENVIRONMENT` for an existing ledger. Payloads are bound to it
   and fail with `Payload authentication failed`.
 - Changing a bucket, endpoint or `RAPT_STORE_PREFIX` as part of a rotation.
