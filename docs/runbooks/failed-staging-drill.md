@@ -5,7 +5,7 @@ The drill workflow and the live storage tests are on `main`. The `chaos` and
 
 ## Known problems at the heads checked
 
-Checked with `main` `ef5476e` and PR 7 `e85cd3f`.
+Checked with `main` `ef5476e` and PR 7 `2a85457`.
 
 - Until PR 7 merges, `main` has no `chaos` or `load` tests. Those suites, and
   `all`, are red: the gate says `no tests found (or all skipped)` and

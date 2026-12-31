@@ -8,7 +8,7 @@ Written against Target Architecture v2.7 and checked on 2026-12-31:
 | Source | State | Checked at |
 | --- | --- | --- |
 | `main`, with PR 4 (real R2 and B2 stores), PR 5 (contract and staging drill workflow) and PR 6 (print queue) | Merged | `ef5476e` |
-| PR 7, simulated drills | Open | `e85cd3f` |
+| PR 7, simulated drills | Open | `2a85457` |
 | PR 9, bounded reads and signed checkpoints | Open | `4837d64` |
 | PR 10 (design) and PR 11 (code), read-only operator CLI | Open | `caa0f50`, `3a9655c` |
 

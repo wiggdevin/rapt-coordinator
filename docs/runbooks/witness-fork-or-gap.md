@@ -222,6 +222,4 @@ blocks are lifted, only after all six pass. A block that a withdrawal, deletion,
 refund or dispute requires stays.
 
 Code: `src/ledger/wal.ts`, `src/ledger/protocol.ts`, `src/ledger/witness.ts`.
-Spec: §§2 and 3. PR 7 has drills for these cases. They were written against
-`main` before PR 4, so some defects they record are now fixed (confirm after
-merge: PR 7).
+Spec: §§2 and 3. PR 7 has drills for these cases (confirm after merge: PR 7).

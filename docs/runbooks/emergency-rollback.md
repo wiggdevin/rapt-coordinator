@@ -37,8 +37,11 @@ Do this before you investigate.
 5. Nothing in this repository can do this blocking, and no protected workflow
    does it yet. Escalate at once and name the scope to block.
 
-The blocking operation must also record each restriction on a healthy ledger.
-This is a requirement on a tool that does not exist yet:
+The blocking operation must also record on a healthy ledger each card or edition
+that must stay withdrawn, including for a refund or dispute. A precautionary
+block for a bad release is not a withdrawal: hold it in the service and write
+nothing to the ledger for it. This is a requirement on a tool that does not
+exist yet:
 
 - `ledger.recordRestriction({ epoch, op_id, op_type, payload })`, with
   `WITHDRAW_COPY` and `{ copy_id }` for one card, or `WITHDRAW_EDITION` and

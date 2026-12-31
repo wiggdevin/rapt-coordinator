@@ -107,8 +107,8 @@ not in that table. Delay is `processed_at` minus `stripe_created_at`.
   a protected operation may run that list.
 - Each paid checkout session has exactly one paid order.
 - Every affected payment, copy and order is checked. Every refund and dispute,
-  including partial and unresolved ones, is still held or has its copies
-  restricted.
+  including partial and unresolved ones, still has its fulfilment hold, and its
+  playback is held or its copies are restricted.
 - Before anything reopens, every pending restriction is witnessed and finalized
   by the primary, the required ledger checks pass, and every cancellation it
   needs is done or still tracked.

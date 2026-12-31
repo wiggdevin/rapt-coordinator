@@ -100,7 +100,7 @@ escalate.
 | --- | --- | --- |
 | Matching request still pending | The job is running | Wait, read again. Elapsed time settles nothing. |
 | `COMMIT` decision, primary not activated | Published in the ledger only | [Complete it](#a-commit-the-primary-has-not-activated) before any rollback or release. |
-| `COMMIT` witnessed, primary activated, production on the target | Published. Only the release was lost | No takeover: it would roll back a good release. Only the [release](#manual-release-last-resort). |
+| `COMMIT` witnessed, primary activated, production on the target | Published. Only the release was lost | If the release is good, no takeover, which would roll it back: only the [release](#manual-release-last-resort). If it is bad, do not release, because a finished release cannot be rolled back: keep the lease for [emergency rollback](emergency-rollback.md). |
 | A rollback that succeeded but kept its lease | Only the release was lost | No second takeover: it sends the rollback again. Only the [release](#manual-release-last-resort). |
 | Matching promote succeeded, no `COMMIT` | An unpublished shell is live | The takeover in [emergency rollback](emergency-rollback.md). If the publication failed with `Stale epoch`, do not run it: the takeover fails too. |
 | Matching promote failed or was skipped, production still on `prev_deployment_id`, no `COMMIT` | Nothing changed in production | Seal and verify the `ABORT`, then the [release](#manual-release-last-resort). |
