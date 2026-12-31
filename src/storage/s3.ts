@@ -41,6 +41,12 @@ export class S3Client {
   readonly #maxKeys: number;
 
   constructor(config: S3Options, private readonly runtime: StorageRuntime = {}) {
+    // Require built-in fetch to verify chunked framing at EOF. Keep in sync with engines.node.
+    const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
+    if (!((major === 22 && minor >= 23) || (major === 24 && minor >= 17) ||
+          (major === 26 && minor >= 2) || major > 26)) {
+      throw new RecoveryFailClosedError("Unsupported Node.js version for storage");
+    }
     this.#prefix = config.prefix ?? "";
     validatePath(this.#prefix);
     this.#maxKeys = config.maxKeys ?? 1000;
