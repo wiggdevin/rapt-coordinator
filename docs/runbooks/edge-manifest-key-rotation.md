@@ -2,8 +2,7 @@
 
 **Everything about the new publisher applies once `rapt-private` #5 lands.**
 Checked at its `3eccc4e`: check this page again after it merges. No publisher
-host, scheduled publish or player exists yet. `main` there has only an older
-shared-key scheme: one key, no overlap, and nothing publishes with it.
+host, scheduled publish or player exists yet.
 
 | Setting | What it does |
 | --- | --- |
@@ -33,10 +32,9 @@ puts it in GitHub is not settled: escalate, and copy no value to your machine.
   shows a saved secret again, and roll back needs the old value.
 - **Never delete an old `EDGE_MANIFEST_SIGNING_KEY` value.** Keep it as long as
   anyone may hold a reference made with it.
-- No second copy of these two keys is agreed yet. A saved GitHub secret cannot
-  be read back, so ask the owner to have new edge keys saved in the owner's vault
-  first and only then in GitHub, as the ledger's keys are. The reference key
-  matters most: it cannot be replaced once a restriction is published.
+- A saved GitHub secret cannot be read back, so ask the owner to have new edge
+  keys saved in the owner's vault first and only then in GitHub, as the ledger's
+  keys are. The reference key matters most.
 - **Before you need it:** ask the owner to build a second, unused public key into
   every player, with its private key saved in a protected environment that no
   running job uses. A leaked key can then be replaced without waiting for a
@@ -50,21 +48,19 @@ puts it in GitHub is not settled: escalate, and copy no value to your machine.
 
 ## Signing key: order of steps
 
-1. Create a new P-256 key and a `kid` that was never used. The job must not print
-   the private key. Derive the public `x` and `y` from the new private key:
-   players pin exactly these. The publisher cannot catch a wrong pairing, because
-   it trusts its own key.
+1. Create a new P-256 key and a `kid` that was never used. The job must not
+   print the private key. Derive the public `x` and `y` from the new private
+   key: players pin exactly these. The job must also check that they match the
+   private key before players pin them.
 2. Release players, and the health monitor, that pin **both** public keys. Wait
    until builds with only the old key are out of use.
 3. Deploy every publisher with the old public key in `previousKeys`. Then switch
    the private key and `kid` in one deployment. If they are saved one at a time,
-   save the private key **first** and the `kid` **last**. The other order can
-   publish a head that players refuse and that no publisher will replace.
+   always save the private key **first** and the `kid` **last**.
 4. Publish `v2/jwks.json` again with both keys, then publish. Require the result
    `published`. Check that the head names the new `kid` and that a player pinning
    only the new key accepts it.
-5. Remove `previousKeys`. Before step 4 passes, the publisher would stop with
-   `pointer_untrusted`.
+5. Remove `previousKeys`, only after step 4 has passed.
 6. Wait more than 10 minutes after the last head signed with the old key. Then
    release players without the old key, and publish `v2/jwks.json` with only the
    new one. Destroy the old private key after that release has settled.
@@ -90,36 +86,33 @@ reference.
 
 1. In the publisher host, pass a deriver for the old key in `previousRefs`.
 2. Deploy all publishers together with the new `EDGE_MANIFEST_SIGNING_KEY` and
-   the old one in `previousRefs`. A publisher that knows only one of them drops
-   the other's references.
+   the old one in `previousRefs`.
 3. Publish. Require `published` and read the warnings. `restriction_unmatched`
-   means an edition is off because a withdrawn copy or deleted order could not be
-   named under the new key. Reinstating the edition alone does not lift it. First
-   put the missing copy or order back into the ledger's answer, with the old key
-   still in `previousRefs`, then issue a new witnessed reinstatement of the
-   edition. Every run reports it until then. Wait 10 minutes.
+   means an edition is off because a withdrawn copy or deleted order could not
+   be named under the new key. With the old key still in `previousRefs`, first
+   put the missing copy or order back into the ledger's answer, then issue a new
+   witnessed reinstatement of the edition. Wait 10 minutes.
 4. Only then let whatever issues references use the new key.
 5. Remove `previousRefs` only when nobody holds an old reference. If references
    are printed on cards, never.
 
-**Forgetting `previousRefs` can publish without any error and break every old
-reference.**
+**Until step 5, before every publish with the new reference key, check that
+`previousRefs` holds the old one.**
 
 **Roll back:** while both keys are configured, move the issuers back to the old
 one. After `previousRefs` was removed, configure the old key as the setting and
-the newer one in `previousRefs`, or publishing stops with `ref_key_unknown`.
+the newer one in `previousRefs`.
 
 ## If the signing key leaked
 
-Players that pin it accept the holder's manifests until a release removes it.
-Only a player release ends that.
+Only a player release that removes it ends the exposure.
 
 1. **First decide whether the holder could also write to the bucket.** If yes or
-   unsure: revoke the R2 token now ([below](#the-r2-token-for-the-edge-and-media-buckets)),
-   do **not** pass the leaked key in `previousKeys`, and escalate. Stop here.
-   Removing a bad head needs a tool that does not exist, and restrictions held
-   only in the old manifest can be lost. The ledger must be checked for every
-   restriction first.
+   unsure: revoke the R2 token now
+   ([below](#the-r2-token-for-the-edge-and-media-buckets)), do **not** pass the
+   leaked key in `previousKeys`, and escalate. Stop here. Do not remove or
+   replace the head yourself. Nobody does until the ledger has been checked to
+   list every restriction.
 2. Use the standby key, or create a new key and `kid`.
 3. Release players that pin **only** the new key, and switch the publisher at the
    same time. Pass the leaked public key in `previousKeys` only until one publish
@@ -140,13 +133,9 @@ remove the leaked key from `previousRefs`, references made with it stop working.
   minutes, until players with a new key ship. A standby key shortens this. When
   you switch, pass the lost key's public half in `previousKeys` until one publish
   returns `published`, or the publisher stops with `pointer_untrusted`.
-- **Reference key:** old references can never be matched again. It is worse if
-  any card or order restriction has been published: the publisher then refuses
-  every publish with a new key (`ref_key_unknown`), new withdrawals included, and
-  every card goes unavailable within 10 minutes. No workflow or tool repairs
-  this. Escalate at once. The way back is to remove the head and start again with
-  `bootstrap` at a higher generation, and only after someone has checked that the
-  ledger lists every restriction.
+- **Reference key:** old references can never be matched again. Escalate at
+  once. Do not create a new key and publish with it. Nobody removes the head or
+  starts it again until the ledger has been checked to list every restriction.
 
 ## The R2 token for the edge and media buckets
 
@@ -163,17 +152,17 @@ remove the leaked key from `previousRefs`, references made with it stop working.
 **Roll back:** until step 4 the old token still works. If you no longer hold it,
 create another.
 
-**Leaked:** the Lead or the owner revokes it at once, in the Cloudflare dashboard
-under R2, Account Details, Manage next to API Tokens. **Prove it:** the page no
-longer offers the token you saw there before, and a read with the old token fails
-with `R2 get failed: 401` or `403`. Until a protected job has shown that, record
-it as not proven. Publishing and media links fail until a new token is in place,
-and after 10 minutes every card shows as unavailable. Revoke anyway.
-Then treat the customer photos as read, changed or deleted (they have no backup)
-and tell the owner. Run the health check on the head and shards before you trust
-them. It does not read `v2/jwks.json`: publish that again from your own public
-keys, and never take a player's pinned keys from the bucket. Changing the
-manifest keys does not affect media links.
+**Leaked:** the Lead or the owner revokes it at once, in the Cloudflare
+dashboard under R2, Account Details, Manage next to API Tokens. **Prove it:**
+the page no longer offers the token you saw there before, and a read with the
+old token fails with `R2 get failed: 401` or `403`. Until a protected job has
+shown that, record it as not proven. Publishing and media links fail until a new
+token is in place, and after 10 minutes every card shows as unavailable. Revoke
+anyway. Then treat the customer photos as read, changed or deleted and tell the
+owner. Publish `v2/jwks.json` again from your own public keys, and run the
+health check on the head and shards before you trust them. Never take a player's
+pinned keys from the bucket. Changing the manifest keys does not affect media
+links.
 
 ## Check it worked
 
@@ -188,6 +177,5 @@ manifest keys does not affect media links.
 - Sign with a key that released players do not pin.
 - Let players fetch keys from `jwks.json` at run time.
 - Run publishers with different sets of keys.
-- Create the private key where its output is recorded. The command in the
-  publisher's documentation prints it to the terminal.
+- Create the private key where its output is recorded or shown.
 - Put either key in a file, chat, ticket, pull request, command line or log.

@@ -21,20 +21,14 @@ vault value you have not compared with the one in use.
 
 - Each encrypted object stores the label of its key. A reader needs the right key
   under that exact label.
-- Payload objects, cache bundles and checkpoint segments are encrypted. Log
-  entries, decisions, locks and witness records are not.
-- Nothing re-encrypts old objects. **Keep every old key for good.**
-- Start-up checks only the format. A process with a wrong key starts, and can
-  usually still record withdrawals and deletions, so a successful one shows
-  nothing about the key. While a proposal in the log is still unwitnessed, the
-  same call returns `witnessed: false`: send it again with the same `op_id` once
-  the key is right.
-- On a signed ledger, a process that cannot open a record it has to read fails
-  its reads and publications with `Payload authentication failed`, and refuses
-  publications until it is restarted. It does not open closed records behind the
-  last checkpoint, so a missing old key can go unseen until `audit()`.
-- A process that holds a key the others lack can still publish records they
-  cannot read, under a new label or on a ledger with nothing encrypted yet.
+- Payload objects, cache bundles and checkpoint segments are encrypted.
+- **Keep every old key for good.**
+- Judge a key only by a full read ([check it worked](#check-it-worked)), never
+  by whether a process starts or a write succeeds.
+- `Payload authentication failed` means a key, a label or `RAPT_ENVIRONMENT` is
+  wrong or missing. Do not change a key to get past it: escalate. Once the
+  setting is right, restart the process, and send again, with the same `op_id`,
+  every withdrawal or deletion that failed or returned `witnessed: false`.
 - **The second copy of this key lives in the owner's vault,** with its label. A
   key that exists only in GitHub is a setup fault: tell the owner before real
   data depends on it. Keep every old key there too. A workflow must never print
@@ -70,8 +64,7 @@ delete the temporary one.
    checkpoint job, every reader, and whatever records withdrawals and deletions.
    Do not go on while one of them still runs the old settings.
 5. **Switch.** Secrets are saved one at a time and GitHub never shows them
-   again. A wrong mix can write a record that nothing can ever read. Do exactly
-   this:
+   again. Do exactly this:
    1. `WAL_AES_GCM_HISTORICAL_KEYS_JSON`: add the old key under its old label
       (`default` if no label was set). Before the real save, the run must also
       confirm that this entry is the same as `WAL_AES_GCM_KEY_HEX`. If it is not,
@@ -93,9 +86,8 @@ delete the temporary one.
 7. [Check it worked](#check-it-worked). Check again after the first publication,
    from a fresh process. It is the first record under the new key.
 
-Set each key from one source. If two processes use one label for two different
-keys, no setting can read both sets of records, and aborting the record does not
-help. Stop all publishing, keep both keys and escalate: it needs a code change.
+Set each key from one source. If two processes ever used one label for two
+different keys, stop all publishing, keep both keys and escalate.
 
 ## If it leaked
 
@@ -110,10 +102,10 @@ whoever holds it and a copy of the storage.
 3. If the same person could also **write** to the storage, do not trust the
    ledger. Write nothing and do not reconcile until it is checked
    ([witness fork or gap](witness-fork-or-gap.md#before-you-reconcile)).
-4. Hold publications and the checkpoint job until the new key is active. Each run
-   adds data the holder can read. Unless step 3 applies, keep recording
-   withdrawals: they are not encrypted. If it applies, block cards where they are
-   served ([safe to do](witness-fork-or-gap.md#safe-to-do)).
+4. Hold publications and the checkpoint job until the new key is active. Each
+   run adds data the holder can read. Unless step 3 applies, keep recording
+   withdrawals. If it applies, block cards where they are served ([safe to
+   do](witness-fork-or-gap.md#safe-to-do)).
 5. Changing the key is a separate change that the owner approves. It is not part
    of incident work ([rules for every incident](README.md#rules-for-every-incident)).
    No protected workflow exists, so escalate. When one does, it follows the steps
@@ -147,13 +139,11 @@ failed or returned `witnessed: false`.
 A full read decrypts every payload the log refers to. From a fresh process inside
 the environment:
 
-- `reconstruct()` succeeds. Nothing runs this on a live ledger yet. The operator
-  CLI (once #11 lands) cannot: in `staging` and `production` it refuses `--replay`
-  and takes no payload key, so its `ok` says nothing about this key. A CLI run
-  does not clear anyone to reconcile or write.
-- A ledger with signed checkpoints skips closed records behind the checkpoint.
-  Only `audit()` proves that all of them still decrypt. No workflow or command
-  runs it yet.
+- `reconstruct()` succeeds. Nothing runs this on a live ledger yet. Do not count
+  an `ok` from the operator CLI (once #11 lands). A CLI run does not clear
+  anyone to reconcile or write.
+- `audit()` succeeds too. Only it proves that every record still decrypts. No
+  workflow or command runs it yet.
 - The head still matches your
   [record of the witness head](README.md#inspecting-the-ledger).
 
@@ -185,7 +175,7 @@ The same rules hold if a roll back stops part way.
 - Overwrite `WAL_AES_GCM_KEY_HEX` while the historical object does not hold its
   current value.
 - Reuse a label for a different key, or write one label twice in the JSON
-  object. `main` silently keeps the last one.
+  object.
 - Write with a new key before every process can read it.
 - Change `RAPT_ENVIRONMENT` for an existing ledger. The encryption is bound to it.
 - Change this key during a storage key rotation, or to get past a read error.

@@ -9,8 +9,8 @@ pull request, an issue, a chat or a shared screen.
    box or agent prompt. Call it by its name. Note where it appeared (run, file,
    line) and when.
 2. **Treat it as leaked.** These repositories are public. Any signed-in GitHub
-   user can read workflow logs and download artifacts. A value shown as `***` in
-   one place can be readable in another.
+   user can read workflow logs and download artifacts. Do so even if one place
+   shows the value as `***`.
 3. Cancel the job that is printing it. Do not run it again.
 4. **Tell the Lead or the owner at once,** with the name and where it appeared.
 5. **Block first** what the secret protects
@@ -49,8 +49,7 @@ and keep a private copy of the access records.
   files.
 - **Hosting and provider logs:** request logs can hold tokens from web addresses.
 
-Do not count on secret scanning, push protection, gitleaks or log masking. Each
-misses formats, each looks in only some places, and a green scan proves nothing.
+Follow this page even when a scan is green or the value is masked.
 
 ## By name
 
@@ -72,11 +71,11 @@ misses formats, each looks in only some places, and a green scan proves nothing.
 | `PRODIGI_API_KEY`, Cardly key | Regenerate it at the vendor ([how](README.md#revoking-a-secret-by-hand)). This stops print jobs | Treat the old key as live until it is shown to be refused. Check for orders you did not place, then [print vendor outage](print-vendor-outage.md) for dead jobs |
 | `PRINT_CALLBACK_TOKEN_SECRET`, `..._PREVIOUS` | Cannot be revoked at a provider: escalate. The replacement must also remove `..._PREVIOUS`. **Never put a leaked value there** | Once replaced, callbacks for earlier orders are refused. Polling covers them |
 | One print callback address (`?token=...`) | Nothing to revoke: it can only make the service read that order again | Delete the log once checked |
-| `DATABASE_URL`, `DATABASE_DIRECT_URL` | Follow the row for the role the address names ([how](#revoke-at-the-provider-and-prove-it)). The app has its own login role (`rapt-private` #4), which a dashboard password reset does not change | Services stay down until the new one is in place. Once #4 lands, check people, passkeys, sessions and invites for anything you cannot explain: a new password does not remove them |
+| `DATABASE_URL`, `DATABASE_DIRECT_URL` | Follow the row for the role the address names ([how](#revoke-at-the-provider-and-prove-it)). The app has its own login role (`rapt-private` #4), which a dashboard password reset does not change | Services stay down until the new one is in place. Once #4 lands, check people, passkeys, sessions and invites for anything you cannot explain, and escalate anything you find |
 | Owner recovery token (`rapt-private` #4) | It enrolls nothing until an operator has run the recovery with its digest. Not run yet: tell them not to run it, then make a new token. Already run: enroll with it now (30 minutes), or have the recovery run again with a new token's digest, which ends the old invite and removes the owner's passkeys | If someone else may have used it, escalate at once |
-| `BETTER_AUTH_SECRET` (`rapt-private` #4) | Cannot be revoked at a provider: escalate to have it replaced. Signed-in operators then sign in again | Check that `BETTER_AUTH_SECRETS` and `AUTH_SECRET` are unset: the sign-in library reads them too |
+| `BETTER_AUTH_SECRET` (`rapt-private` #4) | Cannot be revoked at a provider: escalate to have it replaced. Signed-in operators then sign in again | Check that `BETTER_AUTH_SECRETS` and `AUTH_SECRET` are unset |
 | Console session cookie (`rapt-private` #4) | Sign that session out. If you cannot, escalate to have `BETTER_AUTH_SECRET` replaced | Check what that operator approved |
-| Operator enrollment token (`rapt-private` #4) | If it is yours and unused, enroll with it now. It lasts 30 minutes | If someone else may have used it, escalate at once. No route or workflow removes a passkey or person yet |
+| Operator enrollment token (`rapt-private` #4) | If it is yours and unused, enroll with it now. It lasts 30 minutes | If someone else may have used it, escalate at once |
 | Android upload keystore and passwords (`RAPT_UPLOAD_...`) | Ask for an upload key reset in Play Console | Replace the keystore in the release environment. Remove the old upload fingerprint from `assetlinks.json` if it is there |
 | `PLAY_SERVICE_ACCOUNT_JSON` | Delete that key in Google Cloud. If it may have been used, disable the service account too | Check Play Console for releases you did not make |
 | GitHub personal token | Revoke it in GitHub settings | Check repository and environment changes |
@@ -132,5 +131,4 @@ check orders marked paid and cards turned off by a refund or dispute.
 - You wrote down the name, time, place, what you revoked and what you checked.
   No values.
 - You found why it was printed and fixed that. Store a token with no spaces or
-  line breaks: a broken value can end up quoted in an error message. PEM keys
-  must keep their line breaks.
+  line breaks. PEM keys must keep their line breaks.

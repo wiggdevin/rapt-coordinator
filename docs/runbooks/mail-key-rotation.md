@@ -20,13 +20,12 @@ machine. The other steps below are what that workflow must do.
 
 ## Know this first
 
-- The outbox, the suppression list and the webhook store are only in memory so
-  far. **A restart loses every waiting mail and forgets every bounce and
-  complaint.** Do not restart a sender or the webhook host for a planned change
-  until durable ones exist.
-- After any restart, replay the earlier bounce and complaint events from the
-  Resend dashboard before sending resumes (delivered ones can be replayed too).
-  Tell the owner if some cannot be replayed.
+- **Do not restart a sender or the webhook host for a planned change** without
+  the owner's approval.
+- After any restart, tell the owner when, so that mail waiting then can be
+  checked in the Resend logs and sent again. Replay the earlier bounce and
+  complaint events from the Resend dashboard before sending resumes (delivered
+  ones can be replayed too). Tell the owner if some cannot be replayed.
 - **Do not overwrite a secret during a change.** Save the new value under a new
   secret name and keep the old one until the change is finished. GitHub never
   shows a saved secret again, and roll back needs the old value.
@@ -49,8 +48,7 @@ Old and new keys both work until you delete the old one.
 4. Send one test mail and find it in the Resend logs.
 5. Delete the old key.
 
-Do not change the sender name, domain or reply-to address in the same release. A
-retried mail that differs from its first try is refused and fails for good.
+Do not change the sender name, domain or reply-to address in the same release.
 
 **Roll back:** before step 5, switch back to the old key.
 
@@ -67,18 +65,9 @@ retried mail that differs from its first try is refused and fails for good.
    also check API keys, domains and webhooks, and rotate the webhook secret.
 4. Escalate to have a new key deployed, ideally within 23 hours.
 
-While the key is rejected, mail stays queued:
-
-- A mail waits up to 7 days, then fails and its content is erased.
-- A mail whose earlier try had an unknown result fails 23 hours after that try.
-- After the fix, waiting mail can take up to 6 hours to go out.
-
-Those times need a durable outbox. Today, deploying a new key restarts the sender
-and loses the queue.
-
-There is no command to send a failed mail again. The same idempotency key only
-returns the old failure, so the host must use a new key. For `outcome_unknown`,
-check the Resend logs first.
+Tell the owner from when to when the key was refused, so that mail can be sent
+again. Check the Resend logs before you send any mail again, and use a new
+idempotency key. No command does this yet, so escalate.
 
 ## Webhook secret: planned or leaked
 
@@ -111,9 +100,8 @@ If you miss the 24 hours, deliveries fail. Resend
 then replay them from its dashboard. Bounces and complaints are not recorded
 until then.
 
-After a leak, tell the owner the time window. A holder could report false bounces
-or complaints and stop mail to a buyer. Nothing can list or lift a suppression
-yet, so the owner may need to ask an affected buyer for another address.
+After a leak, tell the owner the time window. Bounces and complaints from that
+window may be false. If a buyer stops getting mail, escalate.
 
 **Roll back (planned change only):** within the 24 hours the old value still
 verifies. Never set a leaked value again.
@@ -138,6 +126,6 @@ old one.
 
 - Delete and recreate the webhook to rotate its secret.
 - Use a full-access key to send mail.
-- Restart a sender with mail waiting in the in-memory outbox, except to replace a
-  leaked key. That mail is lost, and the host must create it again.
+- Restart a sender with mail waiting, except to replace a leaked key or with the
+  owner's approval.
 - Put a key or secret in a file, chat, ticket, pull request, command line or log.
