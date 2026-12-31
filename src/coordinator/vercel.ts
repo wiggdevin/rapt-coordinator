@@ -132,11 +132,10 @@ function validShellVersion(version: string): boolean {
 }
 
 function precedenceParts(version: string) {
-  // Legacy minima can have a numeric sign at the start of any core segment.
-  const [value = ""] = version.split(/(?<=[^.\s+])\+/, 1);
+  const [value = ""] = version.split("+", 1);
   const dash = value.indexOf("-");
   const core = dash < 0 ? value : value.slice(0, dash);
-  const parts = core.split(".").map(part => /^\+?([0-9]+)/.exec(part.trimStart())?.[1] ?? "0");
+  const parts = core.split(".").map(part => /^[0-9]+/.exec(part.trimStart())?.[0] ?? "0");
   return { core: parts, pre: dash < 0 ? undefined : value.slice(dash + 1) };
 }
 
