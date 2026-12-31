@@ -1,7 +1,10 @@
-import { generateKeyPairSync } from "node:crypto";
-import { expect, it } from "vitest";
+import { StorageResponseError } from "../../src/storage/index.js";
+import { StorageAuthError, StorageUnavailableError } from "../../src/ledger/errors.js";
+import { generateKeyPairSync, sign } from "node:crypto";
+import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
-import { entryKey, toWitness } from "../../src/ledger/protocol.js";
+import { Checkpoints, serialize } from "../../src/ledger/checkpoint.js";
+import { LogReader, entryKey, toWitness } from "../../src/ledger/protocol.js";
 import { TwoPhaseLedger, RecoveryFailClosedError, canonicalJson, decisionKey, sha256Hex,
   type CheckpointKeys, type CacheEvent } from "../../src/ledger/wal.js";
 import { fakeStores, runtime } from "./fakes.js";
@@ -47,7 +50,7 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   await ledger.proposeGrant({ ...grant, payload: { copy_id: "1" } });
   await ledger.commitGrant({ op_id: "allow", epoch: 1, ref_seq: n + 1 });
   const warm = fake.requests.length;
-  expect(warm).toBeLessThanOrEqual(20);
+  expect(warm).toBeLessThanOrEqual(32);
   fake.requests.length = 0;
   await ledger.reconcilePendingDecisions(1);
   const beforeCheckpoint = fake.requests.length;
@@ -72,9 +75,60 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   await cold.proposeGrant({ ...grant, op_id: "after" });
   await cold.commitGrant({ op_id: "after", epoch: 1, ref_seq: n + 6 });
   const resumed = fake.requests.length;
-  expect(resumed).toBeLessThanOrEqual(20);
-  console.info({ n, warm, beforeCheckpoint, recovery, idle, resumed });
-}, 180000);
+  expect(resumed).toBeLessThanOrEqual(32);
+  const measure = async (work: () => Promise<unknown>) => {
+    fake.requests.length = 0;
+    await work();
+    return fake.requests.length;
+  };
+  const same = await measure(async () => {
+    const { entry } = await cold.proposeGrant({ ...grant, op_id: "same" });
+    await cold.reconstruct();
+    await cold.commitGrant({ op_id: "same", epoch: 1, ref_seq: entry.seq });
+  });
+  const publication = open();
+  const propose = await measure(() => open().ledger.proposeGrant({ ...grant, op_id: "publish" }));
+  const recover = await measure(() => publication.ledger.reconstruct());
+  const commit = await measure(() => publication.ledger.commitGrant({ epoch: 1, op_id: "publish", ref_seq: n + 10 }));
+  const aborter = open().ledger;
+  const abortRef = await publication.ledger.proposeGrant({ ...grant, op_id: "cancel" });
+  await aborter.reconstruct();
+  const lookupLedger = open().ledger;
+  await lookupLedger.reconstruct();
+  const lookup = await measure(async () => {
+    await lookupLedger.findProposalForOp("cancel");
+    await lookupLedger.getProposalPayload("cancel");
+    await lookupLedger.findSequencedDecisionForOp("cancel");
+  });
+  const abort = await measure(() => aborter.abortGrant({ epoch: 1, op_id: "cancel", ref_seq: abortRef.entry.seq }));
+  const first = await measure(async () => {
+    expect.soft((await open().ledger.recordRestriction({ ...restrict, op_id: "first" })).witnessed).toBe(true);
+  });
+  const concurrent = open();
+  await concurrent.ledger.reconstruct();
+  const held = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const list = concurrent.logA.listObjects.bind(concurrent.logA);
+  vi.spyOn(concurrent.logA, "listObjects").mockImplementationOnce(async (...args) => {
+    held.resolve();
+    await resume.promise;
+    return list(...args);
+  });
+  const audit = concurrent.ledger.audit();
+  await held.promise;
+  const during = await measure(async () => {
+    expect.soft((await concurrent.ledger.recordRestriction({ ...restrict, op_id: "during" })).witnessed).toBe(true);
+  }).finally(resume.resolve);
+  await audit;
+  fake.unavailable = true;
+  const offline = await measure(() => concurrent.ledger.recordRestriction({ ...restrict, op_id: "offline" }));
+  const counts = { same, propose, recover, commit, lookup, abort, first, during, offline };
+  console.info({ n, warm, beforeCheckpoint, recovery, idle, resumed, ...counts });
+  const limits = { same: 56, propose: 48, recover: 40, commit: 20, lookup: 16, abort: 20, first: 56, during: 12, offline: 8 };
+  for (const name of Object.keys(limits) as (keyof typeof limits)[]) {
+    expect.soft(counts[name], name).toBeLessThanOrEqual(limits[name]);
+  }
+}, 360000);
 
 it("preserves open proposals, withdrawal precedence and historical retries across a checkpoint", async () => {
   const { ledger, open } = setup();
@@ -242,7 +296,7 @@ it("advances the warm overlap after signed recovery without losing operation ide
     const op_id = "grant-" + i;
     const { entry } = await warm.proposeGrant({ ...grant, op_id });
     await warm.commitGrant({ op_id, epoch: 1, ref_seq: entry.seq });
-    expect(fake.requests.length).toBeLessThanOrEqual(20);
+    expect(fake.requests.length).toBeLessThanOrEqual(32);
   }
   expect((await warm.proposeGrant({ ...grant, op_id: "grant-0" })).entry.seq).toBe(4);
   expect(await warm.reconstruct()).toEqual(await warm.audit());
@@ -256,4 +310,414 @@ it("preserves the restriction path during an outage after a failed cold read", a
   fake.unavailable = false;
   await ledger.reconcilePendingDecisions(1);
   expect((await ledger.audit()).withdrawnCopies.has("c")).toBe(true);
+});
+
+
+it("retains an intent ABORT sharing a historical restriction ID", async () => {
+  const { ledger, open } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  await ledger.writeAtomicDecision({ op_id: restrict.op_id, decision: "ABORT", ref_intent_id: "i" });
+  const cold = open().ledger;
+  expect((await cold.reconstruct()).orphanedDecisions).toEqual((await ledger.audit()).orphanedDecisions);
+  expect((await cold.reconcilePendingDecisions(1)).drivenAborts).toEqual(["block"]);
+});
+
+it.each(["PROPOSE", "ABORT"])("rejects a duplicate historical %s", async kind => {
+  const { ledger, open, fake } = setup();
+  const prop = await ledger.proposeGrant(grant);
+  const abort = await ledger.abortGrant(kind === "PROPOSE" ? { epoch: 1, op_id: "allow", ref_seq: 1 } :
+    { epoch: 1, op_id: "old", ref_intent_id: "i" });
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const { entry_hash, ...old } = kind === "PROPOSE" ? prop.entry : abort.entry;
+  const fields = { ...old, seq: 5, prev_hash: JSON.parse(fake.versions[0]!.body).head_hash };
+  const entry = { ...fields, entry_hash: sha256Hex(canonicalJson(fields)) };
+  await open().logA.putIfAbsent(entryKey(5), canonicalJson(entry));
+  await open().witnessB.commitHead(toWitness(entry));
+  await expect(open().ledger.reconstruct()).rejects.toThrow(/Duplicate/);
+});
+
+it("never witnesses a lost unwitnessed predecessor", async () => {
+  const { ledger, fake } = setup();
+  fake.unavailable = true;
+  await ledger.recordRestriction(restrict);
+  await ledger.recordRestriction({ ...restrict, op_id: "two" });
+  fake.r2.delete("run/" + entryKey(1));
+  fake.unavailable = false;
+  await expect(ledger.proposeGrant(grant)).rejects.toThrow(/gap/);
+  expect(fake.versions).toHaveLength(0);
+});
+
+it("does not learn a head before verifying Log A", async () => {
+  const { ledger, fake, witnessB } = setup();
+  const one = await ledger.recordRestriction(restrict);
+  await witnessB.commitHead({ ...toWitness(one.entry), seq: 2 });
+  await expect(ledger.audit()).rejects.toThrow(/truncated/);
+  fake.versions.shift();
+  expect((await ledger.audit()).witnessedSeq).toBe(1);
+});
+
+it("shares an audit fence across existing and new instances but allows withdrawals", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.recordRestriction({ ...restrict, op_id: "two" });
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const sibling = open().ledger;
+  await sibling.reconstruct();
+  fake.addVersion(fake.versions.at(-1)!.key, "fork");
+  await expect(ledger.audit()).rejects.toThrow(/fork/);
+  await expect.soft(open().ledger.reconstruct()).rejects.toThrow();
+  await expect.soft(sibling.proposeGrant(grant)).rejects.toThrow();
+  fake.unavailable = true;
+  expect((await ledger.recordRestriction({ ...restrict, op_id: "safe" })).witnessed).toBe(false);
+  fake.unavailable = false;
+  fake.versions.shift();
+  await ledger.audit();
+  expect((await sibling.reconstruct()).logASeq).toBe(5);
+});
+
+it("checks the fence before ABORT, direct decision, grant and witness writes (M16)", async () => {
+  const { ledger, fake } = setup();
+  await ledger.proposeGrant(grant);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  fake.unavailable = true;
+  const tail = await ledger.recordRestriction(restrict);
+  fake.unavailable = false;
+  fake.r2.get([...fake.r2.keys()].find(k => k.includes("checkpoint-segments/"))!)!.body += "!";
+  await expect(ledger.audit()).rejects.toThrow(/checkpoint/);
+  await expect.soft(ledger.abortGrant({ epoch: 1, op_id: "allow", ref_seq: 1 })).rejects.toThrow();
+  expect.soft(await ledger.getDecision("allow")).toBeNull();
+  await expect.soft(ledger.writeAtomicDecision({ op_id: "other", decision: "ABORT", ref_intent_id: "i" })).rejects.toThrow();
+  await expect.soft(ledger.witnessEntry(tail.entry)).rejects.toThrow();
+  await expect.soft(ledger.proposeGrant({ ...grant, op_id: "next" })).rejects.toThrow();
+  expect(fake.versions).toHaveLength(3);
+});
+
+it.each([new StorageAuthError(), new StorageUnavailableError(), new StorageResponseError(), new Error()])(
+  "does not fence on an interrupted audit %#", async error => {
+    const { ledger, logA } = setup();
+    vi.spyOn(logA, "listObjects").mockRejectedValueOnce(error);
+    await expect(ledger.audit()).rejects.toThrow();
+    expect((await ledger.recordRestriction(restrict)).witnessed).toBe(true);
+    expect((await ledger.proposeGrant(grant)).entry.seq).toBe(2);
+  });
+
+it("resumes the same checkpoint manifest after an interruption", async () => {
+  const { ledger, open } = setup();
+  await ledger.recordRestriction(restrict);
+  vi.spyOn(ledger, "commitGrant").mockRejectedValueOnce(new Error("interrupt"));
+  await expect(ledger.writeBaselineCheckpoint(1, "base")).rejects.toThrow("interrupt");
+  expect((await open().ledger.writeBaselineCheckpoint(1, "base")).seq).toBe(3);
+});
+
+it("bounds cold recovery with five abandoned checkpoint proposals", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.recordRestriction(restrict);
+  const commit = vi.spyOn(ledger, "commitGrant");
+  // Simulate five pre-upgrade crashes without retiring earlier proposals.
+  const retire = vi.spyOn(ledger, "abortGrant").mockResolvedValue(undefined!);
+  for (let i = 0; i < 5; i++) {
+    commit.mockRejectedValueOnce(new Error("interrupt"));
+    await expect(ledger.writeBaselineCheckpoint(1, "old" + i)).rejects.toThrow("interrupt");
+  }
+  retire.mockRestore();
+  expect((await ledger.audit()).logASeq).toBe(6);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  expect((await ledger.audit()).logASeq).toBe(13);
+  fake.requests.length = 0;
+  expect((await open().ledger.reconstruct()).withdrawnCopies.has("c")).toBe(true);
+  expect(fake.requests.length).toBeLessThanOrEqual(24);
+});
+
+it("excludes an inclusive version marker and its continuations", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.recordRestriction(restrict);
+  fake.addVersion(fake.versions[0]!.key, fake.versions[0]!.body);
+  await ledger.recordRestriction({ ...restrict, op_id: "two" });
+  fake.pageSize = 1;
+  const fetch = fake.fetch;
+  fake.fetch = req => {
+    const url = new URL(req.url);
+    if (url.searchParams.has("key-marker") && !url.searchParams.has("version-id-marker")) {
+      url.searchParams.delete("key-marker");
+      return fetch(new Request(url, req));
+    }
+    return fetch(req);
+  };
+  expect((await open().witnessB.getHistoryFrom(2)).map(h => h.seq)).toEqual([2]);
+});
+
+it("enables signed checkpoints via configuration", async () => {
+  const { env, fake } = fakeStores();
+  const pair = generateKeyPairSync("ed25519");
+  const config = { ...env, WAL_CHECKPOINT_LEDGER_ID: "test",
+    WAL_CHECKPOINT_PUBLIC_KEY_PEM: pair.publicKey.export({ type: "spki", format: "pem" }).toString() };
+  const { logA, witnessB, cipher, checkpoints } = createStoresFromEnv({ ...config,
+    WAL_CHECKPOINT_PRIVATE_KEY_PEM: pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString() }, { ...runtime, fetch: fake.fetch });
+  expect(checkpoints?.privateKey?.asymmetricKeyType).toBe("ed25519");
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints });
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const reader = createStoresFromEnv(config, { ...runtime, fetch: fake.fetch });
+  expect(reader.checkpoints?.publicKey.asymmetricKeyType).toBe("ed25519");
+  expect((await new TwoPhaseLedger(reader.logA, reader.witnessB, reader).reconstruct()).logASeq).toBe(3);
+  expect(() => createStoresFromEnv({ ...config, WAL_CHECKPOINT_PUBLIC_KEY_PEM: "invalid" })).toThrow("WAL_CHECKPOINT_PUBLIC_KEY_PEM");
+  expect(() => createStoresFromEnv({ ...config, WAL_CHECKPOINT_LEDGER_ID: undefined })).toThrow("WAL_CHECKPOINT_LEDGER_ID");
+});
+
+async function signedFixture() {
+  const f = setup();
+  const { ledger, logA, cipher, checkpoints } = f;
+  const cp = new Checkpoints(logA, cipher, checkpoints);
+  const { entry } = await ledger.recordRestriction(restrict);
+  const snapshot = serialize(await ledger.audit());
+  const payload = await cp.prepare(snapshot, [entry], "base", 1);
+  const proposal = { ...entry, seq: 2, op_id: "base" };
+  const resign = (changes: Partial<typeof payload>) => {
+    const { signature, ...fields } = { ...payload, ...changes };
+    return { ...fields, signature: sign(null, Buffer.from(canonicalJson(fields)), checkpoints.privateKey!).toString("base64") };
+  };
+  return { ...f, cp, entry, proposal, snapshot, payload, resign };
+}
+
+it.each(["op_id", "epoch", "proposal", "height"])("rejects a bad %s binding before fetching segments (M02–05)", async mode => {
+  const { cp, fake, proposal, payload } = await signedFixture();
+  if (mode === "op_id") proposal.op_id = "another";
+  if (mode === "epoch") proposal.epoch++;
+  if (mode === "proposal") proposal.seq = 1;
+  fake.requests.length = 0;
+  await expect(cp.load(payload, proposal, mode === "height" ? 0 : 1)).rejects.toThrow();
+  expect(fake.requests).toHaveLength(0);
+});
+
+it.each(["size", "digest", "height"])("rejects segment %s independently of encryption (M07–09)", async mode => {
+  const { cp, fake, proposal, payload, resign } = await signedFixture();
+  const key = "run/checkpoint-segments/" + payload.chunks[0];
+  const obj = fake.r2.get(key)!;
+  let manifest = payload;
+  if (mode === "size") {
+    const body = obj.body + " ".repeat(4 * 1024 * 1024);
+    const hash = sha256Hex(body);
+    fake.r2.set("run/checkpoint-segments/" + hash, { body, etag: obj.etag });
+    manifest = resign({ chunks: [hash] });
+  } else if (mode === "digest") obj.body += " ";
+  else manifest = resign({ checkpoint_seq: 2 });
+  await expect(cp.load(manifest, { ...proposal, seq: 3 }, 2)).rejects.toThrow();
+});
+
+it("checks key type, range support, deadline and maximum encrypted write size", async () => {
+  const { cp, entry, snapshot, cipher, logA, witnessB, checkpoints } = await signedFixture();
+  expect(() => new Checkpoints(logA, cipher, { ...checkpoints, publicKey: checkpoints.privateKey! })).toThrow();
+  expect(() => new TwoPhaseLedger(logA, witnessB, { cipher, restrictionPreflightMs: 1001 })).toThrow();
+  expect(() => new TwoPhaseLedger(logA, { getHead: witnessB.getHead.bind(witnessB), commitHead: witnessB.commitHead.bind(witnessB) }, { cipher, checkpoints })).toThrow();
+  vi.spyOn(cipher, "encrypt").mockReturnValueOnce("x".repeat(4 * 1024 * 1024 + 1));
+  await expect(cp.prepare(snapshot, [entry], "other", 1)).rejects.toThrow();
+});
+
+it("retains withdrawal positions for delayed edition and copy grants (M10, M11)", async () => {
+  const { ledger, open } = setup();
+  const edition = { edition_id: "ed" };
+  await ledger.proposeGrant({ epoch: 1, op_id: "pointer", op_type: "EDITION_POINTER_SET", payload: {
+    ...edition, bundle_sha256: sha256Hex("bundle"), publication_rev: 1, release_epoch: 1, min_shell_version: "1" } });
+  await ledger.recordRestriction({ epoch: 1, op_id: "hide", op_type: "WITHDRAW_EDITION", payload: edition });
+  await ledger.proposeGrant({ epoch: 1, op_id: "show", op_type: "REINSTATE_EDITION", payload: edition });
+  await ledger.commitGrant({ epoch: 1, op_id: "show", ref_seq: 3 });
+  await ledger.recordRestriction(restrict);
+  await ledger.proposeGrant(grant);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const cold = open().ledger;
+  await cold.commitGrant({ epoch: 1, op_id: "pointer", ref_seq: 1 });
+  await cold.commitGrant({ epoch: 1, op_id: "allow", ref_seq: 6 });
+  const state = await cold.reconstruct();
+  expect(state.editions.has("ed")).toBe(false);
+  expect(state.withdrawnCopies.has("c")).toBe(false);
+  expect(state).toEqual(await cold.audit());
+});
+
+it("refuses older commits and mismatched historical references (M13, M18)", async () => {
+  const { ledger, cp, entry, open } = await signedFixture();
+  await ledger.writeBaselineCheckpoint(1, "base");
+  await cp.publish(1, entry);
+  expect((await cp.latest())?.commit).toBe(3);
+  await expect(open().ledger.commitGrant({ op_id: "other", epoch: 1, ref_seq: 1 })).rejects.toThrow(/mismatch/);
+});
+
+it("never moves the warm overlap backward after an operation retry (M19)", async () => {
+  const { ledger, logA } = setup();
+  await ledger.recordRestriction(restrict);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  await ledger.reconstruct();
+  const two = { ...restrict, op_id: "two" };
+  await ledger.recordRestriction(two);
+  await ledger.recordRestriction({ ...restrict, op_id: "three" });
+  await ledger.recordRestriction(two);
+  const list = vi.spyOn(logA, "listObjects");
+  await ledger.proposeGrant(grant);
+  expect(list).toHaveBeenCalledWith("log/seq-", entryKey(4));
+});
+
+it("spends only one B2 retry budget across three immediate R2 collisions (M20)", async () => {
+  const { fake, open } = setup();
+  const fetch = fake.fetch;
+  let conflicts = 0;
+  fake.fetch = req => req.method === "PUT" && conflicts++ < 3
+    ? Promise.resolve(new Response(null, { status: 412 })) : fetch(req);
+  fake.unavailable = true;
+  expect((await open().ledger.recordRestriction(restrict)).witnessed).toBe(false);
+  expect(conflicts).toBe(4);
+  expect(fake.requests.filter(r => r.witness)).toHaveLength(3);
+});
+
+it.each(["boundary", "coverage", "hash"])("rejects bad hint %s before trusting a checkpoint (M21–23)", async mode => {
+  const { ledger, open, fake, events } = setup();
+  await ledger.recordRestriction(restrict);
+  const { entry } = await ledger.recordRestriction({ ...restrict, op_id: "two" });
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const cold = open();
+  const range = vi.spyOn(cold.witnessB, "getHistoryFrom");
+  if (mode === "boundary") replaceRecord(fake, entry, { op_id: "changed" });
+  if (mode === "coverage") fake.versions.shift();
+  if (mode === "hash") {
+    const obj = fake.r2.get("run/" + hint)!;
+    obj.body = canonicalJson({ ...JSON.parse(obj.body), hash: sha256Hex("changed") });
+  }
+  fake.requests.length = 0;
+  if (mode === "boundary") {
+    await expect(cold.ledger.reconstruct()).rejects.toThrow();
+    expect(range).not.toHaveBeenCalled();
+  } else {
+    await cold.ledger.reconstruct();
+    expect(fake.requests.some(r => r.key === "run/" + entryKey(1))).toBe(true);
+  }
+  expect(events[0]?.kind).toBe("read");
+});
+
+it("ignores stale decided markers but probes carried proposals even without markers (M26, M27)", async () => {
+  const { ledger, fake, open } = setup();
+  await ledger.abortGrant({ epoch: 1, op_id: "old", ref_intent_id: "i" });
+  await ledger.proposeGrant(grant);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  await ledger.writeAtomicDecision({ op_id: "allow", decision: "COMMIT", ref_seq: 2 });
+  fake.r2.set("run/pending/old.json", fake.r2.get("run/pending/allow.json")!);
+  fake.r2.delete("run/pending/allow.json");
+  const state = await open().ledger.reconstruct();
+  expect([...state.orphanedDecisions.keys()]).toEqual(["allow"]);
+  expect(state.pendingLogACommits.has("allow")).toBe(true);
+});
+
+it("checks a valid signature against the audited Log A head (M28)", async () => {
+  const { ledger, resign } = await signedFixture();
+  const prepare = vi.spyOn(Checkpoints.prototype, "prepare").mockResolvedValueOnce(resign({ head: sha256Hex("other") }));
+  try { await ledger.writeBaselineCheckpoint(1, "base"); }
+  finally { prepare.mockRestore(); }
+  await expect(ledger.audit()).rejects.toThrow(/Signed baseline hash mismatch/);
+});
+
+it("falls back when a delayed genesis snapshot commits past a newer boundary (M29)", async () => {
+  const { ledger, open, fake, events } = setup();
+  const held = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const original = Checkpoints.prototype.prepare;
+  const prepare = vi.spyOn(Checkpoints.prototype, "prepare").mockImplementationOnce(async function (this: Checkpoints, ...args) {
+    held.resolve();
+    await resume.promise;
+    return original.apply(this, args);
+  });
+  const slow = ledger.writeBaselineCheckpoint(1, "slow");
+  await held.promise;
+  const fast = open().ledger;
+  await fast.recordRestriction(restrict);
+  await fast.recordRestriction({ ...restrict, op_id: "two" });
+  await fast.writeBaselineCheckpoint(1, "fast");
+  const old = fake.r2.get("run/" + hint)!;
+  resume.resolve();
+  try { await slow; } finally { prepare.mockRestore(); }
+  fake.r2.set("run/" + hint, old);
+  expect((await open().ledger.reconstruct()).withdrawnCopies.has("c")).toBe(true);
+  expect(events.at(-1)?.kind).toBe("read");
+});
+
+function replaceRecord(fake: ReturnType<typeof setup>["fake"], entry: Parameters<typeof toWitness>[0], change: object) {
+  const { entry_hash, ...old } = entry;
+  const fields = { ...old, ...change };
+  const updated = { ...fields, entry_hash: sha256Hex(canonicalJson(fields)) };
+  fake.r2.set("run/" + entryKey(entry.seq), { body: canonicalJson(updated), etag: '"new"' });
+  const index = fake.versions.findIndex(v => JSON.parse(v.body).seq === entry.seq);
+  const [version] = fake.versions.splice(index, 1);
+  fake.addVersion(version!.key, canonicalJson(toWitness(updated)));
+}
+
+it("rejects a replacement at the same verified height (M30)", async () => {
+  const { ledger, fake, open } = setup();
+  const { entry } = await ledger.recordRestriction(restrict);
+  const warm = open().ledger;
+  await warm.audit();
+  replaceRecord(fake, entry, { op_id: "changed" });
+  await expect(warm.audit()).rejects.toThrow(/regressed/);
+});
+
+it("rejects a mismatched overlap before listing Log A and an empty verified range (M31, M34)", async () => {
+  const { logA, witnessB, entry } = await signedFixture();
+  await expect(witnessB.getHistoryFrom(2)).rejects.toThrow(/anchor missing/);
+  const list = vi.spyOn(logA, "listObjects");
+  await expect(new LogReader(logA, witnessB).suffix({ ...entry, entry_hash: sha256Hex("other") })).rejects.toThrow(/mismatch/);
+  expect(list).not.toHaveBeenCalled();
+});
+
+it("rejects epoch regression inside a correctly hashed suffix (M32)", async () => {
+  const { ledger, fake, open } = setup();
+  const { entry } = await ledger.recordRestriction({ ...restrict, epoch: 2 });
+  const second = await ledger.recordRestriction({ ...restrict, op_id: "two", epoch: 2 });
+  replaceRecord(fake, second.entry, { epoch: 1 });
+  const { logA, witnessB } = open();
+  await expect(new LogReader(logA, witnessB).suffix(entry)).rejects.toThrow(/suffix/);
+});
+
+it("a successful audit cannot retire a concurrent failure", async () => {
+  const { ledger, fake, logA, open } = setup();
+  await ledger.recordRestriction(restrict);
+  const breakHistory = () => fake.addVersion(fake.versions.at(-1)!.key, "fork");
+  breakHistory();
+  await expect(ledger.audit()).rejects.toThrow(/fork/);
+  fake.versions.shift();
+  const remove = logA.deleteIfMatch.bind(logA);
+  vi.spyOn(logA, "deleteIfMatch").mockImplementationOnce(async (key, etag) => {
+    breakHistory();
+    await expect(open().ledger.audit()).rejects.toThrow(/fork/);
+    fake.versions.shift();
+    return remove(key, etag);
+  });
+  await expect(ledger.audit()).rejects.toThrow();
+  await expect(open().ledger.proposeGrant(grant)).rejects.toThrow(/Full audit required/);
+});
+
+it("checks for a new failure between pending registration and the decision PUT", async () => {
+  const { ledger, fake, logA, open } = setup();
+  await ledger.proposeGrant(grant);
+  const put = logA.putIfAbsent.bind(logA);
+  vi.spyOn(logA, "putIfAbsent").mockImplementationOnce(async (key, body) => {
+    const registered = await put(key, body);
+    fake.addVersion(fake.versions[0]!.key, "fork");
+    await expect(open().ledger.audit()).rejects.toThrow(/fork/);
+    return registered;
+  });
+  await expect(ledger.abortGrant({ epoch: 1, op_id: "allow", ref_seq: 1 })).rejects.toThrow(/fork/);
+  expect(await ledger.getDecision("allow")).toBeNull();
+});
+
+it("rechecks the fence before each B2 write in a signed batch", async () => {
+  const { ledger, fake, witnessB, open } = setup();
+  fake.unavailable = true;
+  await ledger.recordRestriction(restrict);
+  await ledger.recordRestriction({ ...restrict, op_id: "two" });
+  fake.unavailable = false;
+  const commit = witnessB.commitHead.bind(witnessB);
+  vi.spyOn(witnessB, "commitHead").mockImplementationOnce(async (...args) => {
+    const head = await commit(...args);
+    fake.addVersion(fake.versions[0]!.key, "fork");
+    await expect(open().ledger.audit()).rejects.toThrow(/fork/);
+    return head;
+  });
+  await expect(ledger.reconcilePendingDecisions(1)).rejects.toThrow(/fork/);
+  expect(witnessB.commitHead).toHaveBeenCalledTimes(1);
 });

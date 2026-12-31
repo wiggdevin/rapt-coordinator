@@ -1,9 +1,9 @@
 import { AwsClient } from "aws4fetch";
 import { setTimeout as delay } from "node:timers/promises";
 import { PreconditionFailedError, RecoveryFailClosedError, sha256Hex } from "../ledger/wal.js";
-import { checkSize, MAX_OBJECT_BYTES, StorageAuthError, StorageUnavailableError } from "../ledger/errors.js";
+import { checkSize, MAX_OBJECT_BYTES, ConditionalRequestConflictError, StorageAuthError, StorageUnavailableError } from "../ledger/errors.js";
 import { errorCode, parsePage, type ListedObject } from "./listing.js";
-export { StorageAuthError, StorageUnavailableError };
+export { ConditionalRequestConflictError, StorageAuthError, StorageUnavailableError };
 
 export interface S3Options {
   endpoint: string;
@@ -22,12 +22,6 @@ export interface StorageRuntime {
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   timeoutMs?: number;
-}
-
-export class ConditionalRequestConflictError extends RecoveryFailClosedError {
-  override name = "ConditionalRequestConflictError";
-  readonly status = 409;
-  readonly retryable = true;
 }
 
 export class StorageResponseError extends RecoveryFailClosedError {
@@ -163,6 +157,9 @@ export class S3Client {
       const { items, next } = parsePage(body, versions);
       for (const item of items) {
         if (!item.key.startsWith(fullPrefix)) throw new RecoveryFailClosedError("S3 listing outside prefix");
+        // Some version listings include the original marker, possibly over
+        // several pages. Do not filter against a later version cursor.
+        if (versions && startAfter && item.key <= this.#prefix + startAfter) continue;
         result.push({ ...item, key: item.key.slice(this.#prefix.length) });
       }
       if (!next) return result;

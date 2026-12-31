@@ -45,7 +45,9 @@ export class R2ObjectStore implements ConditionalObjectStore {
         else if (!uncertain && !attempt && error instanceof ConditionalRequestConflictError) continue;
         else if (!uncertain) throw error;
         // A definite rejection of a retry says nothing about the first attempt.
-        const check = await this.client.request("GET", key, { allowMissing: true });
+        const check = await this.client.request("GET", key, { allowMissing: true }).catch(() => {
+          throw uncertain;
+        });
         if (check.status === 404) continue; // Race an in-flight request with the same condition and ID.
         const current = etag(check.headers.get("etag"));
         if (check.headers.get("x-amz-meta-write-id") === id && check.body === body) return { body, etag: current };

@@ -58,6 +58,7 @@ describe("S3 response boundaries", () => {
     expect(signed).toBe(true);
     const stalled = new R2ObjectStore(cfg().r2, {
       ...runtime, timeoutMs: 20, fetch: (req) => new Promise((_resolve, reject) => {
+        if (req.signal.aborted) return reject(new Error());
         req.signal.addEventListener("abort", () => reject(new Error()));
       }),
     });

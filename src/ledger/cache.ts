@@ -1,7 +1,7 @@
 import type { LogAEntry, WitnessHead } from "../contract/jan-v1-contract.js";
 import type { ConditionalObjectStore, StoredObject, WitnessStore } from "./wal.js";
 import type { PayloadCipher } from "./cipher.js";
-import { MAX_OBJECT_BYTES, RecoveryFailClosedError } from "./errors.js";
+import { MAX_OBJECT_BYTES, LedgerIntegrityError } from "./errors.js";
 import { mapReads } from "./parallel.js";
 
 import { z } from "zod";
@@ -66,7 +66,7 @@ export class LedgerCache {
     const cached = this.#objects.get(key);
     if (etag && cached?.etag === etag) return cached;
     const object = await this.store.get(key);
-    if (!object || (etag && object.etag !== etag)) throw new RecoveryFailClosedError("Listed object missing or changed");
+    if (!object || (etag && object.etag !== etag)) throw new LedgerIntegrityError("Listed object missing or changed");
     this.remember(key, object);
     return object;
   }

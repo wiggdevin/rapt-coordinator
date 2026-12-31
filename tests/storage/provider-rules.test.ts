@@ -42,7 +42,7 @@ it("preserves the UTF-8 byte order mark", async () => {
 });
 it("accepts an object exactly at the response cap", async () => {
   expect(
-    (await r2(() => new Response("x".repeat(MAX_OBJECT_BYTES), { headers: { etag: '"e"' } })).get("k"))!.body.length,
+    (await r2(() => new Response("x".repeat(MAX_OBJECT_BYTES), { headers: { "content-length": String(MAX_OBJECT_BYTES), etag: '"e"' } })).get("k"))!.body.length,
   ).toBe(MAX_OBJECT_BYTES);
 });
 it("rejects delimiters in bucket names", () => {

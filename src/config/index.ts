@@ -1,3 +1,5 @@
+import { createPrivateKey, createPublicKey } from "node:crypto";
+import type { CheckpointKeys } from "../ledger/checkpoint.js";
 import { inspect } from "node:util";
 import { AesGcmPayloadCipher, RecoveryFailClosedError } from "../ledger/wal.js";
 import { B2WitnessStore, R2ObjectStore, type S3Options, type StorageRuntime } from "../storage/index.js";
@@ -10,7 +12,27 @@ export const requiredStorageVariables = [
 ] as const;
 
 type RequiredVariable = typeof requiredStorageVariables[number];
-export type StorageEnvironment = Partial<Record<RequiredVariable | "RAPT_STORE_PREFIX" | "WAL_AES_GCM_KEY_ID" | "WAL_AES_GCM_HISTORICAL_KEYS_JSON", string>>;
+export type StorageEnvironment = Partial<Record<RequiredVariable | "RAPT_STORE_PREFIX" | "WAL_AES_GCM_KEY_ID" | "WAL_AES_GCM_HISTORICAL_KEYS_JSON" |
+  "WAL_CHECKPOINT_LEDGER_ID" | "WAL_CHECKPOINT_PUBLIC_KEY_PEM" | "WAL_CHECKPOINT_PRIVATE_KEY_PEM", string>>;
+
+function checkpointKeys(env: StorageEnvironment): CheckpointKeys | undefined {
+  const { WAL_CHECKPOINT_LEDGER_ID: ledgerId, WAL_CHECKPOINT_PUBLIC_KEY_PEM: pub, WAL_CHECKPOINT_PRIVATE_KEY_PEM: priv } = env;
+  if (ledgerId === undefined && pub === undefined && priv === undefined) return;
+  if (!ledgerId?.trim()) throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_LEDGER_ID");
+  if (!pub?.trim()) throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_PUBLIC_KEY_PEM");
+  let publicKey;
+  try {
+    if (!pub.trim().startsWith("-----BEGIN PUBLIC KEY-----")) throw new Error();
+    publicKey = createPublicKey(pub);
+    if (publicKey.asymmetricKeyType !== "ed25519") throw new Error();
+  } catch { throw new RecoveryFailClosedError("Invalid WAL_CHECKPOINT_PUBLIC_KEY_PEM"); }
+  if (priv === undefined) return { ledgerId, publicKey };
+  try {
+    const privateKey = createPrivateKey(priv);
+    if (!publicKey.equals(createPublicKey(privateKey))) throw new Error();
+    return { ledgerId, publicKey, privateKey };
+  } catch { throw new RecoveryFailClosedError("Invalid WAL_CHECKPOINT_PRIVATE_KEY_PEM"); }
+}
 
 // Neither console inspection nor object/structured copies enumerate the
 // configuration. Access only the properties required by the S3 client.
@@ -45,10 +67,10 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
   for (const name of ["R2_BUCKET_WAL", "WITNESS_B_BUCKET"] as const) {
     const parts = required(name).toLowerCase().split(/[._-]/);
     const mixed = environment === "staging"
-      ? parts.some(part => /prod|prd|live/.test(part))
-      : parts.includes("staging");
+      ? /prod|prd|live/.exec(parts.join("."))?.[0]
+      : parts.includes("staging") && "staging";
     if (!parts.includes(environment) || mixed) {
-      throw new RecoveryFailClosedError(`Environment mismatch for ${name}`);
+      throw new RecoveryFailClosedError(`Environment mismatch for ${name}${mixed ? " contains " + mixed : ""}`);
     }
   }
   const key = required("WAL_AES_GCM_KEY_HEX");
@@ -94,10 +116,10 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
       throw new RecoveryFailClosedError("Invalid WAL_AES_GCM_HISTORICAL_KEYS_JSON");
     }
   }
-  return { r2: new StorageTarget(r2), b2: new StorageTarget(b2), cipher: new AesGcmPayloadCipher(keys, environment, active) };
+  return { checkpoints: checkpointKeys(env), r2: new StorageTarget(r2), b2: new StorageTarget(b2), cipher: new AesGcmPayloadCipher(keys, environment, active) };
 }
 
 export function createStoresFromEnv(env: StorageEnvironment = process.env, runtime?: StorageRuntime) {
-  const { r2, b2, cipher } = readStorageConfig(env);
-  return { logA: new R2ObjectStore(r2, runtime), witnessB: new B2WitnessStore(b2, runtime), cipher };
+  const { r2, b2, cipher, checkpoints } = readStorageConfig(env);
+  return { logA: new R2ObjectStore(r2, runtime), witnessB: new B2WitnessStore(b2, runtime), cipher, checkpoints };
 }

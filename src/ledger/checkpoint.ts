@@ -2,7 +2,7 @@ import { sign, verify, type KeyObject } from "node:crypto";
 import { z } from "zod";
 import { LogAEntrySchema, type LogAEntry } from "../contract/jan-v1-contract.js";
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
-import { RecoveryFailClosedError } from "./errors.js";
+import { LedgerIntegrityError, RecoveryFailClosedError } from "./errors.js";
 import { mapReads } from "./parallel.js";
 import { canonicalJson, sha256Hex, PreconditionFailedError, type ConditionalObjectStore, type PayloadCipher, type ReconstructedLedgerState } from "./wal.js";
 
@@ -26,9 +26,30 @@ const manifest = z.object({
 }).strict();
 
 const positions = z.array(z.tuple([z.string(), z.number().int().safe().positive()]));
+const refs = z.array(z.tuple([z.string(), z.number().int().safe().positive(), digest]));
+type Index = Map<string, { seq: number; hash: string }>;
+export interface OperationIndex {
+  proposed: Index;
+  decided: Index;
+  restricted: Index;
+}
+
+export function indexEntry(index: OperationIndex, entry: LogAEntry) {
+  const map = entry.kind === "PROPOSE" ? index.proposed : entry.kind === "RESTRICT" ? index.restricted : index.decided;
+  map.set(entry.op_id, { seq: entry.seq, hash: entry.entry_hash });
+}
+
+function encode(index: Index) {
+  return Array.from(index, ([id, { seq, hash }]) => [id, seq, hash]);
+}
+
+function restore(rows: z.infer<typeof refs>): Index {
+  return new Map(rows.map(([id, seq, hash]) => [id, { seq, hash }]));
+}
+
 const image = z.object({
   snapshot: z.record(z.unknown()),
-  operations: z.array(z.string()),
+  proposed: refs, decided: refs, restricted: refs,
   open: z.array(LogAEntrySchema),
   editions: positions,
   copies: positions,
@@ -36,7 +57,7 @@ const image = z.object({
 
 export interface Checkpoint {
   snapshot: SerializedBaselineSnapshot;
-  operations: Set<string>;
+  operations: OperationIndex;
   open: LogAEntry[];
   editions: Map<string, number>;
   copies: Map<string, number>;
@@ -54,7 +75,7 @@ const chunkContext = (op_id: string, epoch: number, index: number) =>
   ({ op_id, epoch, op_type: "CHECKPOINT_SEGMENT_" + index });
 
 function invalid(): never {
-  throw new RecoveryFailClosedError("Invalid signed checkpoint");
+  throw new LedgerIntegrityError("Invalid signed checkpoint");
 }
 
 export function serialize(cur: ReconstructedLedgerState): SerializedBaselineSnapshot {
@@ -75,9 +96,9 @@ export function capture(snapshot: SerializedBaselineSnapshot, entries: LogAEntry
   const open = new Map<string, LogAEntry>();
   const editions = new Map<string, number>();
   const copies = new Map<string, number>();
-  const operations = new Set<string>();
+  const operations: OperationIndex = { proposed: new Map(), decided: new Map(), restricted: new Map() };
   for (const e of entries) {
-    operations.add(e.op_id);
+    indexEntry(operations, e);
     if (e.kind === "PROPOSE") open.set(e.op_id, e);
     if (e.kind === "COMMIT" || e.kind === "ABORT") open.delete(e.op_id);
     if (e.op_type === "WITHDRAW_EDITION") editions.set(String(e.payload?.edition_id), e.seq);
@@ -128,7 +149,8 @@ export class Checkpoints {
     const { privateKey, ledgerId } = this.#keys;
     if (!privateKey) throw new RecoveryFailClosedError("Checkpoint signing key required");
     const { open, editions, copies, operations } = capture(snapshot, entries);
-    const data = Buffer.from(JSON.stringify({ snapshot, operations: [...operations], open: [...open.values()],
+    const data = Buffer.from(JSON.stringify({ snapshot, proposed: encode(operations.proposed),
+      decided: encode(operations.decided), restricted: encode(operations.restricted), open,
       editions: [...editions], copies: [...copies] }));
     const chunks: string[] = [];
     // Two base64 encodings (binary slice, then AES envelope) still fit below 4 MiB.
@@ -169,7 +191,8 @@ export class Checkpoints {
       const restored = image.parse(JSON.parse(Buffer.concat(parts).toString("utf8")));
       const snapshot = parseBaseline(restored.snapshot, proposal.seq, witnessedSeq);
       if (snapshot.checkpoint_seq !== checkpoint_seq) invalid();
-      return { snapshot, head, operations: new Set(restored.operations), open: restored.open,
+      return { snapshot, head, operations: { proposed: restore(restored.proposed),
+        decided: restore(restored.decided), restricted: restore(restored.restricted) }, open: restored.open,
         editions: new Map(restored.editions), copies: new Map(restored.copies) };
     } catch { return invalid(); }
   }
