@@ -68,9 +68,23 @@ jobs:
           fi
           node docs/ops/staging-guard.mjs preflight
 
+      - name: Compile provider drills
+        if: inputs.suite == 'all'
+        run: node_modules/.bin/tsc -p tests/staging
+
+      - name: Provider drills
+        id: providers
+        if: inputs.suite == 'all'
+        timeout-minutes: 10
+        env: *storage
+        run: |
+          export RAPT_LIVE_STAGING=1
+          source docs/ops/live-settings.sh load
+          node dist/staging/tests/staging/run.js
+
       - name: Live storage
         id: live
-        if: inputs.suite == 'live' || inputs.suite == 'all'
+        if: "!cancelled() && steps.guard.outcome == 'success' && (inputs.suite == 'live' || inputs.suite == 'all')"
         env: *storage
         run: |
           export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/live-failures.json"
@@ -104,6 +118,8 @@ jobs:
         id: gate
         if: "!cancelled() && steps.guard.outcome == 'success'"
         env:
+          PROVIDERS_OUTCOME: ${{ steps.providers.outcome }}
+          PROVIDER_DIGEST: ${{ steps.providers.outputs.digest }}
           LIVE_OUTCOME: ${{ steps.live.outcome }}
           CHAOS_OUTCOME: ${{ steps.chaos.outcome }}
           LOAD_OUTCOME: ${{ steps.load.outcome }}
