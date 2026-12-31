@@ -538,9 +538,9 @@ function publication() {
       nonce: "nonce", expires_at: new Date(Date.now() + 3600000).toISOString(), signature: "fixture",
     },
   });
-  const recover = () => coord.recoverOrEmergencyRollback({
+  const recover = (adapter?: PrimaryPublicationAdapter, recovered = true) => coord.recoverOrEmergencyRollback({
     newHolderId: "owner", newTokenId: "tok-new", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
-    rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: true, primaryPointerActivatedAndApprovalConsumed: true,
+    rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
     activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
   });
   return { fake, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
@@ -612,4 +612,70 @@ it("leaves a marker on a terminal failed promotion", async () => {
   };
   await expect(forward()).rejects.toBeInstanceOf(PublicationRejectedError);
   expect(JSON.parse(fake.r2.get(SHELL_LEASE_KEY)!.body).state).toBe("released");
+});
+
+it("recovers a witnessed pointer withdrawn between PROPOSE and COMMIT after a primary crash", async () => {
+  const { ledger, coord, forward, primary, recover, provider } = publication();
+  const commit = ledger.commitGrant.bind(ledger);
+  ledger.commitGrant = async params => {
+    await ledger.recordRestriction({ op_type: "WITHDRAW_EDITION", epoch: 1, op_id: "withdraw", payload: { edition_id: "ed" } });
+    return commit(params);
+  };
+  primary.activatePointerAndConsumeApproval = async () => { throw new Error("primary down"); };
+  await expect(forward()).rejects.toThrow("primary down");
+  const checkDenied = async () => {
+    const state = await ledger.reconstruct();
+    expect(state.withdrawnEditions.has("ed")).toBe(true);
+    expect(state.editions.has("ed")).toBe(false);
+  };
+  expect((await ledger.reconstruct()).witnessedSeq).toBe(3);
+  await checkDenied();
+  expect((await recover(primary)).status).toBe("blocked_pending_primary_activation");
+  expect(provider.rollbackCalls).toEqual([]);
+  expect(await coord.readLease()).not.toBeNull();
+  await checkDenied();
+  primary.isPointerActivatedAndApprovalConsumed = async id => id === "approval";
+  expect((await recover(primary)).status).toBe("rolled_back");
+  expect(await coord.readLease()).toBeNull();
+  await checkDenied();
+});
+
+it.each(["bundle", "approval", "unconsumed", "missing", "unwitnessed"])("freezes on %s COMMIT evidence", async fault => {
+  const { ledger, forward, primary, recover, coord, provider } = publication();
+  primary.activatePointerAndConsumeApproval = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const reconstruct = ledger.reconstruct.bind(ledger);
+  ledger.reconstruct = async () => {
+    const state = await reconstruct();
+    const pointer = state.editions.get("ed")!;
+    if (fault === "bundle") pointer.bundle_sha256 = sha256Hex("different");
+    if (fault === "approval") {
+      pointer.approval_id = "other";
+      state.consumedApprovals.add("other");
+    }
+    if (fault === "unconsumed") state.consumedApprovals.clear();
+    if (fault === "unwitnessed") state.witnessedSeq = 1;
+    return state;
+  };
+  if (fault === "missing") ledger.findSequencedDecisionForOp = async () => null;
+  await expect(recover()).rejects.toBeInstanceOf(SettlementFreezeError);
+  expect(provider.rollbackCalls).toEqual([]);
+  expect(await coord.readLease()).not.toBeNull();
+});
+
+it("drives a COMMIT arriving between decision lookup and reconstruction and reports it while primary is down", async () => {
+  const { ledger, forward, recover, provider } = publication();
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const get = ledger.getDecision.bind(ledger);
+  ledger.getDecision = async id => {
+    const decision = await get(id);
+    ledger.getDecision = get;
+    await ledger.writeAtomicDecision({ decision: "COMMIT", op_id: id, ref_seq: 1 });
+    return decision;
+  };
+  expect(await recover(undefined, false)).toMatchObject({
+    status: "blocked_pending_primary_activation", drivenCommits: ["forward"],
+  });
+  expect(provider.rollbackCalls).toEqual([]);
 });

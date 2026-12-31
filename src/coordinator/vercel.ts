@@ -545,7 +545,8 @@ export class SerializedShellCoordinator {
     // Step 3: MANDATORY §2.2 Global Gate — inspect atomic decision mutex for intent.op_id
     const decObj = await this.ledger.getDecision(intent.op_id);
     let state = await this.ledger.reconstruct();
-    if (decObj?.record.decision === "COMMIT") {
+    if (decObj?.record.decision === "COMMIT" || state.orphanedDecisions.get(intent.op_id)?.decision === "COMMIT" ||
+        state.pendingLogACommits.has(intent.op_id)) {
       // A delayed holder can seal a COMMIT after step 2. Do not invite
       // primary activation until the exact pointer is witnessed.
       if (state.pendingLogACommits.has(intent.op_id)) {
@@ -554,16 +555,21 @@ export class SerializedShellCoordinator {
         state = await this.ledger.reconstruct();
       }
       const payload = await this.ledger.getProposalPayload(intent.op_id);
-      const pointer = typeof payload?.edition_id === "string" ? state.editions.get(payload.edition_id) : undefined;
-      if (state.pendingLogACommits.has(intent.op_id) || !pointer || !pointer.approval_id ||
-          pointer.approval_id !== payload?.approval_id || pointer.bundle_sha256 !== payload.bundle_sha256 ||
-          !state.consumedApprovals.has(pointer.approval_id)) {
+      const sequenced = await this.ledger.findSequencedDecisionForOp(intent.op_id);
+      const approvalId = typeof payload?.approval_id === "string" && payload.approval_id.trim() ? payload.approval_id : undefined;
+      const editionId = typeof payload?.edition_id === "string" ? payload.edition_id : undefined;
+      const pointer = editionId ? state.editions.get(editionId) : undefined;
+      // Withdrawal can suppress the pointer during replay without undoing the COMMIT.
+      const matches = pointer && pointer.approval_id === approvalId && pointer.bundle_sha256 === payload?.bundle_sha256;
+      if (state.pendingLogACommits.has(intent.op_id) || sequenced?.kind !== "COMMIT" || sequenced.seq > state.witnessedSeq ||
+          !approvalId || !state.consumedApprovals.has(approvalId) || !editionId ||
+          (!matches && !state.withdrawnEditions.has(editionId))) {
         throw new SettlementFreezeError("COMMIT not confirmed for this pointer. Lease retained.");
       }
       let verifiedActivated = false;
       if (params.primaryDbRecovered) {
         if (params.primary) {
-          verifiedActivated = await params.primary.isPointerActivatedAndApprovalConsumed(pointer.approval_id);
+          verifiedActivated = await params.primary.isPointerActivatedAndApprovalConsumed(approvalId);
         } else {
           verifiedActivated = Boolean(params.primaryPointerActivatedAndApprovalConsumed);
         }
