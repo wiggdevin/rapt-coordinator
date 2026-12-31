@@ -44,19 +44,17 @@ export class CardlyFulfillmentAdapter implements PrintFulfillmentAdapter {
 
   private async request(path: string, body?: object, context?: PrintRequest, key?: string) {
     if (!this.config.apiKey) throw new PrintFailure("configuration");
-    const response = await requestJson(this.config, "https://api.card.ly/v2/orders" + path, {
+    return requestJson(this.config, "https://api.card.ly/v2/orders" + path, {
       "API-Key": this.config.apiKey, "Content-Type": "text/json", ...(key && { "Idempotency-Key": key }),
     }, body, context, !!key);
-    const { testMode } = parse(z.object({ testMode: z.unknown() }), response);
-    if ((testMode === undefined || typeof testMode === "boolean") && Boolean(testMode) !== Boolean(this.config.testMode))
-      throw new PrintFailure("configuration");
-    return response;
   }
 
   private envelope(response: unknown) {
-    return parse(z.object({
+    const reply = parse(z.object({
       state: z.object({ status: z.enum(["OK", "WARN"]) }), testMode: z.boolean().optional(), data: z.unknown(),
     }), response);
+    if (Boolean(reply.testMode) !== Boolean(this.config.testMode)) throw new PrintFailure("configuration");
+    return reply;
   }
 
   private async line(job: PrintJob, signal?: AbortSignal) {
@@ -98,7 +96,7 @@ export class CardlyFulfillmentAdapter implements PrintFulfillmentAdapter {
     } catch (error) {
       if (!(error instanceof PrintFailure)) throw error;
       return { vendor: this.vendor, clientOrderId: job.client_order_id, vendorOrderId: identity.data.data.order.id,
-        status: "accepted", attention: "unknown_status" } as const;
+        status: "accepted", attention: error.code === "configuration" ? "vendor_issues" : "unknown_status" } as const;
     }
   }
 

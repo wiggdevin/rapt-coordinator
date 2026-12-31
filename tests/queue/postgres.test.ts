@@ -28,7 +28,8 @@ function freshSchema() {
 }
 const wait = { timeout: 30000, interval: 100 };
 if (!url) console.warn("Skipping print Postgres integration and burst tests: DATABASE_DIRECT_URL and DATABASE_URL are unset");
-describe.skipIf(!url)("pg-boss print queue", () => {
+// PostgreSQL startup and worker polling must fit inside the test deadline, too.
+describe.skipIf(!url)("pg-boss print queue", { timeout: wait.timeout + 5000 }, () => {
   afterEach(async () => {
     await Promise.all(queues.splice(0).map(q => q.stop()));
     const admin = new Client({ connectionString: url });
@@ -128,8 +129,8 @@ describe.skipIf(!url)("pg-boss print queue", () => {
   it("shares vendor limits across processes and respects Retry-After", async () => {
     freshSchema();
     const options = { limits: {
-      prodigi: { concurrency: 1, requestsPerHour: 36000 },
-      cardly: { concurrency: 1, requestsPerHour: 36000 },
+      prodigi: { concurrency: 1, requestsPerHour: 12000 },
+      cardly: { concurrency: 1, requestsPerHour: 12000 },
     } };
     const first = await open(options);
     const second = await open(options);
@@ -157,7 +158,7 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     expect(peak).toBe(1);
     expect(calls.prodigi[1]! - calls.prodigi[0]!).toBeGreaterThanOrEqual(4250);
     expect(attempts[1]! - attempts[0]!).toBeGreaterThanOrEqual(4250);
-    expect(calls.cardly[2]! - calls.cardly[0]!).toBeGreaterThanOrEqual(180);
+    expect(calls.cardly[2]! - calls.cardly[0]!).toBeGreaterThanOrEqual(450);
   }, 35000);
 
   it("waits for running handlers during shutdown and refuses active cancellation", async () => {
@@ -167,11 +168,13 @@ describe.skipIf(!url)("pg-boss print queue", () => {
     let finished = false;
     await q.enqueue(task);
     await q.work(async () => { await gate.promise; finished = true; });
-    await vi.waitFor(async () => expect((await q.stats()).active).toBe(1));
-    expect(await q.cancel(task)).toBe(false);
-    const stop = q.stop();
-    gate.resolve();
-    await stop;
+    try {
+      await vi.waitFor(async () => expect((await q.stats()).active).toBe(1), wait);
+      expect(await q.cancel(task)).toBe(false);
+      const stop = q.stop();
+      gate.resolve();
+      await stop;
+    } finally { gate.resolve(); }
     queues.pop();
     expect(finished).toBe(true);
     expect((await (await open()).stats()).active).toBe(0);
@@ -271,7 +274,7 @@ describe.skipIf(!url)("pg-boss print queue", () => {
       await attempt.beforeRequest();
     });
     await waiting.promise;
-    await vi.waitFor(async () => expect((await query(`SELECT 1 FROM ${schema}.vendor_rate WHERE available_at>now()+interval '12 seconds'`)).length).toBe(1));
+    await vi.waitFor(async () => expect((await query(`SELECT 1 FROM ${schema}.vendor_rate WHERE available_at>now()+interval '12 seconds'`)).length).toBe(1), wait);
     const start = Date.now();
     await q.stop();
     queues.pop();
@@ -282,16 +285,96 @@ describe.skipIf(!url)("pg-boss print queue", () => {
   });
 });
 
+it("checks direct endpoints against the installed pg driver without connecting", async () => {
+  const base = "postgresql://localhost:5432/db";
+  const socket = "postgresql:///db?host=/var/run/postgresql";
+  const local: [string, number] = ["localhost", 5432];
+  const cases: [raw: string, expected?: [string, number], pgPort?: string | null][] = [
+    ["postgresql://p%6fstgres.example.invalid:5432/db?x=a b"],
+    [base + "?h%6fst=other&x=a b"],
+    ["postgresql://localhost/db?port=5432&p%6frt=5433&x=a b"],
+    ["postgresql://localhost/db?%70ort=5432&x=a b", local],
+    [base + "?p%6frt=5432&x=a b"], ["postgresql://localhost/db?p%6frt=5432&x=a b"],
+    ["postgresql:///db?h%6fst=localhost&port=5432&x=a b"],
+    [base + "?h%6fst=localhost&p%6frt=5432&x=%zz"],
+    ["postgresql://db%2Dpooler.example.invalid:5432/db"],
+    ["postgresql://db%2d%70%6f%6f%6c%65%72%2eexample.invalid:5432/db"],
+    [base + "?host=%25zz"],
+    ["postgresql://my%5fdb.example.invalid:5432/db", ["my_db.example.invalid", 5432]],
+    ["postgresql://host1,db-pooler.example.invalid:5432/db"],
+    ["postgresql://host1:5432,host2:6432/db"],
+    ["postgresql://host1,host2:5432/db", ["host1,host2", 5432]],
+    ["postgresql://user@/db"], ["postgresql://:5432/db"], ["postgresql:///db?HOST=localhost"],
+    ["postgresql:///db?host=&host=localhost"], ["postgresql://?port=5432"],
+    ["postgresql://localhost/db", undefined, "06432"], ["postgresql://localhost/db", undefined, " 6432 "],
+    ["postgresql://localhost/db", undefined, "+6432"], ["postgresql://localhost/db", undefined, "6543"],
+    [socket, ["/var/run/postgresql", 5432], "5432"], [socket, ["/var/run/postgresql", 5432], null],
+    [socket], ["socket:/var/run/postgresql?db=mydb"],
+    [base + "?port=5432,5433", local], [base + "?port=5432, 5433"], [base + "?port=,5432"], [base + "?port=5432,"],
+    [base + "?PORT=6432"], [base + "?HOST=db-pooler.example.invalid"], [base + "?PGBOUNCER=1"],
+    ["postgresql://localhost/db?PORT=5432", local, "5432"], ["postgresql://localhost/db?PORT=5432"],
+    [base + "?port=5432&port=06432"], [base + "?port=5432&port="],
+    [base + "?host=good&host=db-pooler.example.invalid"], [base + "?pgbouncer=false&pgbouncer=true"],
+    [base + "?port=5432&port=5433", ["localhost", 5433]],
+    [base + "?host=one&host=two", ["two", 5432]],
+  ];
+  for (const separator of [" ", "%"]) {
+    const password = randomUUID() + separator + "test";
+    cases.push([`postgresql://user:${password}@localhost:5432/db`, local]);
+  }
+  try {
+    vi.stubEnv("PGHOST", "db-pooler.example.invalid");
+    for (const [index, [raw, expected, pgPort = "6432"]] of cases.entries()) {
+      vi.stubEnv("PGPORT", pgPort ?? undefined);
+      vi.stubEnv("DATABASE_DIRECT_URL", raw);
+      // The driver may itself refuse a malformed URL. Never report connection strings.
+      let resolved: [string, number] | undefined;
+      try {
+        const client = new Client({ connectionString: raw });
+        resolved = [client.host, client.port];
+      } catch { /* invalid inputs must also fail the guard */ }
+      // max=0 stops construction immediately after URL validation.
+      const result = await PostgresPrintQueue.open({ max: 0 }).catch((error: Error) => error.message);
+      expect.soft(result, `endpoint case ${index}`).toBe(expected ? "Invalid print worker options" : "Direct Postgres connection required");
+      if (expected) {
+        const url = new URL(raw);
+        const host = url.searchParams.getAll("host").at(-1) || decodeURIComponent(url.hostname);
+        const port = url.searchParams.getAll("port").at(-1) || url.port || pgPort || "5432";
+        expect.soft([host, parseInt(port, 10)], `URL case ${index}`).toEqual(expected);
+        expect.soft(resolved, `driver case ${index}`).toEqual(expected);
+      }
+    }
+  } finally { vi.unstubAllEnvs(); }
+});
+
 it("rejects livelocking limits, transaction poolers and production fallback", async () => {
   try {
+    vi.stubEnv("PGPORT", "5432");
     vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://localhost/db");
     await expect(PostgresPrintQueue.open({ limits: { prodigi: { concurrency: 4, requestsPerHour: 60 } } })).rejects.toThrow(/expiry/);
     for (const options of [{ expireSeconds: NaN }, { stopTimeoutMs: -5 }, { stopTimeoutMs: 999 }])
       await expect.soft(PostgresPrintQueue.open(options)).rejects.toThrow(/Invalid print worker/);
     for (const host of ["localhost/db?POOL_MODE=transaction", "localhost/db?PgBouncer=true",
-      "localhost:6432/db", "localhost/db?PORT=6432", "db-pooler.example.invalid/db", "localhost/db?pool_mode=TRANSACTION", "localhost:6543/db", "localhost/db?pgbouncer=true"]) {
+      "localhost:6432/db", "localhost/db?PORT=6432", "localhost/db?HOST=db-pooler.example.invalid",
+      "db%2dpooler.example.invalid/db", "db-pooler%2eexample.invalid/db", "db%zz.invalid/db",
+      "localhost/db?pgbouncer=%20true", "localhost/db?pool_mode=%20transaction",
+      "localhost/db?port=5432&port=6432", "localhost/db?port=6543&port=5432",
+      "localhost/db?host=db%2dpooler.example.invalid", "localhost/db?host=%ff",
+      "/db", "/db?host=", "/db?HOST=localhost", "/db?host=localhost&host=",
+      ...["06432", "%2b6432", "6432.0", "6432x", "06432,5432", "5432,06432", "06543", "5432,,5432"]
+        .flatMap(port => [`localhost/db?port=${port}`, `localhost:${port}/db`]),
+      "localhost/db?port=5432,6432", "localhost/db?Port=6543%2C5432",
+      "db-pooler.example.invalid/db", "localhost/db?pool_mode=TRANSACTION", "localhost:6543/db", "localhost/db?pgbouncer=true"]) {
       vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://" + host);
-      await expect(PostgresPrintQueue.open()).rejects.toThrow(/Direct Postgres/);
+      // A failed guard must not reach a real connection during this test.
+      await expect(PostgresPrintQueue.open({ max: 0 })).rejects.toThrow(/Direct Postgres/);
+    }
+    vi.stubEnv("PGPORT", "6432");
+    vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://localhost/db");
+    await expect(PostgresPrintQueue.open({ max: 0 })).rejects.toThrow(/Direct Postgres/);
+    for (const direct of ["localhost:5432/db", "/db?host=%2Ftmp&port=5432", "localhost/db?port=5432,5433"]) {
+      vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://" + direct);
+      await expect(PostgresPrintQueue.open({ max: 0 })).rejects.toThrow(/Invalid print worker/);
     }
     vi.stubEnv("NODE_ENV", "production");
     vi.stubEnv("DATABASE_DIRECT_URL", undefined);
