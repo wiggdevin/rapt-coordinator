@@ -154,12 +154,12 @@ export class Checkpoints {
     }
   }
 
-  async prepare(snapshot: SerializedBaselineSnapshot, entries: LogAEntry[], op_id: string, epoch: number) {
+  async prepare(snapshot: SerializedBaselineSnapshot, entries: LogAEntry[], op_id: string, epoch: number, superseded?: Set<string>) {
     const { privateKey, ledgerId } = this.#keys;
     if (!privateKey) throw new RecoveryFailClosedError("Checkpoint signing key required");
     const { open, editions, copies, operations } = capture(snapshot, entries);
     const data = Buffer.from(JSON.stringify({ snapshot, proposed: encode(operations.proposed),
-      decided: encode(operations.decided), restricted: encode(operations.restricted), open,
+      decided: encode(operations.decided), restricted: encode(operations.restricted), open: open.filter(e => !superseded?.has(e.op_id)),
       editions: [...editions], copies: [...copies] }));
     const chunks: string[] = [];
     const size = this.segmentBytes;

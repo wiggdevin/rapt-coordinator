@@ -189,3 +189,29 @@ describe("recovery", () => {
     expect(fake.conditionalB2Writes).toBe(0);
   });
 });
+
+describe("VersionedWitnessStore.getRecord", () => {
+  it("checks only the requested key and never substitutes a point for verified history", async () => {
+    const { fake, witnessB } = fakeStores();
+    for (let i = 0; i < 5; i++) fake.addVersion(key(7), canonicalJson(head(7)));
+    expect(await witnessB.getRecord(7)).toEqual(head(7));
+    expect(fake.requests.filter(r => r.key === key(7) && r.versionId)).toHaveLength(5);
+    await expect(witnessB.commitHead(head(8), [await witnessB.getRecord(7)])).rejects.toThrow(/gap/);
+    expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
+    fake.addVersion(key(7), canonicalJson({ ...head(7), epoch: 2 }));
+    await expect(witnessB.getRecord(7)).rejects.toThrow(/fork/);
+  });
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])("rejects invalid sequence %s before I/O", async seq => {
+    const { fake, witnessB } = fakeStores();
+    await expect(witnessB.getRecord(seq)).rejects.toThrow(/Invalid witness sequence/);
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it.each(["missing", "deleted", "malformed", "noncanonical", "wrong sequence"])("rejects %s records", async fault => {
+    const { fake, witnessB } = fakeStores();
+    const body = fault === "malformed" ? "{" : canonicalJson(head(fault === "wrong sequence" ? 2 : 1));
+    if (fault !== "missing") fake.addVersion(key(1), body + (fault === "noncanonical" ? " " : ""), fault === "deleted");
+    await expect(witnessB.getRecord(1)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  });
+});

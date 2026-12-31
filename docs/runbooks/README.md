@@ -56,8 +56,9 @@ production outside the coordinator. Cutting off access is different:
 
 These are the payload key, `WAL_AES_GCM_KEY_HEX`, and the checkpoint signing
 key. The Lead makes each one, saves it in the owner's
-password vault first, and only then saves it in the GitHub environment. This
-setup step is the one exception to the rule above on live credentials.
+password vault first, and only then saves it in the GitHub environment. The edge
+manifest keys follow the same order ([edge keys](edge-manifest-key-rotation.md)).
+These setup steps are the only exceptions to the rule above on live credentials.
 
 - The second copy of each key lives in the owner's vault.
 - **A key that exists only in GitHub is a setup fault.** A saved GitHub secret
@@ -159,6 +160,12 @@ resets them at the provider. Record that as not proven and escalate.
 | A copy of an order's media turns up after its `FINAL` receipt | [A copy found after a `FINAL` receipt](copy-found-after-final.md) |
 | Failing webhooks, a paid order not marked, a refunded or disputed card still playing | [Webhook backlog](webhook-backlog.md) |
 | A storage key is leaked, expiring or rejected | [Storage credential rotation](storage-credential-rotation.md) |
+| A secret was printed into a log, commit, chat or screen | [A secret was printed into a log](leaked-secret.md) |
+| `Payload authentication failed`, or the payload key leaked, is lost or is due | [Ledger payload key](payload-key-rotation.md) |
+| A checkpoint signing key question, or `Full audit required after ...` after a settings change | [Checkpoint signing key](checkpoint-key-rotation.md) |
+| An edge manifest key or the edge R2 token (`rapt-private` #5) | [Edge manifest keys](edge-manifest-key-rotation.md) |
+| A Stripe API key or webhook secret | [Payment keys](payment-key-rotation.md) |
+| A Resend API key or webhook secret (`rapt-private` #5) | [Mail keys](mail-key-rotation.md) |
 | A red "Staging drills" run | [A failed staging drill](failed-staging-drill.md) |
 | The staging drills are about to run for the first time | [First staging drill day](first-staging-drill-day.md) |
 
