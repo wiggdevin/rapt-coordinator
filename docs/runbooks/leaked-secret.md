@@ -61,6 +61,8 @@ Follow this page even when a scan is green or the value is masked.
 ## By name
 
 "Once #11 lands" and similar mean the secret exists only after that pull request.
+`rapt-private` #4 and #5 closed without merging. If a secret marked with one of
+them leaked anyway, revoke what you can and escalate.
 
 | Secret | Do first | Then |
 | --- | --- | --- |
@@ -68,17 +70,17 @@ Follow this page even when a scan is green or the value is masked.
 | `WITNESS_B_ACCESS_KEY_ID` + `WITNESS_B_SECRET_ACCESS_KEY` | Delete the key in Backblaze | [Storage credential rotation](storage-credential-rotation.md) |
 | `RAPT_OPS_R2_...`, `RAPT_OPS_WITNESS_B_...` (once #11 lands) | Delete the key in Cloudflare or Backblaze | Escalate for a new read-only key |
 | `WAL_AES_GCM_KEY_HEX`, `WAL_AES_GCM_HISTORICAL_KEYS_JSON` | Cannot be revoked: restrict who can read the storage | [Payload key](payload-key-rotation.md) |
-| `WAL_CHECKPOINT_PRIVATE_KEY_PEM` | Cannot be revoked: stop the issuer | [Checkpoint key](checkpoint-key-rotation.md). Make a new pair only if no checkpoint was ever issued or tried |
+| `WAL_CHECKPOINT_PRIVATE_KEY_PEM` | Cannot be revoked: stop the issuer and take the key off every process that writes a COMMIT or ABORT | [Checkpoint key](checkpoint-key-rotation.md). Make a new pair only if no checkpoint, COMMIT or ABORT was ever signed or tried |
 | Edge publisher and media R2 token (`rapt-private` #5) | Revoke the token in Cloudflare | [Edge keys](edge-manifest-key-rotation.md#the-r2-token-for-the-edge-and-media-buckets) |
 | `EDGE_MANIFEST_ES256_PRIVATE_KEY`, `EDGE_MANIFEST_SIGNING_KEY` (`rapt-private` #5) | Cannot be revoked: escalate. It needs player or publisher releases | [Edge keys](edge-manifest-key-rotation.md). The Lead or owner creates the replacement by hand and saves it in the owner's password vault first |
-| Signed media link | Nothing to revoke: it dies within 5 minutes | If links keep leaking, stop what logs them. Ask the owner before revoking the edge R2 token: it takes every card down |
+| Signed media link | Nothing to revoke. Do not assume that it has expired: escalate | If links keep leaking, stop what logs them. Ask the owner before revoking the edge R2 token: it takes every card down |
 | Stripe API key or webhook secret | Expire the key, or roll the secret, in Stripe | [Payment keys](payment-key-rotation.md) |
 | `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` | Delete the key, or rotate the signing secret, in Resend | [Mail keys](mail-key-rotation.md) |
 | Vercel token | The person who made it deletes it in Vercel | Check deployments and aliases for changes you did not make. If the token could deploy, or you find one, replace every secret kept in those projects. Otherwise replace at least those not marked sensitive: it could read them. Never change the ledger keys or the edge keys from this page: use their own pages. A held release may need [stuck shell lease](stuck-shell-lease.md) |
 | `PRODIGI_API_KEY`, Cardly key | Regenerate it at the vendor ([how](README.md#revoking-a-secret-by-hand)). For Cardly, first confirm how the configured account replaces a key: this is not verified | Treat the old key as live until it is shown to be refused. Check for orders you did not place. Key replacement can interrupt printing. Already accepted orders may continue. Check active, retrying and dead jobs, confirm urgent cancellations with the vendor and follow the [print vendor outage](print-vendor-outage.md) runbook. |
 | `PRINT_CALLBACK_TOKEN_SECRET`, `..._PREVIOUS` | Cannot be revoked at a provider: escalate. The replacement must also remove `..._PREVIOUS`. **Never put a leaked value there** | Once replaced, callbacks for earlier orders are refused. Polling should cover them while a print worker runs: check that it does |
 | One print callback address (`?token=...`) | Nothing to revoke: it can only make the service read that order again | Delete the log once checked |
-| `DATABASE_URL`, `DATABASE_DIRECT_URL` | Find out which role the leaked address names, then follow that row ([how](#revoke-at-the-provider-and-prove-it)). Do not go by the setting name. The app has its own login role (`rapt-private` #4), which a dashboard password reset does not change | Services stay down until the new one is in place. Once #4 lands, check people, passkeys, sessions and invites for anything you cannot explain, and escalate anything you find |
+| `DATABASE_URL`, `DATABASE_DIRECT_URL` | Find out which role the leaked address names, then follow that row ([how](#revoke-at-the-provider-and-prove-it)). Do not go by the setting name. | Services stay down until the new one is in place. Check the database for changes you did not make, and escalate anything you find |
 | Owner recovery token (`rapt-private` #4) | Do not use it. Escalate at once. If the recovery has not been run with it, tell the operator not to run it. If it has, have the authorized recovery run again with a new token, which ends the old invite and removes the owner's passkeys | Check enrollments and sessions for changes you did not make, and escalate anything you find |
 | `BETTER_AUTH_SECRET` (`rapt-private` #4) | Cannot be revoked at a provider: escalate to have it replaced. Signed-in operators then sign in again | Check that `BETTER_AUTH_SECRETS` and `AUTH_SECRET` are unset |
 | Console session cookie (`rapt-private` #4) | Sign that session out. If you cannot, escalate to have `BETTER_AUTH_SECRET` replaced | Check what that operator approved |
