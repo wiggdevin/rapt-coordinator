@@ -248,14 +248,18 @@ function tokenLabel(id: string, token: string) {
   return id === token ? "unlabelled" : id;
 }
 
-function checkRollbackMinimums(target: string, state: ReconstructedLedgerState, active: string[] = []) {
+function checkRollbackMinimums(
+  target: string, state: ReconstructedLedgerState, active: string[] = [], mode: "takeover" | "emergency" = "takeover",
+) {
   const minimums = [...active];
   for (const [id, edition] of state.editions) {
     if (!state.withdrawnEditions.has(id)) minimums.push(edition.min_shell_version);
   }
   for (const minimum of minimums) {
-    if (compareSemver(target, minimum) < 0) {
-      throw new IncompatibleShellError(`Target shell ${target} is older than required min_shell_version ${minimum}`);
+    if ((mode === "emergency" && !validShellVersion(minimum)) || compareSemver(target, minimum) < 0) {
+      throw new IncompatibleShellError(mode === "emergency"
+        ? `Invalid or incompatible emergency minimum ${minimum}`
+        : `Target shell ${target} is older than required min_shell_version ${minimum}`);
     }
   }
 }
@@ -474,6 +478,9 @@ export class SerializedShellCoordinator {
       token: params.token,
       retryBackoffMs: params.retryBackoffMs,
       beforeSend: async () => {
+        if ((await this.ledger.reconstruct()).epoch > approval.release_epoch) {
+          throw new PublicationRejectedError("Approval release epoch superseded");
+        }
         if (Date.parse(approval.expires_at) <= this.now().getTime()) {
           throw new PublicationRejectedError("Owner approval expired");
         }
@@ -888,6 +895,10 @@ export class SerializedShellCoordinator {
       }
     }
 
+    // A reinstatement can commit before the epoch is witnessed. Keep the original
+    // intent until the target is compatible with the witnessed editions.
+    checkRollbackMinimums(params.rollbackTargetShellVersion, await this.ledger.reconstruct(), params.activeEditionMinShellVersions);
+
     // A failed promotion can leave the requested previous deployment live.
     // Preserve the original identity for recovery because there is no new POST.
     const unchanged = intent.action === "PROMOTE" && priorSettlement.outcome !== "succeeded" &&
@@ -938,6 +949,9 @@ export class SerializedShellCoordinator {
         held = await this.journal.advance(held, "EPOCH_PENDING");
         const epoch_seq = await this.witnessRollbackEpoch(newEpoch, dispatch.context.epoch_op_id, params.primaryDbRecovered);
         held = await this.journal.advance(held, "EPOCH_WITNESSED", { epoch_seq });
+        checkRollbackMinimums(
+          params.rollbackTargetShellVersion, await this.ledger.reconstruct(), params.activeEditionMinShellVersions, "emergency",
+        );
       }
 
       // Step 7: Revalidate before changing pointers, then again before every POST.
@@ -1033,11 +1047,7 @@ export class SerializedShellCoordinator {
           state.orphanedDecisions.size || state.pendingLogACommits.size) {
         throw new SettlementFreezeError("Emergency ledger baseline is not confirmed");
       }
-      for (const minimum of [...params.activeEditionMinShellVersions, ...Array.from(state.editions.values(), e => e.min_shell_version)]) {
-        if (!validShellVersion(minimum) || compareSemver(auth.target_shell_version, minimum) < 0) {
-          throw new IncompatibleShellError(`Invalid or incompatible emergency minimum ${minimum}`);
-        }
-      }
+      checkRollbackMinimums(auth.target_shell_version, state, params.activeEditionMinShellVersions, "emergency");
       if (params.primaryDbRecovered) {
         // A previous rollback can remove the primary pointer while its edition remains in Log A.
         for (const { approval_id, release_epoch } of state.editions.values()) {

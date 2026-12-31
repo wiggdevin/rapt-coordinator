@@ -877,6 +877,31 @@ it("checks the approval epoch before validating a publication", async () => {
   expect(await f.coord.readLease()).toBeNull();
 });
 
+it.each(["first attempt", "conflict retry"])("checks the approval epoch at dispatch (%s)", async attempt => {
+  const f = publication();
+  const advance = () => f.ledger.recordRestriction({
+    op_type: "EPOCH_INCREMENT", epoch: 2, op_id: "advance", payload: { new_epoch: 2 },
+  });
+  const promote = vi.spyOn(f.provider, "promote");
+  if (attempt === "first attempt") {
+    const write = f.logA.putIfAbsent.bind(f.logA);
+    vi.spyOn(f.logA, "putIfAbsent").mockImplementation(async (key, body) => {
+      const result = await write(key, body);
+      if (key === SHELL_LEASE_KEY) await advance();
+      return result;
+    });
+  } else {
+    promote.mockImplementationOnce(async () => {
+      await advance();
+      return { status: 409 };
+    });
+  }
+  await expect(f.forward()).rejects.toBeInstanceOf(PublicationRejectedError);
+  expect(promote).toHaveBeenCalledTimes(attempt === "first attempt" ? 0 : 1);
+  expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe(attempt === "first attempt" ? "PREPARED" : "REJECTED");
+  expect(f.provider.productionDeploymentId).toBe("dpl-A");
+});
+
 it("checks approval expiry between lease acquisition and dispatch", async () => {
   const f = publication();
   const request = f.request();
@@ -1642,6 +1667,42 @@ async function proposeEdition(ledger: TwoPhaseLedger) {
   return { op_id: "edition", epoch: 1, ref_seq: entry.seq };
 }
 
+async function withdrawEdition(ledger: TwoPhaseLedger) {
+  await ledger.recordRestriction({ op_type: "WITHDRAW_EDITION", epoch: 1, op_id: "withdraw", payload: { edition_id: "ed" } });
+}
+
+function reinstateBeforeEpoch(ledger: TwoPhaseLedger) {
+  const record = ledger.recordRestriction.bind(ledger);
+  vi.spyOn(ledger, "recordRestriction").mockImplementationOnce(async request => {
+    expect(request.op_type).toBe("EPOCH_INCREMENT");
+    const { entry } = await ledger.proposeGrant({
+      op_id: "restore", op_type: "REINSTATE_EDITION", epoch: 1, payload: { edition_id: "ed" },
+    });
+    await ledger.commitGrant({ op_id: "restore", epoch: 1, ref_seq: entry.seq });
+    return record(request);
+  });
+}
+
+it("checks an edition reinstatement before takeover changes pointers", async () => {
+  const f = await heldMutation("PROMOTE");
+  await f.ledger.commitGrant(await proposeEdition(f.ledger));
+  await withdrawEdition(f.ledger);
+  reinstateBeforeEpoch(f.ledger);
+  const revert = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback");
+  await expect(f.recover(f.primary)).rejects.toBeInstanceOf(IncompatibleShellError);
+  const state = await f.ledger.reconstruct();
+  expect(state.epoch).toBe(2);
+  expect(state.witnessedSeq).toBe(state.logASeq);
+  expect(state.withdrawnEditions.has("ed")).toBe(false);
+  expect(revert).not.toHaveBeenCalled();
+  expect(f.provider.rollbackCalls).toEqual([]);
+  expect((await f.coord.readLease())?.lease.intent).toEqual(f.intent);
+  await expect(f.coord.recoverOrEmergencyRollback({
+    ...successor("dpl-C", f.primary), rollbackTargetShellVersion: "2.0.0",
+  })).resolves.toMatchObject({ status: "rolled_back", productionDeploymentId: "dpl-C" });
+  expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+});
+
 it("checks the edition minimum of a COMMIT completed during reconciliation", async () => {
   const f = await heldMutation("PROMOTE");
   await f.ledger.writeAtomicDecision({ ...await proposeEdition(f.ledger), decision: "COMMIT" });
@@ -1653,8 +1714,8 @@ it("checks the edition minimum of a COMMIT completed during reconciliation", asy
   expect(f.provider.rollbackCalls).toEqual([]);
 });
 
-it.each(["match", "other target", "failed"])("settles only a matching completed rollback (%s)", async mode => {
-  const f = await heldMutation("ROLLBACK");
+it.each(["match", "other target", "failed", "promote"])("settles only a matching completed rollback (%s)", async mode => {
+  const f = await heldMutation(mode === "promote" ? "PROMOTE" : "ROLLBACK");
   await f.ledger.commitGrant(await proposeEdition(f.ledger));
   if (mode === "failed") f.provider.lastAliasRequest!.jobStatus = "failed";
   const held = await f.coord.readLease();
@@ -2044,6 +2105,32 @@ describe("standalone emergency rollback", () => {
     await expect(f.run()).rejects.toBeInstanceOf(reason === "compatibility" ? IncompatibleShellError : SettlementFreezeError);
     expect(await f.coord.readLease()).toBeNull();
     expect(f.provider.rollbackCalls).toEqual([]);
+  });
+
+  it("excludes a withdrawn minimum from standalone rollback", async () => {
+    const f = emergency();
+    await f.forward("2.0.0");
+    await withdrawEdition(f.ledger);
+    Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: 1 });
+    await expect(f.run()).resolves.toMatchObject({ status: "rolled_back", newEpoch: 2 });
+    expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("checks an edition reinstatement before standalone rollback changes pointers", async () => {
+    const f = emergency();
+    await f.forward("2.0.0");
+    await withdrawEdition(f.ledger);
+    Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: 1 });
+    reinstateBeforeEpoch(f.ledger);
+    const revert = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback");
+    await expect(f.run()).rejects.toBeInstanceOf(IncompatibleShellError);
+    const state = await f.ledger.reconstruct();
+    expect(state.epoch).toBe(2);
+    expect(state.witnessedSeq).toBe(state.logASeq);
+    expect(revert).not.toHaveBeenCalled();
+    expect(f.provider.rollbackCalls).toEqual([]);
+    expect(await f.coord.readLease()).toBeNull();
   });
 
   it("rolls back with a witnessed epoch and no pointer write when authorized offline", async () => {
