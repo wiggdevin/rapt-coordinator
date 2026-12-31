@@ -9,7 +9,8 @@ Checked with `main` `eb7b788`.
 
 - `chaos` and `all` are red: the gate says `Missing <path>` for each drill file
   and `chaos: no tests found (or all skipped)`.
-- `all` stays red until a provider step exists. None does yet. The gate says
+- `all` runs a provider step against the real staging providers. A drill
+  without an accepted proof keeps `all` red, and the gate says
   `Incomplete provider evidence. See summary.json`.
 - `live` passed once on `main`, at `749ef44`. That is not proof for a later
   commit. The workflow makes the checkpoint settings for each run. Do not add
@@ -68,7 +69,7 @@ check these names by hand.
 | `<suite>: missing or invalid report` | No report, a crash, or a test file in an unexpected place. |
 | `Load budget missed: <key>` | A number in `load-thresholds.json` was not met. |
 | `Missing or invalid load metrics` | The ten numbers were not written correctly. |
-| `Incomplete provider evidence. See summary.json` | `all` only. `provider_proofs.issues` in `summary.json` lists why. Every `all` run prints it until a provider step exists. Keep the gate failed. |
+| `Incomplete provider evidence. See summary.json` | `all` only. `provider_proofs.issues` in `summary.json` lists why. An `all` run prints it while any drill has no accepted proof. Keep the gate failed. |
 
 A line ending `allowed skip` is not a failure.
 

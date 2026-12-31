@@ -1,8 +1,9 @@
 # Edge manifest key rotation and recovery
 
-**`rapt-private` #5 closed without merging. Its publisher, settings and signed
-media links are not on `main`.** This page was written from its `3eccc4e`: do
-not rely on it for what `main` does. No publisher host, scheduled publish or
+**`rapt-private` #5 closed without merging.** `main` now contains the edge
+signer, reference derivation, manifest verification and the publisher library,
+but no publisher host, scheduled publication or signed media-link service. This
+page was written from #5's `3eccc4e`: do not rely on it for what `main` does. No
 player exists yet.
 
 | Setting | What it does |

@@ -11,7 +11,7 @@ from running the `chaos` and `load` steps and the gate locally.
 `749ef44`. That is not proof for a later commit.
 `chaos` stays red until all ten drill files are on `main` (section 4), and
 `load` passes in a local run.
-`all` needs both, plus a provider step that does not exist yet.
+`all` needs both, plus an accepted provider proof for each of the ten drills.
 
 ## 1. Before the first dispatch
 
@@ -55,7 +55,7 @@ before the next `live` or `all` run.
 
 **A green run is not yet a staging drill.** `chaos` and `load` run on in-memory
 stores today. A run counts only when the gate reports provider-backed evidence.
-The gate now requires it, but no provider step exists yet.
+The provider step in an `all` run writes it, one proof per drill.
 
 A green gate is an `all` run on `main` with every line true:
 
@@ -97,7 +97,7 @@ A suite with failed tests also prints `test step did not succeed`,
 The workflow makes new checkpoint settings for each `live` and `all` run. Do not
 add them to `staging` by hand.
 
-Until the provider step exists, `all` also prints
+While any drill has no accepted provider proof, `all` also prints
 `Incomplete provider evidence. See summary.json`.
 
 **Anything else is new.** That includes any failed test,
