@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { guardTransport, readOnlyObjects, readOnlyWitness } from "../../src/cli/readonly.js";
 import { InMemoryObjectStore, sha256Hex } from "../../src/ledger/wal.js";
 import { InMemoryWitnessStore } from "../../src/ledger/witness.js";
+import { R2ObjectStore } from "../../src/storage/index.js";
 
 const listen = (server: Server) =>
   new Promise<number>((resolve) => server.listen(0, "127.0.0.1", () => {
@@ -28,17 +29,20 @@ describe("the transport", () => {
     const guard = guardTransport({ timeoutMs: 7, now, fetch: async (sent) => (got = sent, new Response()) });
     const caller = new AbortController();
     const request = new Request("https://example.invalid/x", {
-      headers: { authorization: "fixture" }, redirect: "manual", signal: caller.signal,
+      headers: { authorization: "fixture" }, redirect: "follow", signal: caller.signal,
     });
     await guard.runtime.fetch!(request);
-    expect(got).toMatchObject({ url: "https://example.invalid/x", method: "GET", redirect: "error" });
+    expect(got).toMatchObject({ url: "https://example.invalid/x", method: "GET", redirect: "manual" });
     expect(got!.headers.get("authorization")).toBe("fixture");
     caller.abort();
     expect(got!.signal.aborted).toBe(true);
     expect(guard.runtime).toMatchObject({ timeoutMs: 7, now });
   });
 
-  it("serves a local store over plain HTTP, signature and all, and follows no redirect there", async () => {
+  it.each<[string, boolean, string]>([
+    ["a local store, over plain HTTP", true, "https"],
+    ["a store asked as it was signed", false, "http"],
+  ])("sends the signature and follows no redirect: %s", async (_name, plain, scheme) => {
     let followed = 0;
     let signature: string | undefined;
     const elsewhere = createServer((_request, response) => (followed++, response.end("{}")));
@@ -50,14 +54,34 @@ describe("the transport", () => {
     });
     const port = await listen(server);
     try {
-      const guard = guardTransport({}, true);
-      const signed = new Request(`https://127.0.0.1:${port}/bucket/key`, { headers: { authorization: "fixture" } });
-      await expect(guard.runtime.fetch!(signed)).rejects.toThrow();
+      const guard = guardTransport({}, plain);
+      const signed = new Request(`${scheme}://127.0.0.1:${port}/bucket/key`, { headers: { authorization: "fixture" } });
+      expect((await guard.runtime.fetch!(signed)).status).toBe(302);
       expect(signature).toBe("fixture");
       expect(followed).toBe(0);
     } finally {
       await stop(server);
       await stop(elsewhere);
+    }
+  });
+
+  it("leaves the client to refuse a redirect, at once and not as an outage", async () => {
+    let asked = 0;
+    const server = createServer((_request, response) => {
+      asked++;
+      response.writeHead(307, { location: "http://127.0.0.1:1/elsewhere" });
+      response.end();
+    });
+    const port = await listen(server);
+    try {
+      const store = new R2ObjectStore({
+        endpoint: `https://127.0.0.1:${port}`, region: "test", bucket: "bucket",
+        accessKeyId: "fixture", secretAccessKey: "fixture",
+      }, guardTransport({}, true).runtime);
+      await expect(store.get("key")).rejects.toThrow("Unsupported S3 response");
+      expect(asked).toBe(1);
+    } finally {
+      await stop(server);
     }
   });
 });

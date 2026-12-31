@@ -115,6 +115,25 @@ describe.each([
   }, 15_000);
 });
 
+describe("the copy the guard makes of a request it sends as signed", () => {
+  it("still passes an abort on after garbage has been collected", async () => {
+    const { received, port } = await stalled(() => {});
+    const caller = new AbortController();
+    const request = new Request(`http://127.0.0.1:${port}/`, { signal: caller.signal });
+    const guard = guardTransport();
+    const outcome = guard.runtime.fetch!(request).then(() => "answered", () => "aborted");
+    await received(1);
+    for (let i = 0; i < 10; i++) {
+      await delay(10);
+      collect();
+    }
+    caller.abort();
+    expect(await Promise.race([outcome, delay(2_000, "still waiting")])).toBe("aborted");
+    // Both held to here, as the budget holds its transport and the request of an attempt.
+    expect([request.method, guard.refused()]).toEqual(["GET", 0]);
+  }, 15_000);
+});
+
 /** The tests above pass by luck of what V8 keeps in a waiting frame; this asks for it outright. */
 describe("the Requests of an attempt", () => {
   it("are held until the body has been read, and then let go", async () => {

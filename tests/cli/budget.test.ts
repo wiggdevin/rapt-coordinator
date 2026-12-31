@@ -115,29 +115,97 @@ describe("the limits", () => {
   });
 
   it("calls a body cut off on the client's last attempt a budget stop, not an outage", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let sent = 0;
+      let third!: () => void;
+      const arrived = new Promise<void>((resolve) => {
+        third = resolve;
+      });
+      const reads = budget(async () => {
+        if (++sent < 3) throw new TypeError("reset");
+        third();
+        return hanging().response();
+      }, { milliseconds: 60_000 }, {
+        now: () => new Date(0), sleep: async () => {}, random: () => 0, timeoutMs: 120_000,
+      });
+      const failed = expect(client(reads.runtime).get("key")).rejects.toThrow(REACHED);
+      await arrived;
+      await delay(10);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await failed;
+      expect(sent).toBe(3);
+      expect(reads.spent()).toBe("time");
+      vi.useRealTimers();
+      await reads.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("calls a body that fails past the deadline, before its timer, a budget stop", async () => {
+    let time = 0;
     let sent = 0;
     const reads = budget(async () => {
       if (++sent < 3) throw new TypeError("reset");
-      return hanging().response();
-    }, { milliseconds: 50 }, { sleep: async () => {}, random: () => 0 });
+      return new Response(new ReadableStream({
+        pull(controller) {
+          time = 10_000;
+          controller.error(new TypeError("reset"));
+        },
+      }, { highWaterMark: 0 }));
+    }, { milliseconds: 5_000 }, { now: () => new Date(time), sleep: async () => {}, random: () => 0 });
     await expect(client(reads.runtime).get("key")).rejects.toThrow(REACHED);
     expect(sent).toBe(3);
-    expect(reads.spent()).toBe("time");
     await reads.close();
   });
 
+  /** A body whose cancellation ends when the test says so. */
+  function slow() {
+    let ends = () => {};
+    const response = () => new Response(new ReadableStream({
+      cancel: () => new Promise<void>((resolve) => {
+        ends = resolve;
+      }),
+    }));
+    return { response, end: () => ends() };
+  }
+
   it("frees the place of a cancelled body only once the cancellation has ended", async () => {
     let sent = 0;
-    const { seen, response } = hanging(40);
-    const reads = budget(async () => (sent++, response()), { concurrent: 1 });
+    const { response, end } = slow();
+    const reads = budget(async () => (sent++ ? new Response("{}") : response()), { concurrent: 1 });
     const first = await reads.runtime.fetch(ask());
     const second = reads.runtime.fetch(ask());
     void first.body!.cancel();
     await delay(10);
     expect(sent).toBe(1);
-    await second;
-    expect([sent, seen.cancelled]).toEqual([2, 1]);
+    end();
+    await (await second).text();
+    expect(sent).toBe(2);
     await reads.close();
+  });
+
+  it("holds the place of an answer that came too late until its body is cancelled", async () => {
+    let sent = 0;
+    let answer!: (response: Response) => void;
+    const { response, end } = slow();
+    // A fetch that does not heed the signal.
+    const reads = budget(() => (sent++ ? Promise.resolve(new Response("{}")) : new Promise((resolve) => {
+      answer = resolve;
+    })), { concurrent: 1 }, { timeoutMs: 20 });
+    const first = expect(reads.runtime.fetch(ask())).rejects.toThrow("timed out");
+    const second = reads.runtime.fetch(ask());
+    await first;
+    await delay(10);
+    expect(sent).toBe(1);
+    answer(response());
+    await delay(10);
+    expect(sent).toBe(1);
+    end();
+    await (await second).text();
+    expect(sent).toBe(2);
+    expect(await reads.close()).toBe(true);
   });
 
   it("ends a body nobody reads when its attempt times out, and frees the place", async () => {
@@ -413,13 +481,18 @@ describe("a wait", () => {
 
 describe("closing", () => {
   it("leaves no timer behind a cancellation that never ends", async () => {
-    const timers = () => process.getActiveResourcesInfo().filter((name) => name === "Timeout").length;
-    const before = timers();
-    const stuck = () => new Response(new ReadableStream({ cancel: () => new Promise<void>(() => {}) }));
-    const reads = budget(async () => stuck(), {}, { timeoutMs: 60_000 }, 10);
-    await reads.runtime.fetch(ask());
-    expect(await reads.close()).toBe(false);
-    expect(timers()).toBe(before);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stuck = () => new Response(new ReadableStream({ cancel: () => new Promise<void>(() => {}) }));
+      const reads = budget(async () => stuck(), {}, { timeoutMs: 60_000 }, 10);
+      await reads.runtime.fetch(ask());
+      const closing = reads.close();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(await closing).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("gives up after ten seconds by default", async () => {

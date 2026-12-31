@@ -91,7 +91,7 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
   };
   const timer = setTimeout(() => {
     expired = true;
-    exhaust("time");
+    abort();
   }, whole);
 
   const late = () => expired || now() - started > limits.milliseconds;
