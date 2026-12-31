@@ -3,11 +3,20 @@ import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ProdigiFulfillmentAdapter } from "../../../dist/print/index.js";
 
+// Independent of the queue configuration. Count all vendor calls, including confirmations.
+export const vendorCeiling = 700;
+export function slidingHour(requests, now) {
+  requests.push(now);
+  if (!(requests.at(-vendorCeiling - 1) > now - 3_600_000)) return 0;
+  // Refusals count too. Leave room for the next request.
+  return Math.ceil((requests.at(-vendorCeiling) + 3_600_000 - now) / 1000);
+}
+
 // No caller-controlled destination, provider settings, redirects or real artwork.
 export async function vendor(queue, db, schema, saved, smoke) {
   const created = new Map(), attempted = new Set(), expected = new Set(), shipped = new Set();
-  const pending = new Set(), terminalNotice = new Map(), requests = [], fulfilled = [];
-  const metrics = { posts: 0, duplicateOrders: 0, rateLimited: 0, unavailable: 0,
+  const pending = new Set(), terminalNotice = new Map(), requests = [], vendorRequests = [], fulfilled = [];
+  const metrics = { posts: 0, duplicateOrders: 0, rateLimited: 0, breaches: 0, unavailable: 0,
     lostReplies: 0, callbacks: 0, reversed: 0, errors: 0 };
   const table = schema + ".inbox";
   await db.query(`CREATE TABLE ${table} (ref text, seq int, primary key(ref, seq))`);
@@ -65,7 +74,14 @@ export async function vendor(queue, db, schema, saved, smoke) {
     const input = bytes ? JSON.parse(bytes) : {};
     const ref = input.merchantReference ?? searchParams.get("merchantReferences") ?? pathname.split("/").at(-1);
     const index = Number(ref);
-    if (pathname.endsWith("/orders")) requests.push(performance.now());
+    const now = performance.now();
+    if (pathname.endsWith("/orders")) requests.push(now);
+    const retry = slidingHour(vendorRequests, now);
+    if (!smoke && retry) {
+      metrics.breaches++;
+      res.setHeader("Retry-After", String(retry));
+      return send({}, 429);
+    }
     await sleep(smoke ? 15 : 120 + (index * 137) % 480);
     const existing = created.get(ref)?.order;
     if (req.method === "GET") {
@@ -119,12 +135,12 @@ export async function vendor(queue, db, schema, saved, smoke) {
     },
   });
   return {
-    adapter, pending, requests, fulfilled, shipped,
+    adapter, pending, requests, vendorRequests, fulfilled, shipped,
     async report() {
       const inbox = await db.query(`SELECT ref, seq FROM ${table}`);
       const received = new Set(inbox.rows.map(row => row.ref + ":" + row.seq));
       return { ...metrics, created: created.size, terminal: shipped.size, expectedEvents: expected.size,
-        receivedEvents: received.size, eventsLost: [...expected].filter(id => !received.has(id)).length };
+        receivedEvents: received.size, syntheticEventsLost: [...expected].filter(id => !received.has(id)).length };
     },
     async close() {
       stopping = true;
