@@ -9,8 +9,8 @@ Written against Target Architecture v2.7 and checked on 2026-12-31:
 | --- | --- | --- |
 | `main`, with PR 4 (real R2 and B2 stores), PR 5 (contract and staging drill workflow) and PR 6 (print queue) | Merged | `ef5476e` |
 | PR 7, simulated drills | Open | `b1a0174` |
-| PR 9, bounded reads and signed checkpoints | Open | `08d9edc` |
-| PR 10 (design) and PR 11 (code), read-only operator CLI | Open | `5fa877c`, `6b48a52` |
+| PR 9, bounded reads and signed checkpoints | Open | `9df9aad` |
+| PR 10 (design) and PR 11 (code), read-only operator CLI | Open | `11a7b56`, `9f03b40` |
 
 "PR 4" means a pull request in this repository. Pull requests in `rapt-private`
 are named as such. A step marked **confirm after merge** depends on an open pull
@@ -173,9 +173,9 @@ Do not write a script to stand in for it.
 reports `ok`. Its first version never holds the payload key, so it does not run
 `reconstruct()` with the cipher and compares no withdrawal or deletion (confirm
 after merge). It runs no `audit()` either. What it never checks is listed as
-`unchecked` and does not change the exit code. Once #9 lands, it also does not
-read `audit/fence.json`, so it cannot show that grants are stopped, and at PR 11
-`6b48a52` it cannot start on `staging` or `production` (confirm after merge).
+`unchecked` and does not change the exit code. Once #9 lands, it reports a
+raised fence as `audit_fence_present`, but it does not check the signed
+checkpoint segments (confirm after merge).
 
 The list below is what a full inspection must do before anyone reconciles or
 writes. It must:
