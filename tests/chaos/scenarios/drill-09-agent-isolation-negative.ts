@@ -30,6 +30,7 @@ const EDITION = "edition-fixture-9";
 const STAGING_ONLY = [
   "cloud consoles: the agent identity cannot sign in or assume an admin role",
   "Log A, Witness B and media buckets: the agent key is refused get, list, put and delete",
+  "agent_denied_edge requires R2 to deny the agent access to edge storage",
   "print vault: the agent identity cannot read composites or manifests",
   "Vercel: the agent token is refused live promote and rollback on the production project",
   "Component 6 HTTP endpoints: every endpoint answers 401 or 403 to the agent identity",

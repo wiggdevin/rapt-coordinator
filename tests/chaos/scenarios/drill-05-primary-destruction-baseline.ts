@@ -9,7 +9,8 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { WitnessHead } from "../../../src/contract/jan-v1-contract.js";
-import { StorageUnavailableError } from "../../../src/ledger/errors.js";
+import { Checkpoints } from "../../../src/ledger/checkpoint.js";
+import { LedgerIntegrityError, PayloadDecryptionError, StorageUnavailableError } from "../../../src/ledger/errors.js";
 import {
   AesGcmPayloadCipher,
   InMemoryObjectStore,
@@ -357,29 +358,56 @@ export function defineDrill05(stores: StoreFactory): void {
       evidence.restores_verified! += 1;
     });
 
-    // Signed checkpoints need range listing and ranged witness history, which the chaos fakes do not
-    // offer, so this case runs on the source's in-memory stores with those two methods added.
-    it("signed recovery with the payload key rejects a wrong public key or altered segment", async () => {
+    // A failed integrity audit can fence the whole log. Start each case with its own verified history.
+    async function signedRecovery() {
       const log = new RangeLog();
       const witness = new RangeWitness();
       const cipher = new AesGcmPayloadCipher(randomBytes(32), "staging", "drill-05-signed");
       const keys = { ledgerId: "drill-05", ...generateKeyPairSync("ed25519") };
       const open = (checkpoints: CheckpointKeys) => new TwoPhaseLedger(log, witness, { cipher, checkpoints });
-      const writer = open(keys);
-      await run(writer, null, [{ publish: ED.alpha }, { checkpoint: 1 }, { withdraw: ED.alpha }]);
-      const segments = await log.list("checkpoint-segments/");
-      expect(segments.length).toBeGreaterThan(0);
-
+      await run(open(keys), null, [{ publish: ED.alpha }, { checkpoint: 1 }, { withdraw: ED.alpha }]);
       const recovery: CheckpointKeys = { ledgerId: keys.ledgerId, publicKey: keys.publicKey };
       const restored = await open(recovery).reconstruct();
       expect(restored.editions.has(ED.alpha)).toBe(true);
       expect(restored.withdrawnEditions.has(ED.alpha)).toBe(true);
 
-      await expectNoState(open({ ledgerId: keys.ledgerId, publicKey: generateKeyPairSync("ed25519").publicKey }));
-      const segment = (await log.get(segments[0]!))!;
-      await log.putIfMatch(segments[0]!, segment.body.slice(0, -4) + "AAAA", segment.etag);
-      await expectNoState(open(recovery));
-      evidence.signed_restores_verified = 1;
+      expect(await log.get("audit/fence.json")).toBeNull();
+      evidence.signed_restores_verified = (evidence.signed_restores_verified ?? 0) + 1;
+      return { log, cipher, open, recovery, witnessedSeq: restored.witnessedSeq };
+    }
+
+    async function expectIntegrityFailure(result: Promise<unknown>, message: string) {
+      await expect(result).rejects.toBeInstanceOf(LedgerIntegrityError);
+      await expect(result).rejects.toMatchObject({ message });
+    }
+
+    it("signed recovery rejects the publication decision under a wrong public key", async () => {
+      const { log, open, recovery } = await signedRecovery();
+      const reader = open({ ...recovery, publicKey: generateKeyPairSync("ed25519").publicKey });
+      await expectIntegrityFailure(reader.reconstruct(), `Atomic decision mutex mismatch for op-pub-${ED.alpha}-r1`);
+      expect(await log.get("audit/fence.json")).not.toBeNull();
+    });
+
+    it("signed recovery rejects a changed segment digest even when its encrypted envelope still parses", async () => {
+      const { log, open, recovery } = await signedRecovery();
+      const [key] = await log.list("checkpoint-segments/");
+      expect(key).toBeDefined();
+      const segment = (await log.get(key!))!;
+      // JSON whitespace changes the stored bytes without invalidating the encrypted payload.
+      await log.putIfMatch(key!, segment.body + "\n", segment.etag);
+      await expectIntegrityFailure(open(recovery).reconstruct(), "Invalid signed checkpoint");
+    });
+
+    it("the checkpoint signature itself must verify under the recovery public key", async () => {
+      const { log, cipher, open, recovery, witnessedSeq } = await signedRecovery();
+      const reader = open(recovery);
+      const proposal = (await reader.findProposalForOp("op-ckpt-1"))!;
+      const manifest = await reader.getProposalPayload(proposal.op_id);
+      // Load the same witnessed manifest directly so decision verification cannot mask the result.
+      const load = (keys: CheckpointKeys) => new Checkpoints(log, cipher, keys).load(manifest, proposal, witnessedSeq);
+      await expect(load(recovery)).resolves.toMatchObject({ snapshot: { checkpoint_seq: proposal.seq - 1 } });
+      const wrong = { ...recovery, publicKey: generateKeyPairSync("ed25519").publicKey };
+      await expectIntegrityFailure(load(wrong), "Invalid signed checkpoint");
     });
 
     it.each([
@@ -455,11 +483,16 @@ export function defineDrill05(stores: StoreFactory): void {
     it("a wrong key prevents recovery and checkpoint writes, and missing or short keys are rejected", async () => {
       const { w } = await encrypted();
       const written = await w.logA.snapshot();
-      const host = await freshHost(w, new AesGcmPayloadCipher(randomBytes(32), "staging"));
-      await expectNoState(host.ledger);
-      await expect(host.ledger.writeBaselineCheckpoint(1, "op-ckpt-wrong-key")).rejects.toThrow();
-      expect(await host.logA.snapshot()).toEqual(written);
-      expect(host.witness.history).toEqual([]);
+      const wrong = new AesGcmPayloadCipher(randomBytes(32), "staging");
+      const host = await freshHost(w, wrong);
+      await expect(host.ledger.reconstruct()).rejects.toBeInstanceOf(PayloadDecryptionError);
+      // A reader remembers a payload key failure. Test issuance without that prior error.
+      const issuer = await freshHost(w, wrong);
+      await expect(issuer.ledger.writeBaselineCheckpoint(1, "op-ckpt-wrong-key")).rejects.toBeInstanceOf(PayloadDecryptionError);
+      for (const copy of [host, issuer]) {
+        expect(await copy.logA.snapshot()).toEqual(written);
+        expect(copy.witness.history).toEqual([]);
+      }
       expect(() => new TwoPhaseLedger(host.logA, host.witness, { now: w.clock.now } as never)).toThrow(
         /Payload cipher required/,
       );
