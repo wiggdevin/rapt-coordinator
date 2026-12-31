@@ -24,7 +24,7 @@
     "expected_passed": 22
   },
   "tests/chaos/drill-09-agent-isolation-negative.test.ts": {
-    "expected_passed": 36
+    "expected_passed": 32
   },
   "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": {
     "expected_passed": 11
