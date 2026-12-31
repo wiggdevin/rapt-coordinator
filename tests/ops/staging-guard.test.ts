@@ -110,11 +110,18 @@ it("reports only the setting name for encoded values, JSON escapes and URL compo
   expect(run("scan", env, false)).toBe("R2_SECRET_ACCESS_KEY");
 });
 
-it("keeps the main-only job read-only and installs without scripts", () => {
+it("keeps the main-only job and installs without scripts", () => {
   expect(workflow).toMatch(/^  drills:\n    if: github\.ref == 'refs\/heads\/main'$/m);
-  expect(workflow.match(/^[ \t]*permissions:/gm)).toHaveLength(1);
-  expect(workflow).toMatch(/^permissions:\n  contents: read\n\n/m);
   expect(workflow).toMatch(/^      - run: npm ci --ignore-scripts$/m);
+});
+
+it("allows only the read-only workflow permissions, including quoted keys", () => {
+  expect(workflow.match(/^[ \t]*(?:permissions|"permissions"|'permissions')[ \t]*:/gm)).toHaveLength(1);
+  expect(workflow).toMatch(/^permissions:\n  contents: read\n\n/m);
+});
+
+it("refuses continue-on-error anywhere in the workflow", () => {
+  expect(workflow).not.toContain("continue-on-error");
 });
 
 it.each(["live", "chaos", "load"])("requires assertions and both reporters for %s", suite => {
@@ -130,15 +137,27 @@ it.each(["chaos", "load"])("exports the staging flag before running %s", suite =
   expect(beforeRun).toMatch(/^ +export RAPT_LIVE_STAGING=1(?: |$)/m);
 });
 
-it.each([["guard", "preflight"], ["scan", "scan"]])("runs the exact %s command", (id, command) => {
-  const step = workflow.split("\n      - ").find(block => block.includes("id: " + id))!;
-  expect(step.trim().split("\n").at(-1)?.trim()).toBe("node docs/ops/staging-guard.mjs " + command);
+it("pins the guard run block through preflight", () => {
+  const step = workflow.split("\n      - ").find(block => block.includes("id: guard"))!;
+  expect(step.trimEnd().split("\n        run: |\n").slice(1)).toEqual([
+    `          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
+            umask 077
+            openssl rand -hex 32 > "$RUNNER_TEMP/wal-key"
+            export WAL_AES_GCM_KEY_HEX
+            WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+          fi
+          node docs/ops/staging-guard.mjs preflight`,
+  ]);
+});
+
+it("runs the exact scan command", () => {
+  const step = workflow.split("\n      - ").find(block => block.includes("id: scan"))!;
+  expect(step.trim().split("\n").at(-1)?.trim()).toBe("node docs/ops/staging-guard.mjs scan");
 });
 
 it("runs the exact gate command and uploads only scanned result JSON", () => {
   const steps = workflow.split("\n      - ");
   const gate = steps.find(step => step.includes("id: gate"));
-  expect(gate).not.toContain("continue-on-error:");
   expect(gate?.trim().split("\n").at(-1)?.trim()).toBe("run: node docs/ops/drill-gate.mjs");
   const uploads = steps.filter(step => step.startsWith("uses: actions/upload-artifact@"));
   expect(uploads).toHaveLength(1);

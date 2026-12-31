@@ -18,13 +18,16 @@ beforeEach(() => {
 afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
 // Keep the worker responsive to Vitest's task updates during nested test runs.
-async function report(suite: string) {
+async function report(suite: string, staging = true) {
   const folder = suite === "live" ? "storage/live" : suite;
   const child = spawn(process.execPath, [vitest, "run", "tests/" + folder + "/", "--passWithNoTests",
     "--expect.requireAssertions", "--reporter=json", "--reporter=" + reporter, "--outputFile.json=" + suite + ".json",
     "--maxWorkers=2", "--minWorkers=1"], {
     cwd, stdio: "ignore",
-    env: { PATH: process.env.PATH, RUNNER_TEMP: cwd, GITHUB_SHA: sha, RAPT_FAILURES_FILE: join(cwd, suite + "-failures.json") },
+    env: {
+      PATH: process.env.PATH, RUNNER_TEMP: cwd, GITHUB_SHA: sha, RAPT_FAILURES_FILE: join(cwd, suite + "-failures.json"),
+      RAPT_LIVE_STAGING: staging ? "1" : undefined,
+    },
   });
   await once(child, "close");
   return child.exitCode;
@@ -172,7 +175,8 @@ it.each([
   expect(check("chaos", false).stderr).toContain("unresolved_guarantees must be numeric zero");
 }, 30000);
 
-it.each(["complete", "other ref", "refs/heads/x/main", "missing customer day", "obsolete metric", "expected failure in findings"])(
+it.each(["complete", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
+  "missing customer day", "obsolete metric", "expected failure in findings"])(
   "checks all three suites in one attempt — %s", async scenario => {
     for (const file of drills) drill(file);
     writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
@@ -185,10 +189,14 @@ it.each(["complete", "other ref", "refs/heads/x/main", "missing customer day", "
       delete minimum.synthetic_orders_per_hour;
     }
     writeFileSync(join(cwd, "load-metrics.json"), JSON.stringify({ ...minimum, ...maximum }));
-    for (const suite of ["chaos", "live", "load"]) expect(await report(suite)).toBe(0);
+    for (const suite of ["chaos", "live", "load"]) {
+      const staging = !(suite === "load" && scenario === "missing load staging flag");
+      expect(await report(suite, staging)).toBe(0);
+    }
     const ref = scenario === "other ref" ? "refs/heads/other"
-      : scenario === "refs/heads/x/main" ? scenario : "refs/heads/main";
-    const { summary } = check("all", scenario === "complete" || ref !== "refs/heads/main", "success", ref);
+      : scenario.startsWith("refs/heads/") ? scenario : "refs/heads/main";
+    const { summary, stderr } = check("all", scenario === "complete" || ref !== "refs/heads/main", "success", ref);
+    if (scenario === "missing load staging flag") expect(stderr).toContain("load: staging flag was not set");
     expect(summary.deployment_gate).toBe(scenario === "complete");
     expect(summary.known_failures.count).toBe(scenario === "expected failure in findings" ? 1 : 0);
   }, 30000,

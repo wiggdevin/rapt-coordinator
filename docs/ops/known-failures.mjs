@@ -12,6 +12,7 @@ export default class KnownFailures {
         test.diagnostic()?.retryCount > 0 ? [{ index, name: test.fullName }] : []);
       return { file: module.moduleId, count: tests.length, failures, retried };
     });
-    writeFileSync(process.env.RAPT_FAILURES_FILE, JSON.stringify({ files, unhandled_errors: unhandledErrors.length }), { flag: "wx" });
+    const report = { files, unhandled_errors: unhandledErrors.length, staging: process.env.RAPT_LIVE_STAGING === "1" };
+    writeFileSync(process.env.RAPT_FAILURES_FILE, JSON.stringify(report), { flag: "wx" });
   }
 }
