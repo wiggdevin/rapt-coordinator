@@ -223,6 +223,8 @@ if (pgPort) {
     expect(Math.max(...Object.values<number>(requests))).toBeLessThan(2000);
     verifyCleanup();
     const dir = join(cwd, "provider-proofs");
+    const restriction = fake.requests.filter(r => /drill-03.*log\/seq-0+2\.json$/.test(r.key));
+    expect(restriction.slice(0, 2).map(r => r.method)).toEqual(["GET", "PUT"]);
     const files = readdirSync(dir).filter(name => /^drill-(03|05)-/.test(name)).sort();
     expect(files).toHaveLength(2);
     const proofs = files.map(name => JSON.parse(readFileSync(join(dir, name), "utf8")));
