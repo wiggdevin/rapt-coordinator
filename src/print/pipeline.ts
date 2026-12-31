@@ -93,7 +93,7 @@ export class AcceptancePending extends Error {
 
 export function printHandler(router: PrintRouter, store: PrintStore, queue: QueuePort): PrintHandler {
   return async (task, key, signal, attempt) => {
-    const context = { signal, generation: task.generation, beforeRequest: attempt.beforeRequest };
+    const context = { signal, generation: task.generation, beforeRequest: attempt.beforeRequest, dispatch: attempt.dispatch };
     const adapter = router.adapter(task.vendor);
     let saved = await store.order(task, signal);
     signal.throwIfAborted();

@@ -195,7 +195,11 @@ The decision document budgets 1,000 Prodigi requests/hour. The shared
 worker defaults to 700/hour and four concurrent jobs. Cardly uses a
 provisional 500/hour and two. Configure `limits[vendor]` with concurrency
 and requestsPerHour. Four calls at full concurrency must fit in half a
-lease. A shared Retry-After blocks subsequent calls for at most one hour.
+lease. The shared Retry-After hold begins when the vendor cooldown commits
+and lasts until the recorded deadline, at most one hour. Requests already
+started cannot be recalled. The PostgreSQL worker holds a shared vendor
+row lock for the final check and start of fetch, releasing it before waiting
+for the response.
 A cooldown delays queued vendor jobs before loading media. A racing claim,
 a long clock displacement or a pending acceptance is deferred atomically
 under the same singleton key with a fresh physical ID. The new row preserves
@@ -222,7 +226,9 @@ The accelerated local burst measures crash recovery, not production speed.
 context), lookup(clientOrderId, context), optional lookupByVendorId(id,
 clientOrderId, context), cancel(id, context), verifyWebhook(body, token)
 and requestDeletion(id). `PrintRequest` supplies generation, signal,
-beforeRequest and beforeSubmit. Forward the worker context unmodified.
+beforeRequest, beforeSubmit and optional dispatch. Forward the worker context
+unmodified. After the submission check, dispatch starts fetch synchronously
+under the vendor cooldown lock.
 An in-flight POST may finish after lease loss. Preserve the response.
 Order results and verified events may carry attention and shipments.
 Persist every non-cancelled shipment. Only HTTPS tracking links are copied
