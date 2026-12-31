@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
 import { DecisionProof } from "../../src/ledger/decision.js";
 import { entryKey } from "../../src/ledger/protocol.js";
-import { SupersededByEpochError, canonicalJson, decisionKey, sha256Hex, TwoPhaseLedger, type CacheEvent } from "../../src/ledger/wal.js";
+import { canonicalJson, decisionKey, sha256Hex, TwoPhaseLedger, type CacheEvent } from "../../src/ledger/wal.js";
 import { fakeStores, runtime } from "./fakes.js";
 
 const keys = () => ({ ledgerId: "proof-test", ...generateKeyPairSync("ed25519") });
@@ -133,7 +133,7 @@ it("sealing an ABORT across epochs uses the current epoch, while a stale COMMIT 
   const { writer, ref, fake } = await fixture(true);
   await writer.recordRestriction({ epoch: 2, op_id: "bump", op_type: "EPOCH_INCREMENT", payload: { new_epoch: 2 } });
   await expect(writer.writeAtomicDecision({ decision: "COMMIT", op_id: ref.op_id, ref_seq: ref.ref_seq }))
-    .rejects.toBeInstanceOf(SupersededByEpochError);
+    .rejects.toMatchObject({ name: "SupersededByEpochError", epoch: 2 });
   expect(fake.r2.has(decisionKey(ref.op_id))).toBe(false);
   expect((await writer.abortGrant(ref)).entry.epoch).toBe(2);
   expect((await writer.getDecision(ref.op_id))?.epoch).toBe(2);
@@ -182,7 +182,7 @@ it("checkpoint issuance retires an overtaken decision and recovers after a futur
   put.mockRestore();
   await writer.recordRestriction(bump);
   await expect(writer.writeBaselineCheckpoint(3, "new")).rejects.toThrow(/ahead/);
-  await expect(writer.writeBaselineCheckpoint(2, "old")).rejects.toBeInstanceOf(SupersededByEpochError);
+  await expect(writer.writeBaselineCheckpoint(2, "old")).rejects.toMatchObject({ name: "SupersededByEpochError", epoch: 2 });
   await writer.writeBaselineCheckpoint(2, "new");
   expect(fake.r2.has("pending/old.json")).toBe(false);
   expect(await open().ledger.reconstruct()).toEqual(await writer.audit());

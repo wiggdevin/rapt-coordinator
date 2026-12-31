@@ -32,6 +32,7 @@ import { RestrictPayloadSchemas, decode, atSeq, height, checkEpoch, checkIds, ch
 
 export class PreconditionFailedError extends Error {
   readonly status = 412;
+  readonly epoch?: number;
   constructor(message: string) {
     super(message);
     this.name = "PreconditionFailedError";
@@ -41,21 +42,21 @@ export class PreconditionFailedError extends Error {
 export * from "./cipher.js";
 export * from "./errors.js";
 
-export class SupersededByEpochError extends PreconditionFailedError {
+class SupersededByEpochError extends PreconditionFailedError {
   override name = "SupersededByEpochError";
-  constructor(readonly epoch: number) { super(`Operation superseded by epoch ${epoch}`); }
+  constructor(override readonly epoch: number) { super(`Operation superseded by epoch ${epoch}`); }
 }
 
 class OccupiedDecisionError extends PreconditionFailedError {}
 class DecisionMismatch extends LedgerIntegrityError {}
 
 type AbortRequest = { epoch: number; op_id: string; ref_seq?: number; ref_intent_id?: string };
-export type AbortOutcome =
+type AbortOutcome =
   | { sealed: true; entry: LogAEntry; witnessHead: WitnessHead }
   | { sealed: false; reason: "occupied_without_valid_proof" | "no_signing_key" }
   | { sealed: false; reason: "superseded"; epoch: number };
 
-export type DecisionOutcome =
+type DecisionOutcome =
   | { status: "absent" | "invalid" }
   | { status: "superseded"; epoch: number }
   | { status: "sequenced" | "pending"; decision: VerifiedDecision };
