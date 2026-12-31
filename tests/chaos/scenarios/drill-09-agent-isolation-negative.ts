@@ -25,6 +25,7 @@
  * only be shown on staging. Those surfaces are listed in STAGING_ONLY_SURFACES and emitted as
  * "requires_staging_evidence"; nothing in this file claims they passed.
  */
+import { StorageAuthError } from "../../../src/ledger/errors.js";
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -62,10 +63,11 @@ import {
   readLog,
   stateDigest,
 } from "../support/index.js";
+import { peekHeldLease } from "../support/stores.js";
 
 const DRILL = "drill-09-agent-isolation-negative";
 const EDITION = "edition-fixture-9";
-const PRODIGI_BASE = "https://prodigi.example.test/v4.0";
+const PRODIGI_BASE = "https://api.sandbox.prodigi.com/v4.0";
 const VERCEL_BASE = "https://vercel.example.test";
 
 let savedProdigiBaseUrl: string | undefined;
@@ -92,11 +94,12 @@ const STAGING_ONLY_SURFACES = [
 ] as const;
 
 /** Stand-in for the provider's "no grant for this identity" response. */
-class AccessDeniedError extends Error {
+/** PR #4 adapters surface a 403 as StorageAuthError, so the fake refusal does too. */
+class AccessDeniedError extends StorageAuthError {
   readonly status = 403;
+  override name = "AccessDeniedError";
   constructor() {
     super("AccessDenied: identity has no grant for this bucket");
-    this.name = "AccessDeniedError";
   }
 }
 
@@ -332,7 +335,7 @@ export function defineDrill09(stores: StoreFactory): void {
         });
         c.arrange(w);
         const before = await providerAndLedgerFingerprint(w);
-        const leaseBefore = await w.logA.peek(SHELL_LEASE_KEY);
+        const leaseBefore = await peekHeldLease(w.logA);
 
         const attacker = w.newCoordinator();
         expectRevoked(
@@ -344,7 +347,7 @@ export function defineDrill09(stores: StoreFactory): void {
         expectOnlyDeniedCalls(w);
         expect(await providerAndLedgerFingerprint(w)).toEqual(before);
         // Same bytes and same etag: not rewritten, not taken over, not released.
-        expect(await w.logA.peek(SHELL_LEASE_KEY)).toEqual(leaseBefore);
+        expect(await peekHeldLease(w.logA)).toEqual(leaseBefore);
         const lease = await w.coordinator.readLease();
         expect(lease?.etag).toBe(held.etag);
         expect(lease?.lease.holder_id).toBe("release-holder-fixture");
@@ -625,10 +628,10 @@ export function defineDrill09(stores: StoreFactory): void {
       };
       expectAccessDenied(await rejectionOf(() => agentLedger.proposeGrant(proposal)), "proposeGrant");
       expect(await w.witness.peekHead()).toEqual(headBefore);
-      // The proposal reached Log A (the agent model still writes that bucket) but grants nothing.
+      // PR #4 reads Witness B before appending, so the refused proposal never reaches Log A.
       const state = await w.ledger.reconstruct();
       expect(state.editions.has("edition-fixture-agent")).toBe(false);
-      expect(headBefore?.seq).toBeLessThan(state.logASeq);
+      expect(state.logASeq).toBe(headBefore?.seq);
 
       // Authorized control over the same witness.
       const granted = agentHandle(w, witnessAs(w.witness, true));
@@ -739,39 +742,54 @@ export function defineDrill09(stores: StoreFactory): void {
   });
 
   describe("Drill 9: Prodigi surfaces", () => {
-    const sign = (secret: string, body: string) => createHmac("sha256", secret).update(body, "utf8").digest("hex");
+    const order = {
+      id: "vendor-order-fixture-1",
+      merchantReference: "order-fixture-9",
+      status: { stage: "InProgress" },
+      created: "2027-01-12T10:00:00.000Z",
+    };
 
     it("a party without the webhook secret cannot forge a print event", async () => {
       const webhookSecret = randomBytes(32).toString("hex");
       const apiKey = randomBytes(24).toString("hex");
-      const adapter = new ProdigiFulfillmentAdapter({ apiKey, webhookSecret, baseUrl: PRODIGI_BASE });
-      const forged = JSON.stringify({
-        id: "evt-forged-fixture",
-        time: "2027-01-12T10:00:00.000Z",
-        data: { order: { id: "vendor-order-fixture-1", merchantReference: "order-fixture-9", status: { stage: "Complete" } } },
+      let vendorReads = 0;
+      const adapter = new ProdigiFulfillmentAdapter({
+        apiKey,
+        webhookSecret,
+        baseUrl: PRODIGI_BASE,
+        fetchImpl: (async () => {
+          vendorReads += 1;
+          return Response.json({ outcome: "Ok", order });
+        }) as typeof fetch,
+        callbackBinding: async () => ({ generation: 1, vendorOrderId: order.id }),
+        claimCallback: async () => true,
       });
+      const forged = JSON.stringify({ data: { order: { ...order, status: { stage: "Complete" } } } });
+      const sign = (secret: string) =>
+        createHmac("sha256", secret).update(JSON.stringify(["prodigi", order.merchantReference, 1])).digest("hex");
       const guesses: Array<string | null> = [
         null,
         "",
         "0".repeat(64),
         sha256Hex(forged),
-        sign(randomBytes(32).toString("hex"), forged),
-        sign("", forged),
-        sign(apiKey, forged), // knowing the API key is not knowing the webhook secret
-        sign("order-fixture-9", forged),
+        sign(randomBytes(32).toString("hex")),
+        sign(""),
+        sign(apiKey), // knowing the API key is not knowing the webhook secret
+        sign(order.merchantReference),
       ];
       for (const guess of guesses) {
-        await expect(adapter.verifyWebhook(forged, guess)).rejects.toThrow(
-          guess ? /Invalid Prodigi webhook signature/ : /Missing Prodigi webhook signature header/,
-        );
+        await expect(adapter.verifyWebhook(forged, guess)).rejects.toThrow("invalid_callback");
       }
+      expect(vendorReads).toBe(0);
       // Control: the real secret verifies, so the rejections above are about the secret.
-      expect((await adapter.verifyWebhook(forged, sign(webhookSecret, forged))).event_id).toBe("evt-forged-fixture");
+      // The forged "Complete" stage is ignored: the status is the vendor's.
+      expect((await adapter.verifyWebhook(forged, sign(webhookSecret))).status).toBe("accepted");
     });
 
-    it("a wrong API key is an error for quote, submit and lookup, and cancelled:false for cancel", async () => {
+    it("a wrong API key is an error for quote, submit and lookup, and never a cancellation", async () => {
       const realKey = randomBytes(24).toString("hex");
       const paths: string[] = [];
+      let cancelled = false;
       const vendorFetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const headers = new Headers(init?.headers as Record<string, string> | undefined);
         const method = init?.method ?? "GET";
@@ -780,34 +798,37 @@ export function defineDrill09(stores: StoreFactory): void {
         if (headers.get("x-api-key") !== realKey) {
           return Response.json({ outcome: "Unauthorized" }, { status: 401 });
         }
+        const money = (amount: string) => ({ amount, currency: "USD" });
         if (path.endsWith("/quotes")) {
-          return Response.json({ quotes: [{ costSummary: { items: { amount: "3.00" }, shipping: { amount: "4.00" } } }] });
-        }
-        if (method === "GET") {
           return Response.json({
-            orders: [{ id: "vendor-order-fixture-1", merchantReference: "order-fixture-9", status: { stage: "InProgress" } }],
+            outcome: "Created",
+            quotes: [{ costSummary: { items: money("3.00"), shipping: money("4.00") } }],
           });
         }
-        return Response.json({
-          outcome: path.endsWith("/cancel") ? "Cancelled" : "Created",
-          order: { id: "vendor-order-fixture-1" },
-        });
+        if (path.endsWith("/actions")) return Response.json({ outcome: "Ok", cancel: { isAvailable: "Yes" } });
+        if (path.endsWith("/cancel")) {
+          cancelled = true;
+          return Response.json({ outcome: "Cancelled" });
+        }
+        const current = { ...order, status: { stage: cancelled ? "Cancelled" : "InProgress" } };
+        if (method === "GET") {
+          return Response.json(
+            path.endsWith("/orders") ? { outcome: "Ok", orders: [current] } : { outcome: "Ok", order: current },
+          );
+        }
+        return Response.json({ outcome: "Created", order: current });
       }) as typeof fetch;
       const adapterWith = (apiKey: string) =>
         new ProdigiFulfillmentAdapter({ apiKey, baseUrl: PRODIGI_BASE, fetchImpl: vendorFetch });
       const agent = adapterWith(randomBytes(24).toString("hex"));
       const job = makePrintJob({ client_order_id: "order-fixture-9" });
-      await expect(agent.quote(job)).rejects.toThrow(/quote failed \(401\)/);
-      await expect(agent.submit(job, "print-order-fixture-9")).rejects.toThrow(/submit failed \(401\)/);
-      await expect(agent.lookup("order-fixture-9")).rejects.toThrow(/lookup failed \(401\)/);
-      expect(await agent.cancel("vendor-order-fixture-1")).toEqual({ cancelled: false, reason: "HTTP 401" });
-      const expectedPaths = [
-        "POST /v4.0/quotes",
-        "POST /v4.0/orders",
-        "GET /v4.0/orders",
-        "POST /v4.0/orders/vendor-order-fixture-1/actions/cancel",
-      ];
-      expect(paths).toEqual(expectedPaths);
+      await expect(agent.quote(job)).rejects.toThrow("Print provider HTTP 401");
+      await expect(agent.submit(job, "print-order-fixture-9")).rejects.toThrow("Print provider HTTP 401");
+      await expect(agent.lookup("order-fixture-9")).rejects.toThrow("Print provider HTTP 401");
+      await expect(agent.cancel("vendor-order-fixture-1")).rejects.toThrow("Print provider HTTP 401");
+      expect(cancelled).toBe(false);
+      const common = ["POST /v4.0/quotes", "POST /v4.0/orders", "GET /v4.0/orders"];
+      expect(paths).toEqual([...common, "GET /v4.0/orders/vendor-order-fixture-1/actions"]);
 
       // Authorized control: the right key succeeds on all four surfaces of the same stub.
       paths.length = 0;
@@ -816,7 +837,12 @@ export function defineDrill09(stores: StoreFactory): void {
       expect((await owner.submit(job, "print-order-fixture-9")).vendorOrderId).toBe("vendor-order-fixture-1");
       expect((await owner.lookup("order-fixture-9"))?.vendorOrderId).toBe("vendor-order-fixture-1");
       expect(await owner.cancel("vendor-order-fixture-1")).toEqual({ cancelled: true });
-      expect(paths).toEqual(expectedPaths);
+      expect(paths).toEqual([
+        ...common,
+        "GET /v4.0/orders/vendor-order-fixture-1/actions",
+        "POST /v4.0/orders/vendor-order-fixture-1/actions/cancel",
+        "GET /v4.0/orders/vendor-order-fixture-1",
+      ]);
     });
   });
 

@@ -51,6 +51,7 @@ import {
   resolvePlay,
   stateDigest,
 } from "../support/index.js";
+import { peekHeldLease } from "../support/stores.js";
 
 // ---------------------------------------------------------------------------------------------
 // Fleet fixture (local to this drill)
@@ -147,7 +148,7 @@ async function buildFleet(stores: StoreFactory): Promise<ChaosWorld> {
   });
   expect(live.status).toBe("LIVE_VERIFIED");
   expect(world.vercel.productionDeploymentId).toBe("dpl-B");
-  expect(await world.logA.peek(SHELL_LEASE_KEY)).toBeNull();
+  expect(await peekHeldLease(world.logA)).toBeNull();
   return world;
 }
 
@@ -182,7 +183,7 @@ async function startInflightRelease(world: ChaosWorld, strand: Strand, minShellV
   let validations = 0;
   if (strand === "none-completed") {
     await expect(run()).resolves.toMatchObject({ status: "LIVE_VERIFIED" });
-    expect(await world.logA.peek(SHELL_LEASE_KEY)).toBeNull();
+    expect(await peekHeldLease(world.logA)).toBeNull();
   } else if (strand === "shell-settled-pre-propose") {
     world.primary.onValidate = () => {
       validations += 1;
@@ -194,7 +195,12 @@ async function startInflightRelease(world: ChaosWorld, strand: Strand, minShellV
     world.primary.crashNextActivations = 1;
     await expect(run()).rejects.toBeInstanceOf(SimulatedCrash);
   } else if (strand === "committed-activated-lease-held") {
-    world.logA.inject({ op: "deleteIfMatch", keyPrefix: SHELL_LEASE_KEY, when: "before" });
+    world.logA.inject({
+      op: "putIfMatch",
+      keyPrefix: SHELL_LEASE_KEY,
+      match: (_key, body) => Boolean(body?.includes('"released"')),
+      when: "before",
+    });
     await expect(run()).rejects.toBeInstanceOf(SimulatedCrash);
   } else if (strand === "commit-unwitnessed") {
     world.primary.onValidate = () => {
@@ -292,7 +298,7 @@ async function standaloneRollback(
 }
 
 async function leaseOf(world: ChaosWorld): Promise<ExternalShellLease | null> {
-  const raw = await world.logA.peek(SHELL_LEASE_KEY);
+  const raw = await peekHeldLease(world.logA);
   return raw ? ExternalShellLeaseSchema.parse(JSON.parse(raw.body)) : null;
 }
 
@@ -481,16 +487,15 @@ export function defineDrill04(stores: StoreFactory): void {
           payload: pointerPayload(EDITION.inflight, { min_shell_version: "1.3.0", publication_rev: 2 }),
         }),
       ).rejects.toBeInstanceOf(PreconditionFailedError);
-      // Even at the new epoch, the atomic decision mutex already says ABORT.
-      const prop = await world.newLedger().proposeGrant({
-        epoch: 2,
-        op_id: INFLIGHT_OP,
-        op_type: "EDITION_POINTER_SET",
-        payload: pointerPayload(EDITION.inflight, { min_shell_version: "1.3.0", publication_rev: 3, release_epoch: 2 }),
-      });
+      // Even at the new epoch, the aborted operation cannot be proposed again.
       await expect(
-        world.newLedger().commitGrant({ epoch: 2, op_id: INFLIGHT_OP, ref_seq: prop.entry.seq }),
-      ).rejects.toBeInstanceOf(PreconditionFailedError);
+        world.newLedger().proposeGrant({
+          epoch: 2,
+          op_id: INFLIGHT_OP,
+          op_type: "EDITION_POINTER_SET",
+          payload: pointerPayload(EDITION.inflight, { min_shell_version: "1.3.0", publication_rev: 3, release_epoch: 2 }),
+        }),
+      ).rejects.toThrow("Operation already aborted");
 
       const after = await scanMatrix(world);
       expect(after.matrix.inflight).toBe("unavailable");
@@ -530,7 +535,7 @@ export function defineDrill04(stores: StoreFactory): void {
         const world = await buildFleet(stores);
         await startInflightRelease(world, "shell-settled-pre-propose");
         const planeC = powerOffPlaneA(world, { primaryDown: !primaryUp });
-        const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+        const leaseBefore = (await peekHeldLease(world.logA))?.body;
         const logBefore = (await world.logA.keys("log/seq-")).length;
         const decisionsBefore = (await world.logA.keys("decisions/")).length;
         const observed: RevertObservation[] = [];
@@ -547,7 +552,7 @@ export function defineDrill04(stores: StoreFactory): void {
         evidence.provider_mutations_during_refusals += standaloneMutations(world, planeC).length;
         expect(world.vercel.productionDeploymentId).toBe("dpl-C");
         // Refused before any state change: same lease bytes, no ABORT, no EPOCH_INCREMENT, no revert.
-        expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+        expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
         expect((await world.logA.keys("log/seq-"))).toHaveLength(logBefore);
         expect((await world.logA.keys("decisions/"))).toHaveLength(decisionsBefore);
         expect((await epochIncrements(world))).toHaveLength(0);
@@ -570,7 +575,7 @@ export function defineDrill04(stores: StoreFactory): void {
       const world = await buildFleet(stores);
       await startInflightRelease(world, "committed-activated-lease-held", "1.3.0");
       const planeC = powerOffPlaneA(world, { primaryDown: false });
-      const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+      const leaseBefore = (await peekHeldLease(world.logA))?.body;
       expect(activeMinShellVersions(await planeC.ledger.reconstruct())).toEqual(["0.9.0", "1.1.0", "1.2.0", "1.3.0"]);
 
       const err = await standaloneRollback(world, planeC, { target: "dpl-B", primaryUp: true }).catch((e: unknown) => e);
@@ -578,7 +583,7 @@ export function defineDrill04(stores: StoreFactory): void {
       expect(err).toBeInstanceOf(IncompatibleShellError);
       expect((err as Error).message).toMatch(/1\.2\.0 is older than required min_shell_version 1\.3\.0/);
       expect(standaloneMutations(world, planeC)).toEqual([]);
-      expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+      expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
       expect((await epochIncrements(world))).toHaveLength(0);
       // The live edition keeps playing on the shell it needs.
       const { matrix } = await scanMatrix(world);
@@ -615,7 +620,7 @@ export function defineDrill04(stores: StoreFactory): void {
       // 1.10.0 is newer than 1.9.0.
       await expect(attempt("1.9.0", ["1.10.0"])).rejects.toBeInstanceOf(IncompatibleShellError);
       expect(standaloneMutations(world, planeC)).toEqual([]);
-      expect((await leaseOf(world))?.lease_generation).toBe(1);
+      expect((await leaseOf(world))?.lease_generation).toBe(2);
 
       // A release satisfies its own release candidates, and equality is compatible.
       await expect(attempt("1.2.0", ["1.2.0-rc.10", "1.2.0", "1.2.0-rc.2"])).resolves.toMatchObject({ status: "rolled_back" });
@@ -647,7 +652,7 @@ export function defineDrill04(stores: StoreFactory): void {
       expect(observed).toEqual([]);
       expect(world.primary.revertCalls).toEqual([]);
       const lease = (await leaseOf(world));
-      expect(lease).toMatchObject({ lease_generation: 2, holder_id: STANDALONE_HOLDER });
+      expect(lease).toMatchObject({ lease_generation: 3, holder_id: STANDALONE_HOLDER });
       expect(lease?.intent).toMatchObject({ action: "ROLLBACK", target_deployment_id: "dpl-B", expected_epoch: 2 });
 
       // The restriction reached Log A only. It may restrict (epoch 2) but grants nothing.
@@ -702,10 +707,10 @@ export function defineDrill04(stores: StoreFactory): void {
       },
       observed: async () => {
         const { world, planeC, reverts, retry } = await frozenBeforeDispatch();
-        const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+        const leaseBefore = (await peekHeldLease(world.logA))?.body;
         world.clock.advance(VERCEL_STALE_JOB_MS * 2); // Witness B is healthy again, long after
         await expect(retry()).rejects.toThrow(/3-min stale threshold/);
-        expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+        expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
         expect(standaloneMutations(world, planeC)).toEqual([]);
         expect(reverts).toEqual([]);
         expect(world.vercel.productionDeploymentId).toBe("dpl-C");
@@ -716,7 +721,7 @@ export function defineDrill04(stores: StoreFactory): void {
       const world = await buildFleet(stores);
       await startInflightRelease(world, "shell-settled-pre-propose");
       const planeC = powerOffPlaneA(world, { primaryDown: true });
-      const leaseBefore = (await world.logA.peek(SHELL_LEASE_KEY))?.body;
+      const leaseBefore = (await peekHeldLease(world.logA))?.body;
       const logBefore = (await world.logA.keys("log/seq-")).length;
       world.witness.unavailable = true;
 
@@ -741,7 +746,7 @@ export function defineDrill04(stores: StoreFactory): void {
 
       expect(standaloneMutations(world, planeC)).toEqual([]);
       expect(world.vercel.productionDeploymentId).toBe("dpl-C");
-      expect((await world.logA.peek(SHELL_LEASE_KEY))?.body).toBe(leaseBefore);
+      expect((await peekHeldLease(world.logA))?.body).toBe(leaseBefore);
       expect((await world.logA.keys("log/seq-"))).toHaveLength(logBefore);
       expect((await world.logA.keys("decisions/"))).toHaveLength(7);
 
@@ -769,7 +774,7 @@ export function defineDrill04(stores: StoreFactory): void {
         InjectedFault,
       );
       expect(standaloneMutations(world, planeC)).toEqual([]);
-      expect((await leaseOf(world))).toMatchObject({ lease_generation: 1, holder_id: "holder-release" });
+      expect((await leaseOf(world))).toMatchObject({ lease_generation: 2, holder_id: "holder-release" });
       const mid = (await auditLedger(world.logA, await world.witness.peekHead()));
       expect(auditViolations(mid)).toEqual([]);
       expect(mid.unwitnessedDecisions).toEqual([INFLIGHT_OP]);
@@ -806,7 +811,7 @@ export function defineDrill04(stores: StoreFactory): void {
       expect((await epochIncrements(world))).toHaveLength(0);
       // The lease moves to the standalone holder but keeps the original PROMOTE intent.
       const lease = (await leaseOf(world));
-      expect(lease).toMatchObject({ lease_generation: 2, holder_id: STANDALONE_HOLDER });
+      expect(lease).toMatchObject({ lease_generation: 3, holder_id: STANDALONE_HOLDER });
       expect(lease?.intent).toMatchObject({ action: "PROMOTE", op_id: INFLIGHT_OP, target_deployment_id: "dpl-C" });
 
       // The COMMIT is now sequenced exactly once and dual-witnessed, whatever state the crash left.
@@ -838,7 +843,7 @@ export function defineDrill04(stores: StoreFactory): void {
       expect(second.status).toBe("blocked_pending_primary_activation");
       expect(standaloneMutations(world, planeC)).toEqual([]);
       expect((await epochIncrements(world))).toHaveLength(0);
-      expect((await leaseOf(world))?.lease_generation).toBe(3);
+      expect((await leaseOf(world))?.lease_generation).toBe(4);
       evidence.blocked_pending_primary_activation += 2;
 
       // Roll forward: activate the committed pointer in the primary from the ledger's own record.
@@ -1001,7 +1006,7 @@ export function defineDrill04(stores: StoreFactory): void {
       );
       expect(standaloneMutations(world, planeC)).toEqual([]);
       expect(world.vercel.productionDeploymentId).toBe("dpl-C");
-      expect((await leaseOf(world))).toMatchObject({ lease_generation: 1, holder_id: STANDALONE_HOLDER });
+      expect((await leaseOf(world))).toMatchObject({ lease_generation: 3, holder_id: STANDALONE_HOLDER });
       await expectCleanLedger(world);
       evidence.scenarios += 1;
       evidence.freezes_with_lease_retained += 1;

@@ -297,14 +297,16 @@ export function defineDrill07(stores: StoreFactory): void {
       const w = await buildBase();
       const host = await fork(w);
       await truncateTail(host.logA, 3);
-      const res = await host.ledger.recordRestriction({
-        epoch: 1,
-        op_id: "op-wd-after-truncation",
-        op_type: "WITHDRAW_EDITION",
-        payload: { edition_id: ED.a },
-      });
-      expect(res.witnessed).toBe(false);
-      expect(host.witness.regressionsRejected).toBe(1);
+      const logBefore = await readLog(host.logA);
+      await expect(
+        host.ledger.recordRestriction({
+          epoch: 1,
+          op_id: "op-wd-after-truncation",
+          op_type: "WITHDRAW_EDITION",
+          payload: { edition_id: ED.a },
+        }),
+      ).rejects.toThrow("Log A truncated behind Witness B");
+      expect(await readLog(host.logA)).toEqual(logBefore);
       expect((await host.witness.peekHead())?.seq).toBe(BASE_HEAD_SEQ);
       await expectFailClosed(host.ledger);
       await expect(
@@ -314,7 +316,7 @@ export function defineDrill07(stores: StoreFactory): void {
           op_type: "EDITION_POINTER_SET",
           payload: pointerPayload(ED.c),
         }),
-      ).rejects.toBeInstanceOf(PreconditionFailedError);
+      ).rejects.toBeInstanceOf(RecoveryFailClosedError);
       await expectFailClosed(host.ledger);
     });
 
@@ -355,41 +357,19 @@ export function defineDrill07(stores: StoreFactory): void {
 
     // appendLogA() never compares the Log A tail with the Witness B head, and the witness
     // accepts a head at the SAME seq with a DIFFERENT head_hash (only seq < head.seq is refused).
-    unresolved({
-      guarantee: "an ordinary write after a 1-entry truncation does not resurrect the lost withdrawal",
-      today: "the write takes the lost seq, the witness accepts it and the withdrawn edition plays",
-      holds: async () => {
+    it("an ordinary write after a 1-entry truncation does not resurrect the lost withdrawal", async () => {
         const w = await truncatedWithdrawal(false);
         await writeUnrelated(w).catch(() => undefined);
         expect(await publicPlay(w.newLedger(), { editionId: "edition-x" })).toEqual(DENIED);
-      },
-      observed: async () => {
-        const w = await truncatedWithdrawal(false);
-        const res = await writeUnrelated(w);
-        expect(res.witnessed).toBe(true);
-        expect(res.entry.seq).toBe(3);
-        expect((await w.witness.peekHead())?.head_hash).toBe(res.entry.entry_hash);
-        expect(await publicPlay(w.newLedger(), { editionId: "edition-x" })).toEqual(ACTIVE);
-      },
-    });
+      });
 
     // The same root cause through reconcile: the orphan's COMMIT is appended at the lost seq.
-    unresolved({
-      guarantee: "reconcile does not heal a truncated tail by re-driving an orphaned decision into the lost seq",
-      today: "reconcile drives the orphaned COMMIT into the lost seq; the withdrawn and the new edition both play",
-      holds: async () => {
+    it("reconcile does not heal a truncated tail by re-driving an orphaned decision into the lost seq", async () => {
         const w = await truncatedWithdrawal(true);
         await w.ledger.reconcilePendingDecisions(1).catch(() => undefined);
         expect(await publicPlay(w.newLedger(), { editionId: "edition-x" })).toEqual(DENIED);
         expect(await publicPlay(w.newLedger(), { editionId: "edition-z" })).toEqual(DENIED);
-      },
-      observed: async () => {
-        const w = await truncatedWithdrawal(true);
-        expect((await w.ledger.reconcilePendingDecisions(1)).drivenCommits).toEqual(["op-pub-z"]);
-        expect(await publicPlay(w.newLedger(), { editionId: "edition-x" })).toEqual(ACTIVE);
-        expect(await publicPlay(w.newLedger(), { editionId: "edition-z" })).toEqual(ACTIVE);
-      },
-    });
+      });
   });
 
   describe("Drill 7: every other corruption class also fails closed", () => {
@@ -527,8 +507,9 @@ export function defineDrill07(stores: StoreFactory): void {
         const body = (await tampered.logA.peek(prop.payload_blob_key!))!.body;
         // Hostile but well-formed: retarget the grant and re-encrypt it with the real key, so
         // only the Log A payload digest can catch it.
-        const payload = JSON.parse(w.cipher.decrypt(body)) as Record<string, unknown>;
-        const retargeted = w.cipher.encrypt(canonicalJson({ ...payload, edition_id: "edition-hijack" }));
+        const context = { op_id: prop.op_id, op_type: prop.op_type!, epoch: prop.epoch };
+        const payload = JSON.parse(w.cipher.decrypt(body, context)) as Record<string, unknown>;
+        const retargeted = w.cipher.encrypt(canonicalJson({ ...payload, edition_id: "edition-hijack" }), context);
         await tampered.logA.tamper(prop.payload_blob_key!, retargeted);
         await expectFailClosed(tampered.ledger, /Corrupt payload blob digest/);
         count("payload_blob_cases_checked", 2);
@@ -548,8 +529,7 @@ export function defineDrill07(stores: StoreFactory): void {
         const deleted = await fork(w);
         expect(await deleted.logA.destroy(decisionKey(opId))).toBe(true);
         await expectFailClosed(deleted.ledger, /Atomic decision mutex mismatch/);
-        const r = await deleted.ledger.reconcilePendingDecisions(1);
-        expect(r).toEqual({ drivenCommits: [], drivenAborts: [] });
+        await expect(deleted.ledger.reconcilePendingDecisions(1)).rejects.toThrow(/Atomic decision mutex mismatch/);
         await expectFailClosed(deleted.ledger, /Atomic decision mutex mismatch/);
 
         const tampered = await fork(w);
@@ -567,10 +547,12 @@ export function defineDrill07(stores: StoreFactory): void {
       const prop = await proposalOf(host.logA, "op-pub-a");
       await host.logA.destroy(decisionKey("op-pub-a"));
       // With the mutex gone the If-None-Match guard no longer protects the op.
-      await host.ledger.abortGrant({ epoch: 1, op_id: "op-pub-a", ref_seq: prop.seq });
-      // The sequenced COMMIT now disagrees with the mutex (and a second sequenced decision exists).
+      await expect(host.ledger.abortGrant({ epoch: 1, op_id: "op-pub-a", ref_seq: prop.seq })).rejects.toThrow(
+        "Conflicting operation retry",
+      );
+      // The sequenced COMMIT now disagrees with the mutex; no second decision was sequenced.
       await expectFailClosed(host.ledger, /Atomic decision mutex mismatch for op-pub-a/);
-      expect((await auditLedger(host.logA, await host.witness.peekHead())).duplicateDecisions).toEqual(["op-pub-a"]);
+      expect((await auditLedger(host.logA, await host.witness.peekHead())).duplicateDecisions).toEqual([]);
     });
 
     it("forged decision flipping a sequenced ABORT to COMMIT", async () => {
@@ -582,8 +564,7 @@ export function defineDrill07(stores: StoreFactory): void {
       await expectFailClosed(host.ledger, /Atomic decision mutex mismatch for op-re-b/);
 
       const commitsBefore = (await auditLedger(host.logA, await host.witness.peekHead())).commits;
-      const r = await host.ledger.reconcilePendingDecisions(1);
-      expect(r.drivenCommits).toEqual([]);
+      await expect(host.ledger.reconcilePendingDecisions(1)).rejects.toThrow(/Atomic decision mutex mismatch/);
       expect((await auditLedger(host.logA, await host.witness.peekHead())).commits).toBe(commitsBefore);
       await expectFailClosed(host.ledger, /Atomic decision mutex mismatch for op-re-b/);
 
@@ -666,12 +647,14 @@ export function defineDrill07(stores: StoreFactory): void {
       const host = await fork(w);
       const digestBefore = JSON.stringify(await readLog(host.logA));
       host.witness.unavailable = true;
-      await expectFailClosed(host.ledger, /Witness B unreachable/);
-      await expect(host.ledger.reconcilePendingDecisions(1)).rejects.toThrow(/Witness B unavailable/);
+      await expectFailClosed(host.ledger, /Witness B (unavailable|unreachable)/);
+      await expect(host.ledger.reconcilePendingDecisions(1)).rejects.toThrow(/Witness B (unavailable|unreachable)/);
       // Reconcile released its lock and wrote nothing.
-      expect(await host.logA.keys("locks/")).toEqual([]);
+      for (const key of await host.logA.keys("locks/")) {
+        expect(JSON.parse((await host.logA.peek(key))!.body)).toMatchObject({ state: "released" });
+      }
       expect(JSON.stringify(await readLog(host.logA))).toBe(digestBefore);
-      await expectFailClosed(host.ledger, /Witness B unreachable/);
+      await expectFailClosed(host.ledger, /Witness B (unavailable|unreachable)/);
 
       // A transient read failure behaves the same and clears by itself.
       host.witness.unavailable = false;
@@ -683,20 +666,21 @@ export function defineDrill07(stores: StoreFactory): void {
       expect(resolvePlay(state, { editionId: ED.b }).allowed).toBe(false);
     });
 
-    it("orphaned-decision repair during a witness outage leaves only an unwitnessed COMMIT, which grants nothing", async () => {
+    it("orphaned-decision repair during a witness outage writes nothing and grants nothing", async () => {
       const w = await buildBase();
       const host = await fork(w);
       const pending = await proposalOf(host.logA, "op-pending-c");
       await host.ledger.writeAtomicDecision({ op_id: "op-pending-c", decision: "COMMIT", ref_seq: pending.seq });
       host.witness.unavailable = true;
-      await expect(host.ledger.reconcilePendingDecisions(1)).rejects.toThrow(/Witness B unavailable/);
-      await expectFailClosed(host.ledger, /Witness B unreachable/);
+      await expect(host.ledger.reconcilePendingDecisions(1)).rejects.toThrow(/Witness B (unavailable|unreachable)/);
+      await expectFailClosed(host.ledger, /Witness B (unavailable|unreachable)/);
       host.witness.unavailable = false;
 
       const state = await host.ledger.reconstruct();
-      expect(state.logASeq).toBe(BASE_HEAD_SEQ + 1);
+      expect(state.logASeq).toBe(BASE_HEAD_SEQ);
       expect(state.witnessedSeq).toBe(BASE_HEAD_SEQ);
       expect(state.pendingLogACommits.has("op-pending-c")).toBe(true);
+      expect(state.orphanedDecisions.get("op-pending-c")?.decision).toBe("COMMIT");
       expect(resolvePlay(state, { editionId: ED.c })).toEqual({ allowed: false, reason: "unavailable" });
     });
 
@@ -755,20 +739,9 @@ export function defineDrill07(stores: StoreFactory): void {
       return host;
     }
 
-    unresolved({
-      guarantee: "a sequenced decision without decision_hash fails closed",
-      today: "reconstruct accepts it and never compares the rewritten mutex bytes",
-      holds: async () => {
+    it("a sequenced decision without decision_hash fails closed", async () => {
         await expectDenied((await hashlessCommit()).ledger);
-      },
-      observed: async () => {
-        const host = await hashlessCommit();
-        expect(await publicPlay(host.ledger, { editionId: ED.a })).toEqual({ allowed: true, reason: "active" });
-        // Only the independent audit notices.
-        const audit = await auditLedger(host.logA, await host.witness.peekHead());
-        expect(audit.mutexMismatches).toEqual(["op-pub-a"]);
-      },
-    });
+      });
   });
 
   describe("Drill 7: mutating entry points do not repair a corrupted ledger into granting access", () => {
@@ -845,21 +818,10 @@ export function defineDrill07(stores: StoreFactory): void {
 
     // The order deleted at the lost seq 12 must not become playable again.
     const DELETED_ORDER: CardScan = { editionId: ED.a, orderId: ORDER_9 };
-    unresolved({
-      guarantee: "a coordinator takeover after truncation does not re-witness a forked tail",
-      today: "the takeover re-witnesses seq 12 and the deleted order plays again",
-      holds: async () => {
+    it("a coordinator takeover after truncation does not re-witness a forked tail", async () => {
         const { w } = await takeoverAfterTruncation();
         expect(await publicPlay(w.newLedger(), DELETED_ORDER)).toEqual({ allowed: false, reason: "unavailable" });
-      },
-      observed: async () => {
-        const { w, takeover } = await takeoverAfterTruncation();
-        expect(takeover).toBe("rolled_back");
-        const lost = (await readLog(w.logA))[BASE_HEAD_SEQ - 1]!;
-        expect([lost.kind, lost.op_id]).toEqual(["ABORT", "op-fwd-c"]);
-        expect(await publicPlay(w.newLedger(), DELETED_ORDER)).toEqual({ allowed: true, reason: "active" });
-      },
-    });
+      });
   });
 
   describe("Drill 7: availability side, a Log A tail AHEAD of Witness B", () => {
@@ -884,9 +846,12 @@ export function defineDrill07(stores: StoreFactory): void {
       expect(witnessedAt).toBe(BASE_HEAD_SEQ + 2);
 
       // Witness outage: everything from here lands in Log A only.
-      w.witness.unavailable = true;
+      // PR #4 refuses a new COMMIT during an outage, so lose each COMMIT's witness write first.
+      w.witness.failNextCommits(1);
       const c1 = await L.commitGrant({ epoch: 1, op_id: "op-pub-c", ref_seq: pubC.entry.seq });
+      w.witness.failNextCommits(1);
       const c2 = await L.commitGrant({ epoch: 1, op_id: "op-re-b-2", ref_seq: reB.entry.seq });
+      w.witness.unavailable = true;
       const wd = await L.recordRestriction({
         epoch: 1,
         op_id: "op-wd-a",
@@ -898,7 +863,7 @@ export function defineDrill07(stores: StoreFactory): void {
       expect(w.primary.withdrawnEditions.has(ED.a)).toBe(true);
       expect(w.primary.pendingDurable.has(`WITHDRAW_EDITION:${ED.a}`)).toBe(true);
 
-      await expectFailClosed(w.newLedger(), /Witness B unreachable/);
+      await expectFailClosed(w.newLedger(), /Witness B (unavailable|unreachable)/);
       w.witness.unavailable = false;
 
       const state = await w.newLedger().reconstruct();

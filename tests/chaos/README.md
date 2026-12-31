@@ -23,13 +23,13 @@ exist yet, and these runs contact no provider.
 | Drill | Scenario | Tests | Unresolved |
 |---|---|---|---|
 | 1 | Vercel settlement and crash: promote, rollback, `?rollbackInfo=true`, timeout, 409, stale job, revoked token | 85 | 3 |
-| 2 | WAL, takeover and pre-PROPOSE crash, with a crash sweep over store writes | 36 | 9 |
-| 3 | Concurrent WithdrawEdition at every publication state | 34 | 3 |
+| 2 | WAL, takeover and pre-PROPOSE crash, with a crash sweep over store writes | 36 | 5 |
+| 3 | Concurrent WithdrawEdition at every publication state | 34 | 0 |
 | 4 | Ops-offline litmus: standalone emergency rollback and incompatible shell refusal | 27 | 4 |
-| 5 | Primary DB destruction and baseline reconstruction | 15 | 1 |
+| 5 | Primary DB destruction and baseline reconstruction | 15 | 0 |
 | 6 | Aborted reinstatement under an advancing witness | 29 | 0 |
-| 7 | Truncated Log A behind Witness B stays fail-closed | 34 | 4 |
-| 8 | Deletion during an active Mode B worker, receipts, Prodigi faults | 29 | 3 |
+| 7 | Truncated Log A behind Witness B stays fail-closed | 34 | 0 |
+| 8 | Deletion during an active Mode B worker, receipts, Prodigi faults | 29 | 2 |
 | 9 | Agent isolation negative test and credential hygiene scan | 37 | 0 |
 | 10 | Credential resolution, scan matrix and off-host restore | 13 | 0 |
 
@@ -59,19 +59,13 @@ A green normal run therefore does **not** mean the guarantees hold.
 
 | Severity | Finding | Drills |
 |---|---|---|
-| Access can expand | A Log A tail truncated by one entry is healed by the next append, and a lost withdrawal or deletion becomes playable. | 7 |
-| Irrevocability | A takeover can roll back and release over a COMMIT decision that is not witnessed or sequenced. | 2 |
-| Irrevocability | The shell lease is released when a withdrawal lands during COMMIT, before activation. | 3 |
-| Permanent outage | A reconciler or a concurrent propose writes duplicate entries and `reconstruct()` fails closed forever. | 2, load |
-| Stuck lease | A provider intent with no durable proof of dispatch or rejection cannot be resolved; one Witness B blip is enough. | 1, 2, 4, load |
-| Freeze missing | A failed job that leaves an unexpected deployment live releases the lease. | 1 |
+| Stuck lease | A provider intent with no durable proof of dispatch or rejection cannot be resolved. | 1, 2, 4 |
+| Stuck lease | A takeover that loses the Witness B write for its `EPOCH_INCREMENT` cannot be retried (finding F4). | load |
+| Freeze missing | A failed or skipped job that leaves an unexpected deployment live releases the lease. | 1 |
 | No entry point | No standalone emergency rollback when no lease is held. | 4 |
-| Reconcile lock | A dead reconciler's lock is never reclaimed. | 2 |
 | Primary down | A ledger wired to the primary hook cannot complete a primary-down rollback. | 2 |
 | Compatibility gate | `compareSemver` mishandles hyphenated prereleases and build metadata. | 4 |
-| Integrity | A COMMIT without `decision_hash` is accepted by `reconstruct()`. | 7 |
-| Recovery | Restoring encrypted grants with no cipher returns a partial state. | 5 |
-| Receipts and events | Two receipt schema gaps and an unstable webhook event id. | 8 |
+| Receipts | A `FINAL` deletion receipt is accepted with an external copy outstanding, or without `finalized_at`. | 8 |
 
 ## What these drills do not prove
 
@@ -87,4 +81,5 @@ required before selling:
 | 10 | Every physical scan, a real non-Vercel static host, production keys, and the published edge manifest format. |
 
 The witness fake is looser than a real witness (it accepts a gap, or a different hash at the same
-sequence), matching `src/`'s reference store on `main`. It is tightened with PR #4.
+sequence). The `src/` witness store is stricter since PR #4; the fake has not been tightened to
+match.
