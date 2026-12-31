@@ -22,18 +22,32 @@ describe("the transport", () => {
     expect(guard.refused()).toBe(4);
   });
 
-  it("serves a local store over plain HTTP and follows no redirect there", async () => {
+  it("sends an https request as it is, and keeps the rest of the runtime", async () => {
+    let got: Request | undefined;
+    const now = () => new Date(0);
+    const guard = guardTransport({ timeoutMs: 7, now, fetch: async (sent) => (got = sent, new Response()) });
+    const request = new Request("https://example.invalid/x");
+    await guard.runtime.fetch!(request);
+    expect(got).toBe(request);
+    expect(guard.runtime).toMatchObject({ timeoutMs: 7, now });
+  });
+
+  it("serves a local store over plain HTTP, signature and all, and follows no redirect there", async () => {
     let followed = 0;
+    let signature: string | undefined;
     const elsewhere = createServer((_request, response) => (followed++, response.end("{}")));
     const other = await listen(elsewhere);
-    const server = createServer((_request, response) => {
+    const server = createServer((request, response) => {
+      signature = request.headers.authorization;
       response.writeHead(302, { location: `http://127.0.0.1:${other}/elsewhere` });
       response.end();
     });
     const port = await listen(server);
     try {
       const guard = guardTransport({}, true);
-      await expect(guard.runtime.fetch!(new Request(`https://127.0.0.1:${port}/bucket/key`))).rejects.toThrow();
+      const signed = new Request(`https://127.0.0.1:${port}/bucket/key`, { headers: { authorization: "fixture" } });
+      await expect(guard.runtime.fetch!(signed)).rejects.toThrow();
+      expect(signature).toBe("fixture");
       expect(followed).toBe(0);
     } finally {
       await stop(server);
@@ -43,6 +57,30 @@ describe("the transport", () => {
 });
 
 describe("the views a command gets", () => {
+  it("give what the store holds, calling the store's own methods", async () => {
+    const objects = new InMemoryObjectStore();
+    await objects.putIfAbsent("k", "v");
+    const witness = new InMemoryWitnessStore();
+    const head = { seq: 1, epoch: 1, head_hash: sha256Hex("head"), updated_at: new Date(0).toISOString() };
+    await witness.commitHead(head);
+    expect((await readOnlyObjects(objects).get("k"))?.body).toBe("v");
+    expect(await readOnlyObjects(objects).list("")).toEqual(["k"]);
+    expect((await readOnlyWitness(witness).getHead())?.seq).toBe(1);
+    expect(await readOnlyWitness(witness).getHistory!()).toHaveLength(1);
+  });
+
+  it("offer no history where the store has none", async () => {
+    class Bare {
+      #head = null;
+      async getHead() {
+        return this.#head;
+      }
+    }
+    const view = readOnlyWitness(new Bare() as never);
+    expect("getHistory" in view).toBe(false);
+    expect(await view.getHead()).toBeNull();
+  });
+
   it("offer only the reads, and count every write even when the refusal is caught", async () => {
     let attempts = 0;
     const objects = readOnlyObjects(new InMemoryObjectStore(), () => attempts++);

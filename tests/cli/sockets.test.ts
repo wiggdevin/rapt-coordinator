@@ -39,8 +39,12 @@ async function stalled(answer: (response: ServerResponse) => void) {
 
 /** Reads one object while garbage is collected. Gives how the read ended, and whether closing did. */
 async function read(port: number, timeoutMs: number, milliseconds: number) {
-  const budget = budgeted(
-    { ...guardTransport({}, true).runtime, timeoutMs }, { ...LIMITS, milliseconds });
+  // Counted here: a busy machine can give up an attempt before the server has seen it.
+  let attempts = 0;
+  const transport = guardTransport({}, true).runtime;
+  const budget = budgeted({
+    ...transport, timeoutMs, fetch: (request) => (attempts++, transport.fetch!(request)),
+  }, { ...LIMITS, milliseconds });
   const store = new R2ObjectStore({
     endpoint: `https://127.0.0.1:${port}`, region: "test", bucket: "bucket",
     accessKeyId: "fixture", secretAccessKey: "fixture",
@@ -54,7 +58,7 @@ async function read(port: number, timeoutMs: number, milliseconds: number) {
     clearInterval(sweep);
     ended = await budget.close();
   }
-  return { error, ended };
+  return { error, ended, attempts };
 }
 
 async function closed(seen: { open: number }) {
@@ -71,10 +75,11 @@ describe.each([
 ])("a request that gets %s", (_name, answer) => {
   it("is given up at each attempt's own timeout", async () => {
     const { seen, port } = await stalled(answer);
-    const { error, ended } = await read(port, 250, 60_000);
+    const { error, ended, attempts } = await read(port, 250, 60_000);
     expect(error).toBeInstanceOf(StorageUnavailableError);
     expect(ended).toBe(true);
-    expect(seen.asked).toBe(3);
+    expect(attempts).toBe(3);
+    expect(seen.asked).toBeGreaterThan(0);
     expect(await closed(seen)).toBe(0);
   }, 15_000);
 

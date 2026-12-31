@@ -1,8 +1,8 @@
 /** What one run may read, when it is cut off, and that nothing is still going once it has been closed. */
 import { setTimeout as delay } from "node:timers/promises";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { budgeted, LIMITS, type Limits } from "../../src/cli/budget.js";
-import type { StorageRuntime } from "../../src/storage/index.js";
+import { R2ObjectStore, type StorageRuntime } from "../../src/storage/index.js";
 
 type Fetch = NonNullable<StorageRuntime["fetch"]>;
 
@@ -76,6 +76,65 @@ describe("the limits", () => {
     await expect((await reads.runtime.fetch(ask())).text()).rejects.toThrow(REACHED);
     await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
     expect(sent).toBe(1);
+    await reads.close();
+  });
+
+  it("allows exactly the byte limit, and hands on nothing of a chunk that goes over it", async () => {
+    const reads = budget(async () => new Response("12345678"), { bytes: 8 });
+    expect(await (await reads.runtime.fetch(ask())).text()).toBe("12345678");
+    await expect((await reads.runtime.fetch(ask())).body!.getReader().read()).rejects.toThrow(REACHED);
+    await reads.close();
+  });
+
+  it("stops for the reason it met first", async () => {
+    let time = 0;
+    const reads = budget(async () => new Response("{}"), { requests: 1, milliseconds: 5_000 },
+      { now: () => new Date(time) });
+    const first = await reads.runtime.fetch(ask());
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    time = 6_000;
+    await expect(first.text()).rejects.toThrow(REACHED);
+    expect(reads.spent()).toBe("requests");
+    await reads.close();
+  });
+
+  it.each<[string, () => Response]>([
+    ["failed", () => new Response(new ReadableStream({ pull: (c) => c.error(new Error("reset")) },
+      { highWaterMark: 0 }))],
+    ["was not there", () => new Response(null, { status: 204 })],
+  ])("gives the place back when a body %s", async (_name, response) => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, response()), { concurrent: 1 });
+    await (await reads.runtime.fetch(ask())).text().catch(() => {});
+    await reads.runtime.fetch(ask());
+    expect(sent).toBe(2);
+    await reads.close();
+  });
+
+  it("keeps the place of a body that is all there but unread, and gives it to one waiter only", async () => {
+    let sent = 0;
+    const whole = () => new Response(new ReadableStream({ start: (controller) => controller.close() }));
+    const reads = budget(async () => (sent++, whole()), { concurrent: 1 });
+    const first = await reads.runtime.fetch(ask());
+    const waiting = reads.runtime.fetch(ask()).catch(() => {});
+    await delay(10);
+    expect(sent).toBe(1);
+    // The waiter is woken, and a request made in the same turn must not get a place beside it.
+    void first.body!.cancel();
+    const late = reads.runtime.fetch(ask()).catch(() => {});
+    await delay(10);
+    expect(sent).toBe(2);
+    await reads.close();
+    await Promise.all([waiting, late]);
+  });
+
+  it("is passed on by the storage client as a budget stop", async () => {
+    const reads = budget(async () => new Response("busy", { status: 503 }), { requests: 2 }, { sleep: async () => {} });
+    const store = new R2ObjectStore({
+      endpoint: "https://example.invalid", region: "test", bucket: "bucket",
+      accessKeyId: "fixture", secretAccessKey: "fixture",
+    }, reads.runtime);
+    await expect(store.get("key")).rejects.toThrow(REACHED);
     await reads.close();
   });
 
@@ -169,6 +228,46 @@ describe("the deadline", () => {
     await reads.close();
   });
 
+  it("expires by its timer when the clock does not move, and ends a read begun after that", async () => {
+    const reads = budget(async () => hanging().response(), { milliseconds: 20 }, { now: () => new Date(0) });
+    const early = await reads.runtime.fetch(ask());
+    await delay(60);
+    expect(reads.spent()).toBe("time");
+    await expect(early.text()).rejects.toThrow();
+    await reads.close();
+  });
+
+  it("takes a deadline longer than a timer can hold", async () => {
+    const reads = budget(async () => new Response("{}"), { milliseconds: Number.MAX_SAFE_INTEGER });
+    await delay(20);
+    expect(reads.spent()).toBeNull();
+    await reads.close();
+  });
+
+  it("cuts off what is in flight as soon as the clock says the time is up", async () => {
+    let time = 0;
+    const reads = budget(() => new Promise(() => {}), { milliseconds: 5_000 }, { now: () => new Date(time) }, 20);
+    const first = expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    await delay(5);
+    time = 6_000;
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    await first;
+    await reads.close();
+  });
+
+  it("refuses a chunk that arrives past it", async () => {
+    let time = 0;
+    const reads = budget(async () => new Response(new ReadableStream({
+      pull(controller) {
+        time = 10_000;
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    }, { highWaterMark: 0 })), { milliseconds: 5_000 }, { now: () => new Date(time) });
+    await expect((await reads.runtime.fetch(ask())).text()).rejects.toThrow(REACHED);
+    await reads.close();
+  });
+
   it("drops the body of an answer that arrives past it", async () => {
     let time = 0;
     const { seen, response } = hanging(20);
@@ -205,7 +304,54 @@ describe("the deadline", () => {
   });
 });
 
+describe("a wait", () => {
+  it("is refused without waiting once a limit is spent, by either name", async () => {
+    const waits: number[] = [];
+    const reads = budget(async () => new Response("{}"), { requests: 0 }, { sleep: async (ms) => void waits.push(ms) });
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    await expect(reads.sleep(5)).rejects.toThrow(REACHED);
+    await expect(reads.runtime.sleep(5)).rejects.toThrow(REACHED);
+    expect(waits).toEqual([]);
+    await reads.close();
+  });
+
+  it("does not outlast the run, even when the sleep given ignores that", async () => {
+    const reads = budget(async () => new Response("{}"), {}, { sleep: () => new Promise(() => {}) });
+    const waited = expect(reads.sleep(10)).rejects.toThrow(REACHED);
+    await delay(5);
+    await reads.close();
+    await waited;
+  });
+
+  it("passes on a failure of its own", async () => {
+    const reads = budget(async () => new Response("{}"), {}, { sleep: async () => {
+      throw new Error("no timer");
+    } });
+    await expect(reads.sleep(1)).rejects.toThrow("no timer");
+    await reads.close();
+  });
+});
+
 describe("closing", () => {
+  it("gives up after ten seconds by default", async () => {
+    vi.useFakeTimers();
+    try {
+      const reads = budget(() => new Promise(() => {}));
+      reads.runtime.fetch(ask()).catch(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      let ended: boolean | undefined;
+      void reads.close().then((value) => {
+        ended = value;
+      });
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(ended).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ended).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns only when every request it cut off has settled", async () => {
     const { seen, fetch } = slowToStop(30);
     const reads = budget(fetch);
