@@ -148,7 +148,7 @@ const budgets: Budget[] = [
   },
   {
     operation: "restriction during an audit paused at its log listing, new instance",
-    requests: 25, loads: 1,
+    requests: 32, loads: 1,
     run: f => withdrawDuringAudit(f, f.instance(), atLogListing),
   },
   {

@@ -26,10 +26,14 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version: 22.24.0
           cache: npm
       - run: npm ci --ignore-scripts
+      - name: Exercise edge pairs and refusal cases on loopback
+        run: node tests/staging/capacity/edge-smoke.mjs
       - run: npm run typecheck
       - run: npm run typecheck -- --project tests/contract/tsconfig.json
       - run: npm test
       - run: npm run build
+      - name: Exercise timed orders against loopback
+        run: node tests/staging/capacity/orders.mjs "$RUNNER_TEMP/orders.json" --smoke

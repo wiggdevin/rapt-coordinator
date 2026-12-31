@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -41,16 +41,16 @@ async function report(suite: string, staging: string | null = "1", options: stri
 const providers: Record<string, {providers: string[]; checks: string[]}> =
   JSON.parse(readFileSync("docs/ops/provider-manifest.json", "utf8"));
 const adapters: Record<string, string> = {
-  logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", print: "prodigi-sandbox", edge: "edge-delivery",
+  logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", print: "prodigi-sandbox", edge: "edge-delivery", media: "r2-media", edgeStorage: "r2-edge",
 };
 const evidenceEnv = {
   GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: sha, PROVIDERS_OUTCOME: "success",
 };
 let digest: string;
-function fixtures() {
+function fixtures(omit?: string) {
   const dir = join(cwd, "provider-proofs");
   mkdirSync(dir);
-  const proofs = Object.keys(providers).sort().map(drill => {
+  const proofs = Object.keys(providers).filter(name => name !== omit).sort().map(drill => {
     const { providers: names, checks } = providers[drill]!;
     const proof = {
       drill, run_id: "123", attempt: "2", commit_sha: sha,
@@ -101,8 +101,8 @@ it("requires provider coverage for the ten exact chaos drills", () => {
       "checks": ["worker_fenced", "delete_restriction_witnessed", "objects_and_versions_absent", "receipt_provisional_while_vendor_outstanding"]
     },
     "drill-09-agent-isolation-negative": {
-      "providers": ["logA", "witnessB", "vercel", "print", "edge"],
-      "checks": ["agent_denied_log_a", "agent_denied_witness_b", "agent_denied_vercel", "agent_denied_print", "agent_denied_edge", "authorized_controls_passed", "evidence_redacted"]
+      "providers": ["logA", "witnessB", "vercel", "media", "edgeStorage"],
+      "checks": ["agent_denied_log_a", "agent_denied_witness_b", "agent_denied_vercel", "agent_denied_media", "agent_denied_edge", "authorized_controls_passed", "evidence_redacted"]
     },
     "drill-10-scan-matrix-dr-restore": {
       "providers": ["logA", "witnessB", "postgres", "edge"],
@@ -173,6 +173,22 @@ it.each([
   expect(result.accepted).toEqual([]);
   expect(retain).not.toHaveBeenCalled();
   expect(JSON.stringify([result, retain.mock.calls])).not.toContain("private message");
+});
+
+it.each([
+  [8, "print", "r2-media"], [9, "media", "prodigi-sandbox"],
+  [9, "edgeStorage", "edge-delivery"], [10, "edge", "r2-edge"],
+] as const)("rejects a substituted adapter for drill %i %s even with a matching digest", async (number, key, adapter) => {
+  const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+  const { dir } = fixtures();
+  const proofs = readdirSync(dir).sort().map(file => JSON.parse(readFileSync(join(dir, file), "utf8")));
+  const proof = proofs[number - 1]!;
+  proof.adapters[key] = adapter;
+  writeFileSync(join(dir, proof.drill + ".json"), JSON.stringify(proof));
+  const hash = createHash("sha256").update(JSON.stringify(proofs)).digest("hex");
+  const result = providerEvidence(cwd, { ...evidenceEnv, PROVIDER_DIGEST: hash }, vi.fn());
+  expect(result.issues).toEqual([{ drill: proof.drill, reason: key + " adapter" }]);
+  expect(result.accepted).toEqual([]);
 });
 
 it("reports a blocking issue and excludes a proof when retention throws", async () => {
@@ -455,7 +471,7 @@ it.each(["only expected failures", "empty expected failure", "extra expected fai
     const only = scenario === "only expected failures";
     expect(summary.known_failures.count).toBe(only ? 10 : 1);
     expect(summary.known_failures.names).toEqual(only ? Array(10).fill("outer > private message") : ["x"]);
-    expect(summary.suites.chaos.passed).toBe(only ? 0 : 319);
+    expect(summary.suites.chaos.passed).toBe(only ? 0 : 340);
     expect(stderr).toContain("marked as expected failure");
   }, 30000,
 );
@@ -476,7 +492,7 @@ it.each(["substitute", "duplicate number", "short", "extra", "unregistered", "wr
     expect(await report("chaos")).toBe(0);
     if (scenario === "missing reporter") rmSync(join(cwd, "chaos-failures.json"));
     const { stderr } = check("chaos", false);
-    if (["short", "extra", "unregistered"].includes(scenario)) expect(stderr).toContain("expected 33 passes");
+    if (["short", "extra", "unregistered"].includes(scenario)) expect(stderr).toContain("expected 37 passes");
     else expect(stderr).toMatch(/unexpected or duplicate|invalid report|invalid evidence/);
   }, 30000,
 );
@@ -491,7 +507,7 @@ it.each([
   expect(check("chaos", false).stderr).toContain("unresolved_guarantees must be numeric zero");
 }, 30000);
 
-it.each(["complete", "simulated only", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
+it.each(["complete", "missing drill 08 proof", "simulated only", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
   "missing customer day", "obsolete metric", "expected failure in findings"])(
   "checks all three suites in one attempt — %s", async scenario => {
     for (const file of drills) drill(file);
@@ -517,10 +533,16 @@ it.each(["complete", "simulated only", "other ref", "refs/heads/x/main", "refs/h
         console.info("npm supplied both user and global configuration paths");
       }
     }
-    if (scenario !== "simulated only") fixtures();
+    const deletion = "drill-08-deletion-active-worker";
+    if (scenario !== "simulated only") fixtures(scenario === "missing drill 08 proof" ? deletion : undefined);
     const ref = scenario === "other ref" ? "refs/heads/other"
       : scenario.startsWith("refs/heads/") ? scenario : "refs/heads/main";
     const { summary, stderr } = check("all", scenario === "complete" || ref !== "refs/heads/main", "success", ref);
+    if (scenario === "missing drill 08 proof") {
+      expect(summary.provider_proofs.accepted).toHaveLength(9);
+      expect(summary.provider_proofs.issues).toEqual([{ drill: deletion, reason: "missing proof" }]);
+      expect(summary.deployment_gate).toBe(false);
+    }
     if (scenario === "simulated only") {
       expect(summary.provider_proofs.issues.filter((issue: { drill?: string }) => issue.drill)).toHaveLength(10);
     }
@@ -533,16 +555,16 @@ it.each(["complete", "simulated only", "other ref", "refs/heads/x/main", "refs/h
 
 it("pins the exact pass count for every chaos and load file", () => {
   expect(manifest).toEqual({
-    "tests/chaos/drill-01-vercel-settlement.test.ts": { expected_passed: 80 },
-    "tests/chaos/drill-02-wal-takeover-crash.test.ts": { expected_passed: 32 },
-    "tests/chaos/drill-03-concurrent-withdraw.test.ts": { expected_passed: 34 },
-    "tests/chaos/drill-04-ops-offline-litmus.test.ts": { expected_passed: 27 },
-    "tests/chaos/drill-05-primary-destruction-baseline.test.ts": { expected_passed: 15 },
+    "tests/chaos/drill-01-vercel-settlement.test.ts": { expected_passed: 85 },
+    "tests/chaos/drill-02-wal-takeover-crash.test.ts": { expected_passed: 41 },
+    "tests/chaos/drill-03-concurrent-withdraw.test.ts": { expected_passed: 39 },
+    "tests/chaos/drill-04-ops-offline-litmus.test.ts": { expected_passed: 13 },
+    "tests/chaos/drill-05-primary-destruction-baseline.test.ts": { expected_passed: 29 },
     "tests/chaos/drill-06-aborted-reinstatement.test.ts": { expected_passed: 29 },
-    "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": { expected_passed: 33 },
+    "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": { expected_passed: 37 },
     "tests/chaos/drill-08-deletion-active-worker.test.ts": { expected_passed: 22 },
-    "tests/chaos/drill-09-agent-isolation-negative.test.ts": { expected_passed: 36 },
-    "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": { expected_passed: 11 },
+    "tests/chaos/drill-09-agent-isolation-negative.test.ts": { expected_passed: 33 },
+    "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": { expected_passed: 12 },
     "tests/load/load-1k.test.ts": { expected_passed: 5 },
     "tests/load/findings.test.ts": { expected_passed: 6 },
   });

@@ -5,7 +5,7 @@ loopback fake S3 server, compiles the runner, and uses the same fake from
 both processes. It supplies synthetic settings only. No live credentials
 or persistent signing keys are needed.
 
-For drills 03 and 05, set `RAPT_TEST_PG_PORT` to the port of a disposable
+For drills 03, 05, 08 and 10, set `RAPT_TEST_PG_PORT` to the port of a disposable
 Postgres service on loopback with a `drills` database and the `postgres`
 role with database creation rights. The staging job already supplies these settings and requires the
 service. The runner ignores database URLs. In drill 03, the order is fixed inside
@@ -20,14 +20,14 @@ roles and the staging database remain outside this check.
 
 ## Drill 08 bridge
 
-Spread `workerDrills(callDeletion)` from `worker.ts` after the database drills.
-Run serially because SQL counting observes the runner's pg connections.
+The hosted runner executes drill 08 last because its SQL counter observes
+all of the runner's pg connections.
 Use the loopback Postgres settings above and a sandbox-only `PRODIGI_API_KEY`.
 Leave callbacks unset. The worker accepts only `https://api.sandbox.prodigi.com/v4.0`.
 
-After deriving `RAPT_STORE_PREFIX` as `drills/<run-id>-<attempt>/`, include
+The runner uses `RAPT_STORE_PREFIX` to set `PRINT_ASSET_ALLOWED_HOSTS` to
 `<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com/<R2_BUCKET_MEDIA>/<RAPT_STORE_PREFIX>orders/`
-in `PRINT_ASSET_ALLOWED_HOSTS`. Keep the same prefix for all four calls.
+for all four calls. No separate allowlist secret is needed.
 The worker checks that the signed URL is inside this order's folder.
 The staging key needs read, write, list and delete access to the media
 bucket, including permission to list and abort unfinished multipart uploads.

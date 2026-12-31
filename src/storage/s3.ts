@@ -33,6 +33,16 @@ export function validatePath(path: string) {
 type Query = Record<string, string>;
 type Options = { signal?: AbortSignal; query?: Query; body?: string; headers?: Record<string, string>; allowMissing?: boolean };
 
+// The client is tested with HTTP/1.1. Newer Node.js lines may negotiate HTTP/2 automatically.
+function supportsStorage(version: unknown) {
+  if (typeof version !== "string") return false;
+  const parts = version.split(".");
+  if (parts.length !== 3 || !parts.every(part => /^(0|[1-9]\d*)$/.test(part))) return false;
+  if (parts.some(part => !Number.isSafeInteger(Number(part)))) return false;
+  const [major = 0, minor = 0] = parts.map(Number);
+  return (major === 22 && minor >= 23) || (major === 24 && minor >= 17);
+}
+
 export class S3Client {
   readonly #client: AwsClient;
   readonly #base: string;
@@ -41,6 +51,9 @@ export class S3Client {
   readonly #maxKeys: number;
 
   constructor(config: S3Options, private readonly runtime: StorageRuntime = {}) {
+    if (!supportsStorage(globalThis.process?.versions?.node)) {
+      throw new RecoveryFailClosedError("Unsupported Node.js version for storage");
+    }
     this.#prefix = config.prefix ?? "";
     validatePath(this.#prefix);
     this.#maxKeys = config.maxKeys ?? 1000;
@@ -101,7 +114,19 @@ export class S3Client {
       let bytes: Uint8Array;
       try {
         response = await (this.runtime.fetch ?? fetch)(request);
+        if (response.status >= 300 && response.status < 400) {
+          void response.body?.cancel().catch(() => {});
+          throw new StorageResponseError("Unsupported S3 response");
+        }
+        const read = method === "GET" && response.status === 200;
+        const encoding = response.headers.get("content-encoding");
+        if (read && encoding !== null && encoding.toLowerCase() !== "identity") {
+          void response.body?.cancel().catch(() => {});
+          throw new StorageResponseError("Unsupported S3 content encoding");
+        }
         bytes = await boundedBody(response);
+        const length = response.headers.get("content-length");
+        if (read && length !== null && (!/^\d+$/.test(length) || bytes.byteLength !== Number(length))) continue;
       } catch (error) {
         if (error instanceof StorageResponseError) throw error;
         continue; // Never propagate provider errors, which may include the signed request.
@@ -112,7 +137,7 @@ export class S3Client {
       if (status === 412 || conflict === "ObjectLockedByBucketPolicy") throw new PreconditionFailedError("S3 precondition failed");
       if (status === 401 || status === 403) throw new StorageAuthError("S3 authorization failed");
       if (status === 501 && conditional) throw new UnsupportedConditionalError("S3 conditional operation unsupported");
-      if (status === 501 || (status >= 300 && status < 400)) throw new StorageResponseError("Unsupported S3 response");
+      if (status === 501) throw new StorageResponseError("Unsupported S3 response");
       if (status >= 500 || status === 429 || status === 408) {
         const wait = headers.get("retry-after");
         if (wait) {

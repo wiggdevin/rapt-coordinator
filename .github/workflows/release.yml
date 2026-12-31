@@ -39,7 +39,7 @@ jobs:
         run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
-          node-version: 22.18.0
+          node-version: 22.24.0
           package-manager-cache: false
       - name: Match tag to package
         run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"

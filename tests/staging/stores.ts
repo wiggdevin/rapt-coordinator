@@ -19,8 +19,8 @@ export type Fault = {
 export let failedResponse = "";
 export function resetResponse() { failedResponse = ""; }
 
-export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0, print: 0 };
-export const removed = { logA: 0, witnessB: 0 };
+export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0, media: 0, edgeStorage: 0, edge: 0, print: 0 };
+export const removed = { logA: 0, witnessB: 0, media: 0, edgeStorage: 0, edge: 0 };
 export const started = Date.now();
 const child = process.argv[2] === "writer";
 const env = process.env;
@@ -44,7 +44,7 @@ function config(drill = "") {
 
 // Count every actual attempt including retries. The child emits one byte
 // synchronously per fetch so even a deliberate process exit preserves counts.
-function transport(provider: Provider, fault?: Fault, cleanup = false) {
+export function transport(provider: keyof typeof requests, fault?: Fault, cleanup = false) {
   return {
     fetch: async (request: Request) => {
       const match = fault && !fault.fired && fault.provider === provider && fault.method === request.method &&
@@ -89,10 +89,32 @@ export function open(drill: string, fault?: Fault, options: {
   return { logA, witnessB, ledger };
 }
 
+export function edgeStore(prefix: string) {
+  assert.equal(prefix, env.RAPT_STORE_PREFIX + "providers/drill-10/");
+  assert.match(prefix, /^drills\/[1-9]\d*-[1-9]\d*\/providers\/drill-10\/$/);
+  assert.match(env.R2_BUCKET_EDGE!, /-staging-[0-9a-f]{6,}$/);
+  assert.notEqual(env.R2_BUCKET_EDGE, env.R2_BUCKET_WAL);
+  assert.notEqual(env.R2_BUCKET_EDGE, env.R2_BUCKET_MEDIA);
+  const { r2 } = readStorageConfig({ ...env, RAPT_STORE_PREFIX: prefix, R2_BUCKET_WAL: env.R2_BUCKET_EDGE });
+  const runtime = transport("edge");
+  return {
+    store: new R2ObjectStore(r2, runtime),
+    fetch: runtime.fetch,
+    clear: () => emptyPrefix(new S3Client(r2, transport("edge", undefined, true)), "edge"),
+  };
+}
+
 async function clean(provider: Provider) {
   const { r2, b2 } = config();
   const versions = provider === "witnessB";
   const client = new S3Client(versions ? b2 : r2, transport(provider, undefined, true));
+  await emptyPrefix(client, provider);
+}
+
+export async function emptyPrefix(client: Pick<S3Client, "list" | "request">, provider: keyof typeof removed,
+  pause: (ms: number) => Promise<void> = sleep) {
+  const versions = provider === "witnessB";
+  let backoff = 250;
   let lastError: unknown;
   let remaining: number | undefined;
   while (Date.now() < started + 570_000 && requests[provider] < 1999) {
@@ -118,7 +140,8 @@ async function clean(provider: Provider) {
       lastError = error;
       if (!(error instanceof StorageUnavailableError)) break;
     }
-    await sleep(Math.min(1000, Math.max(0, started + 570_000 - Date.now())));
+    await pause(Math.min(backoff, Math.max(0, started + 570_000 - Date.now())));
+    backoff = Math.min(2000, backoff * 2);
   }
   console.log(JSON.stringify({ provider, unconfirmed: remaining ?? "unknown" }));
   throw lastError ?? new StorageUnavailableError();

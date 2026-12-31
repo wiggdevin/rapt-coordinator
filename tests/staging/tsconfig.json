@@ -2,9 +2,10 @@
   "extends": "../../tsconfig.json",
   "compilerOptions": {
     "declaration": false,
+    "allowJs": true,
     "rootDir": "../..",
     "outDir": "../../dist/staging"
   },
-  "include": ["run.ts", "private.ts", "worker-loopback.ts"],
+  "include": ["run.ts", "private.ts", "edge-retry.mjs", "worker-loopback.ts"],
   "exclude": []
 }

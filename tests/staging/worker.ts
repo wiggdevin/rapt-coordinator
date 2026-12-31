@@ -11,7 +11,7 @@ import { job } from "../print/fixtures.js";
 import { guardPostgres } from "./postgres.js";
 import { guard, open, requests, started } from "./stores.js";
 
-const drill = "drill-08-deletion-active-worker";
+export const deletionName = "drill-08-deletion-active-worker";
 const sandbox = "https://api.sandbox.prodigi.com";
 const env = process.env;
 type Restriction = { seq: number; headHash: string };
@@ -124,11 +124,11 @@ async function worker(callDeletion: CallDeletion) {
             .parse(await child({ ...identity, op: "begin" }));
           assert.equal((await db.query(`UPDATE ${table} SET state='DELETING', generation=$2
             WHERE id=$1 AND state='working'`, [orderId, generation])).rowCount, 1);
-          const { entry, witnessed } = await open(drill).ledger.recordRestriction({
+          const { entry, witnessed } = await open(deletionName).ledger.recordRestriction({
             epoch: 1, op_id: "delete", op_type: "DELETE_ORDER", payload: { order_id: orderId, generation },
           });
           assert(witnessed);
-          const cold = open(drill);
+          const cold = open(deletionName);
           assert.deepEqual(await cold.witnessB.getRecord(entry.seq), toWitness(entry));
           assert((await cold.ledger.audit()).deletedOrders.has(orderId));
           restriction = { seq: entry.seq, headHash: entry.entry_hash };
@@ -170,7 +170,7 @@ async function worker(callDeletion: CallDeletion) {
 }
 
 export const workerDrills = (callDeletion: CallDeletion) => ({
-  async [drill]() {
+  async [deletionName]() {
     const checks = await worker(callDeletion);
     if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY,
       "### Drill 08 provider checks passed\n\nlimits shortened for the drill, no upload link was issued\n\n" +

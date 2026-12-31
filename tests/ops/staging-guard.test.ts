@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("eed3a6f8352aa247dd131a64f28c340ea4b94b45850234aabdfd6dcd742e7364");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("02d538cc32bf3846588e92e06c3db173a9f71e958d2344725eb1c3f056392b71");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -95,11 +95,11 @@ it.each([
   expect(() => checkConfiguration(names, pkg, workflow.replace(original, changed))).toThrow();
 });
 
-it("confines shell, media and print settings to the guarded provider step", () => {
+it("confines shell and isolation secrets to the guarded provider step", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
   const secrets = Object.keys(storage);
-  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(25);
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(34);
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
@@ -110,13 +110,20 @@ it("confines shell, media and print settings to the guarded provider step", () =
   const liveStep = workflow.split("id: live")[1]!.split("- name: Ten chaos")[0]!;
   expect(liveStep).toContain("env: *storage");
   const provider = workflow.split("id: providers")[1]!.split("id: live")[0]!;
-  for (const key of [...secrets, "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
+  const isolation = [
+    "AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKET",
+    "AGENT_WITNESS_B_ACCESS_KEY_ID", "AGENT_WITNESS_B_SECRET_ACCESS_KEY", "AGENT_WITNESS_B_BUCKET",
+    "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL", "PRODIGI_API_KEY",
+  ];
+  for (const key of isolation) {
+    writeFileSync(join(cwd, "results/summary.json"), JSON.stringify({ value: "synthetic-value" }));
+    expect(run("scan", { [key]: "synthetic-value" }, false)).toBe(key);
+  }
+  for (const key of [...secrets, ...isolation, "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
     expect(provider).toContain(key + ": ${{ secrets." + key + " }}");
   }
-  for (const key of ["PRINT_ASSET_ALLOWED_HOSTS", "PRODIGI_API_KEY", "R2_BUCKET_MEDIA"]) {
-    expect(provider).toContain(key + ": ${{ secrets." + key + " }}");
-    expect(workflow.replace(provider, "")).not.toContain(key);
-  }
+  expect(workflow.replace(provider, "")).not.toContain("PRODIGI_API_KEY");
+  expect(workflow).not.toContain("secrets.PRINT_ASSET_ALLOWED_HOSTS");
   expect(provider).toContain("node docs/ops/staging-guard.mjs scan-providers");
   expect(workflow.split("id: scan")[1]).toContain("env: *storage");
   expect(workflow.split("id: chaos")[1]!.split("id: gate")[0]).not.toMatch(/secrets\.|\*storage/);
@@ -212,6 +219,20 @@ it("reports only the setting name for encoded values, JSON escapes and URL compo
   }
   writeFileSync(path, "invalid " + secret);
   expect(run("scan", env, false)).toBe("R2_SECRET_ACCESS_KEY");
+});
+
+it("screens escaped JSON keys and string values before writing proofs", () => {
+  const secret = 'fixture"quoted';
+  for (const obj of [{ nested: [secret] }, { [secret]: 1 }]) {
+    const input = JSON.stringify(obj);
+    expect(input).not.toContain(secret);
+    const result = spawnSync(process.execPath, [guard, "screen"], {
+      input, encoding: "utf8", env: { AGENT_VERCEL_TOKEN: secret },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr.trim()).toBe("AGENT_VERCEL_TOKEN");
+    expect(result.stdout).toBe("");
+  }
 });
 
 it("keeps the main-only job and installs without scripts", () => {
@@ -319,23 +340,15 @@ it("screens raw provider proofs before the uncredentialed gate reads them", () =
   expect(run("scan-providers", env, false)).toBe("VERCEL_TEAM_ID");
 });
 
-it("requires sandbox settings and scans them before provider proofs leave the step", () => {
+it("checks for a plain public HTTPS address and a separate edge bucket for the hosted provider job", () => {
   const env = {
-    ...live, SUITE: "all", VERCEL_TEAM_ID: "team_fixture", VERCEL_PROJECT_ID: "prj_fixture",
-    VERCEL_TOKEN: "synthetic-vercel", VERCEL_PRODUCTION_PROJECT_ID: "prj_other",
-    PRINT_ASSET_ALLOWED_HOSTS: "example.invalid/print/", PRODIGI_API_KEY: "sandbox-fixture",
-    R2_BUCKET_MEDIA: "media-staging-abcdef",
+    ...live, SUITE: "all", GITHUB_ACTIONS: "true", VERCEL_TEAM_ID: "team_fixture",
+    VERCEL_PROJECT_ID: "prj_fixture", VERCEL_PRODUCTION_PROJECT_ID: "prj_other", VERCEL_TOKEN: "synthetic-vercel",
+    R2_BUCKET_EDGE: "edge-staging-abcdef", EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/",
   };
   run("preflight-providers", env, true);
-  const dir = join(cwd, "provider-proofs");
-  mkdirSync(dir);
-  for (const key of ["PRINT_ASSET_ALLOWED_HOSTS", "PRODIGI_API_KEY", "R2_BUCKET_MEDIA"] as const) {
-    expect(run("preflight-providers", { ...env, [key]: "" }, false)).toBe(key);
-    writeFileSync(join(dir, "drill-08-proof.json"), JSON.stringify({ value: env[key] }));
-    expect(run("scan-providers", env, false)).toBe(key);
+  for (const address of ["http://delivery.invalid", "https://test@delivery.invalid", "https://delivery.invalid/?bad"]) {
+    expect(run("preflight-providers", { ...env, EDGE_PUBLIC_BASE_URL: address }, false)).toBe("EDGE_PUBLIC_BASE_URL");
   }
-  for (const rule of ["example.invalid", "example.invalid/", "*.invalid/print", "example.invalid/../"]) {
-    expect(run("preflight-providers", { ...env, PRINT_ASSET_ALLOWED_HOSTS: rule }, false)).toBe("PRINT_ASSET_ALLOWED_HOSTS");
-  }
-  run("preflight-providers", { ...env, R2_BUCKET_MEDIA: env.R2_BUCKET_WAL }, false);
+  run("preflight-providers", { ...env, R2_BUCKET_EDGE: env.R2_BUCKET_WAL }, false);
 });
