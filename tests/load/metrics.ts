@@ -41,6 +41,7 @@ export function gateMetrics(report: LoadReport): GateMetrics {
     print_submit_p95_ms: p95(report, "print_submit"),
     entitlement_check_p95_ms: p95(report, "entitlement_check"),
     invariant_violations: report.violationCount,
+    // The next three count distinct violation messages, not incidents. Their limit is zero.
     duplicate_vendor_orders: report.invariants.vendorExactlyOnce.violations,
     lost_acknowledged_writes: report.invariants.acknowledgedWritesPresent.violations,
     withdrawal_resurrections: report.invariants.withdrawalResurrections.violations,

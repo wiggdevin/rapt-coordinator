@@ -85,7 +85,7 @@ export interface LoadConfig {
   vendorTimeoutRate: number;
   /** Fraction of print submits the vendor rejects with a 503 before accepting. */
   vendorRejectRate: number;
-  /** TwoPhaseLedger maxAppendRetries. 8 is the src default. */
+  /** TwoPhaseLedger maxAppendRetries. The harness default is 8; the ledger's own is 32. */
   maxAppendRetries: number;
   /** Bound on caller-side retries per operation. */
   callerMaxRetries: number;
@@ -94,20 +94,19 @@ export interface LoadConfig {
   /** Assumed object-store round trip, used only for the labelled projection. */
   roundTripMs: number;
   /**
-   * "quiesced": the reconciler never overlaps an in-flight commitGrant/abortGrant (see README,
-   * finding F2). "concurrent": no exclusion, as src alone allows; only for demonstrating F2.
+   * "quiesced": scheduled and caller-requested reconciles do not overlap a gated commitGrant or
+   * abortGrant. The reconcile inside writeBaselineCheckpoint still can. "concurrent": no exclusion.
    */
   reconcileMode: "quiesced" | "concurrent";
   /**
    * true: duplicate submissions of one op id share a single proposeGrant, the way a caller with
-   * an idempotency table would (see README, finding F1). false: they race inside the ledger.
+   * an idempotency table would. false: they race inside the ledger.
    */
   singleFlightPropose: boolean;
   /**
-   * false (default): a takeover runs with Witness B healthy and faults suppressed (see README,
-   * finding F4). true: faults stay on during takeovers, and the run forces one: the first
-   * publication dies holding the lease and the first takeover loses its EPOCH_INCREMENT witness
-   * write. The forced faults are only deterministic with concurrency 1.
+   * false (default): a takeover runs with Witness B healthy and faults suppressed. true: faults
+   * stay on, and the run arms two: for the first publication and for the first takeover's
+   * EPOCH_INCREMENT. Only with concurrency 1 are they sure to hit those writes.
    */
   takeoverWitnessFaults: boolean;
 }
@@ -246,7 +245,7 @@ export interface LoadReport {
     maxMs: Partial<Record<OpClass, number>>;
   };
   scaling: ScalingRow[];
-  /** Every reconciler run (first 40): Log A length when it started, round trips and in-memory ms. */
+  /** The first 40 measured reconciliation attempts: Log A length at the start, calls, in-memory ms. */
   reconcileRuns: Array<{ logLength: number; roundTrips: number; ms: number }>;
   invariants: Record<InvariantName, InvariantResult>;
   violations: string[];
@@ -938,7 +937,7 @@ class LoadRun {
         this.history.push(`restriction:${opType}:${opId}:${res.entry.seq}`);
         return;
       } catch (err) {
-        // recordRestriction only throws before the entry exists, so a contention retry is clean.
+        // Only append contention is retried here. A failed finalize throws after the entry exists.
         if (classifyLedgerError(err) !== "append_contention") throw err;
         this.contention.appendContentionExhausted! += 1;
         this.contention.callerRetries! += 1;
@@ -961,8 +960,8 @@ class LoadRun {
         );
         return res.entry;
       } catch (err) {
-        // proposeGrant can throw after the PROPOSE is durable (Witness B failed or was already
-        // ahead). The only way to tell is to look for the proposal.
+        // proposeGrant can throw after the PROPOSE is durable (for example, when Witness B
+        // fails). The only way to tell is to look for the proposal.
         const found = await this.ledger.findProposalForOp(opId);
         if (found) {
           this.contention.proposeRecoveredAfterThrow! += 1;
@@ -981,8 +980,7 @@ class LoadRun {
   }
 
   /**
-   * Propose with single flight per op id (the caller's idempotency table). Without it, two
-   * concurrent proposeGrant calls for one op id both append a PROPOSE (finding F1).
+   * Propose with single flight per op id (the caller's idempotency table), when configured.
    */
   private propose(opId: string, opType: GrantingOpType, payload: Record<string, unknown>): Promise<LogAEntry> {
     if (!this.cfg.singleFlightPropose) return this.proposeOnce(opId, opType, payload);
@@ -1009,8 +1007,8 @@ class LoadRun {
   }
 
   /**
-   * After commitGrant/abortGrant failed: read the decision mutex and follow it. Returns null
-   * when no decision exists (the call failed before the mutex, so a retry is safe).
+   * After commitGrant/abortGrant failed: read the decision and follow it. Returns null when no
+   * valid decision is readable: none written, or one that is invalid or superseded.
    */
   private async resolveDecision(opId: string, ownAppendFailed: boolean): Promise<"COMMIT" | "ABORT" | null> {
     const dec = await this.ledger.getDecision(opId);
@@ -1080,8 +1078,7 @@ class LoadRun {
 
   /**
    * Run the reconciler. At most one run is queued behind the running one. In "quiesced" mode it
-   * holds the decision gate exclusively, so no commitGrant/abortGrant is between its mutex write
-   * and its append while the reconciler scans decisions/ (finding F2).
+   * holds the decision gate exclusively, so no gated commitGrant/abortGrant overlaps it.
    */
   private requestReconcile(fromCaller: boolean): Promise<void> {
     if (fromCaller) this.contention.callerRequestedReconciles! += 1;
@@ -1096,8 +1093,7 @@ class LoadRun {
           this.counts.reconcileDrivenAborts! += res.drivenAborts.length;
           return;
         } catch {
-          // The reconciler throws on a Witness B fault and also when live traffic moved the
-          // witness head past the entry it just appended. Both are transient: run it again.
+          // Usually a Witness B fault, which is transient: run it again.
           this.contention.reconcileErrors! += 1;
           await this.backoff(attempt);
         }
@@ -1122,8 +1118,8 @@ class LoadRun {
         this.counts.checkpointsWritten! += 1;
         return;
       } catch {
-        // writeBaselineCheckpoint has no resume path of its own. If its PROPOSE is durable,
-        // finish it through the generic two-phase calls; otherwise start over.
+        // If the checkpoint's PROPOSE is durable, finish it through the two-phase calls;
+        // otherwise start over.
         const proposal = await this.ledger.findProposalForOp(opId);
         if (proposal) {
           const decision = await this.decide(opId, "COMMIT", proposal.seq);
@@ -1189,7 +1185,7 @@ class LoadRun {
     };
   }
 
-  /** Compare one copy's expected state with a reconstruction. `stable` gates the liveness side. */
+  /** Compare one copy's expected state with a reconstruction. */
   private checkCopyAgainst(state: ReconstructedLedgerState, copy: CopyModel, where: string): void {
     const play = resolvePlay(state, this.scanOf(state, copy));
     if (this.mustBlock(copy)) {
@@ -1848,7 +1844,7 @@ class LoadRun {
         }
       }
       if (copy.state === "live" && copy.version > 1) {
-        // Legitimately reinstated: the acknowledged reinstatement must have taken effect.
+        // Live after an earlier change: an acknowledged reinstatement must have taken effect.
         this.checked("acknowledgedWritesPresent");
         if (state.withdrawnCopies.has(copy.copyId)) {
           this.violation("acknowledgedWritesPresent", `${copy.copyId} still withdrawn ${where} after reinstatement`);
@@ -2032,7 +2028,7 @@ class LoadRun {
       projection: {
         label:
           `PROJECTION, not a measurement: round trips per operation multiplied by an assumed ` +
-          `${this.cfg.roundTripMs} ms per object-store round trip, all sequential as src issues them`,
+          `${this.cfg.roundTripMs} ms per object-store round trip, as if every call ran one after another`,
         roundTripMs: this.cfg.roundTripMs,
         p95Ms,
         maxMs,

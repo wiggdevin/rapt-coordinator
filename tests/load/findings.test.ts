@@ -1,9 +1,7 @@
 /**
- * Defects in src/ that the load harness ran into, each reduced to a minimal deterministic
- * reproduction and registered with unresolved(): the normal run asserts today's behaviour
- * precisely, the deployment gate (RAPT_LIVE_STAGING=1) asserts the required guarantee.
- *
- * The harness works around F2 and F4 only in ways a production caller could; see README.md.
+ * Regression tests for defects the load harness ran into, each a minimal deterministic
+ * reproduction. Six tests that run identically in both modes. Witness suppression and the
+ * in-process gate in the harness are simulation controls.
  */
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
@@ -15,7 +13,6 @@ import {
   StoredObject,
   TwoPhaseLedger,
 } from "../../src/ledger/wal.js";
-import { SettlementFreezeError } from "../../src/coordinator/vercel.js";
 import {
   ChaosObjectStore,
   ChaosWitnessStore,
@@ -25,7 +22,6 @@ import {
   drillEvidence,
   makeApproval,
   makeWorld,
-  unresolved,
 } from "../chaos/support/index.js";
 import { LoadConfig, runLoad } from "./harness.js";
 import { PlaintextTestCipher } from "../chaos/support/plaintext-cipher.js";
@@ -67,12 +63,7 @@ class PausingStore implements ConditionalObjectStore {
   }
 }
 
-// FINDING: F1. proposeGrant is check-then-append with no mutex. Two concurrent calls for the
-// same op_id (a client retry, a double click, two workers picking up one job) both pass
-// findProposalForOp() and both append a PROPOSE. From then on reconstruct() throws for the
-// whole ledger, permanently: no API removes or supersedes the second PROPOSE. With the AES-GCM
-// cipher (random IV) nothing stops it. With the plaintext test cipher the second caller happens
-// to collide on the payload blob key instead, which hides the race.
+// F1: two concurrent proposeGrant calls for one op_id. Matching calls reuse one PROPOSE.
 async function duplicatePropose() {
   const store = new ChaosObjectStore();
   const witness = new ChaosWitnessStore();
@@ -88,12 +79,8 @@ async function duplicatePropose() {
   return { ledger, calls, audit };
 }
 
-// FINDING: F2. reconcilePendingDecisions treats every decisions/<op>.json without a sequenced
-// entry as orphaned. A healthy commitGrant (or abortGrant) is in exactly that state between
-// its mutex write and its Log A append. If the reconciler runs in that window it appends the
-// COMMIT, and then the committer appends its own: two sequenced COMMITs for one op_id, and
-// reconstruct() throws forever. The reconcile lock only excludes other reconcilers, not
-// in-flight committers, and recoverOrEmergencyRollback calls the reconciler too.
+// F2: a reconciler runs between a committer's decision write and its Log A append. Only one
+// COMMIT is sequenced.
 async function reconcileDuringCommit() {
   const store = new ChaosObjectStore();
   const witness = new ChaosWitnessStore();
@@ -128,12 +115,8 @@ async function reconcileDuringCommit() {
   return { reconciler, reconciled, audit };
 }
 
-// FINDING: F3. With a deterministic payload cipher (PlaintextTestCipher, which is also what
-// TwoPhaseLedger silently uses when no cipher is configured) proposeGrant cannot be retried.
-// It writes payloads/<op>-<sha>.json before appending to Log A. If the append then fails, the
-// retry computes the same blob key and dies on the existing blob every time. No PROPOSE exists,
-// so findProposalForOp gives the caller nothing to resume from, and no API deletes the blob.
-// With AES-GCM a retry leaks an unreferenced blob instead.
+// F3: proposeGrant is retried after its Log A append failed. An identical payload blob is
+// reused. With AES-GCM the retry writes a new blob and leaves the first one unreferenced.
 async function failedFirstAppend(cipher: AesGcmPayloadCipher | PlaintextTestCipher) {
   const world = makeWorld({ cipher });
   const args = {
@@ -224,13 +207,15 @@ const failingTakeoverDay: Partial<LoadConfig> = {
 
 describe("findings from the load harness (src defects, minimal reproductions)", () => {
   it("F1: concurrent duplicate proposeGrant for one op_id yields exactly one PROPOSE", async () => {
-      const { ledger, audit } = await duplicatePropose();
-      expect(audit.duplicateProposals).toEqual([]);
+      const { ledger, calls, audit } = await duplicatePropose();
+      expect(calls.map((c) => c.status)).toEqual(["fulfilled", "fulfilled"]);
+      expect(audit.proposals).toBe(1);
       await ledger.reconstruct();
     });
 
   it("F2: a reconciler overlapping an in-flight commitGrant does not duplicate its COMMIT", async () => {
       const { reconciler, audit } = await reconcileDuringCommit();
+      expect(audit.commits).toBe(1);
       expect(audit.duplicateCommits).toEqual([]);
       await reconciler.reconstruct();
     });
