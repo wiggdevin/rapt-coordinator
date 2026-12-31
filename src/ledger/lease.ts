@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { type ConditionalObjectStore, PreconditionFailedError } from "./wal.js";
-import { ReconcileBusyError, RecoveryFailClosedError, StorageUnavailableError } from "./errors.js";
+import { ConditionalRequestConflictError, ReconcileBusyError, RecoveryFailClosedError, StorageUnavailableError } from "./errors.js";
 
 const generationSchema = z.number().int().safe().positive();
 const marker = z.object({ state: z.literal("released"), generation: generationSchema, nonce: z.string().regex(/\S/) }).strict();
@@ -49,6 +49,8 @@ export async function releaseLease(store: ConditionalObjectStore, key: string, g
     const current = await store.get(key);
     if (current) {
       const body = readLeaseBody(current.body);
+      const released = releasedGeneration(current.body);
+      if (released !== null && released > generation) return { status: "superseded" as const, generation: released };
       const next = generationSchema.safeParse(body.lease_generation ?? body.generation);
       if (next.success && next.data > generation && typeof body.holder_id === "string" && body.holder_id.trim()) {
         return { status: "superseded" as const, generation: next.data };
@@ -83,7 +85,9 @@ export async function acquireReconcileLock(store: ConditionalObjectStore, now: (
       release: () => releaseLease(store, key, generation, etag),
     };
   } catch (error) {
-    if (error instanceof PreconditionFailedError) throw new ReconcileBusyError("Reconciliation in progress");
+    if (error instanceof PreconditionFailedError || error instanceof ConditionalRequestConflictError) {
+      throw new ReconcileBusyError("Reconciliation in progress");
+    }
     throw error;
   }
 }

@@ -20,7 +20,7 @@ function stagingRun() {
     RAPT_STORE_PREFIX: (process.env.RAPT_STORE_PREFIX ?? "") + `storage-drill/${randomUUID()}/`,
   };
   const { r2, b2 } = readStorageConfig(env);
-  return { r2, b2, logA: new R2ObjectStore({ ...r2, maxKeys: 2 }), witnessB: new B2WitnessStore({ ...b2, maxKeys: 2 }) };
+  return { r2, b2, logA: new R2ObjectStore(r2.withLimits(2)), witnessB: new B2WitnessStore(b2.withLimits(2)) };
 }
 
 async function cleanup(client: S3Client, versions: boolean) {

@@ -602,7 +602,7 @@ export class SerializedShellCoordinator {
     }
 
     // Step 5: If no decision exists yet, seal ABORT with ref_seq (if PROPOSE exists) OR ref_intent_id (pre-PROPOSE!)
-    if (!decObj && !hasCommit) {
+    if (!decObj && !sequenced && !hasCommit) {
       const existingProp = await this.ledger.findProposalForOp(intent.op_id);
       await this.ledger.abortGrant({
         epoch: intent.expected_epoch,
