@@ -18,14 +18,19 @@ const run = workerDrills(async input => {
     assert.equal(input.ledger.seq, 1);
     assert.match(input.ledger.headHash, /^[0-9a-f]{64}$/);
   }
-  const result = input.op === "cleanup" ? {} : input.op === "begin" ? { generation: 2 } : input.op === "prepare" ? {
-    artworkUrl: "https://example.invalid/print/test", artworkSha256: "a".repeat(64),
-    artworkExpiresAt: new Date(Date.now() + 172800000).toISOString(),
-  } : {
-    ticketId: "fixture", expectedCompletionDays: 30, objects_and_versions_absent: true,
-    receipt_provisional_while_vendor_outstanding: !process.env.FAIL_RECEIPT,
+  const results = {
+    prepare: {
+      artworkUrl: "https://example.invalid/print/test", artworkSha256: "a".repeat(64),
+      artworkExpiresAt: new Date(Date.now() + 172800000).toISOString(),
+    },
+    begin: { generation: process.env.FAIL_CHILD === "generation" ? 1 : 2 },
+    delete: {
+      ticketId: "fixture", expectedCompletionDays: 30, objects_and_versions_absent: true,
+      receipt_provisional_while_vendor_outstanding: !process.env.FAIL_RECEIPT,
+    },
+    cleanup: {},
   };
-  return { requests: { logA: 2, postgres: 3 }, result };
+  return { requests: { logA: input.op === "begin" ? 0 : 2, postgres: 3 }, result: results[input.op] };
 });
 const checks = await run["drill-08-deletion-active-worker"]().finally(cleanup);
 console.log(JSON.stringify({ checks, calls, requests }));

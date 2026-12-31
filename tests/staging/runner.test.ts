@@ -27,6 +27,7 @@ const prefix = "drills/123-2/providers/";
 let fail: "storage" | "witness" | "cancel" | "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
 let outageUntil = 0;
 const printCalls: string[] = [];
+let deletionEntry: unknown;
 const server = createServer(async (req, res) => {
   if (req.headers["x-fixture-host"]) return shell.handle(req, res);
   const witness = req.url!.startsWith("/history-staging-abcdef");
@@ -34,6 +35,9 @@ const server = createServer(async (req, res) => {
   const url = (witness ? "https://witness.invalid" : "https://log.invalid") + path;
   const bytes = [];
   for await (const chunk of req) bytes.push(chunk);
+  if (req.method === "PUT" && !witness && path.includes("/drill-08-deletion-active-worker/log/seq-")) {
+    deletionEntry = JSON.parse(Buffer.concat(bytes).toString());
+  }
   if (path.startsWith("/v4.0/")) {
     printCalls.push(req.method + " " + path);
     const order = { id: "fixture", merchantReference: "drill8-123-2" };
@@ -75,6 +79,7 @@ const server = createServer(async (req, res) => {
 
 beforeEach(async () => {
   printCalls.length = 0;
+  deletionEntry = undefined;
   cwd = tmp();
   fake = new FakeS3();
   shell = new FakeShell();
@@ -294,11 +299,12 @@ if (pgPort) {
     expect(checks).toEqual({ worker_fenced: true, delete_restriction_witnessed: true,
       objects_and_versions_absent: true, receipt_provisional_while_vendor_outstanding: true });
     expect(calls).toEqual(["prepare", "begin", "delete", "cleanup"]);
+    expect(deletionEntry).toMatchObject({ op_type: "DELETE_ORDER", payload: { order_id: "drill8-123-2", generation: 2 } });
     expect(printCalls).toEqual(["POST /v4.0/orders", "GET /v4.0/orders/fixture/actions",
       "POST /v4.0/orders/fixture/actions/cancel", "GET /v4.0/orders/fixture"]);
     expect(requests.print).toBe(printCalls.length);
     expect(requests.postgres).toBeGreaterThan(50);
-    expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 8);
+    expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 6);
     expect(requests.witnessB).toBe(fake.requests.filter(r => r.witness).length);
     verifyCleanup();
   }, 30_000);
@@ -306,15 +312,18 @@ if (pgPort) {
     await expect(worker({ PRODIGI_BASE_URL: "https://api.prodigi.com/v4.0" })).rejects.toMatchObject({ code: 1 });
     expect(printCalls).toEqual([]);
   });
-  it.each(["receipt", "witness", "cancel", "prepare", "begin", "delete", "cleanup"] as const)(
+  it.each(["receipt", "witness", "cancel", "prepare", "begin", "generation", "delete", "cleanup"] as const)(
     "withholds proof and cleans up on failed %s", async failure => {
       if (failure === "witness" || failure === "cancel") fail = failure;
       await expect(worker(failure === "receipt" ? { FAIL_RECEIPT: "1" } : { FAIL_CHILD: failure }))
         .rejects.toMatchObject({ code: 1, stdout: "" });
       const ops = readFileSync(join(cwd, "ops"), "utf8").trim().split("\n");
       expect(ops.at(-1)).toBe("cleanup");
-      if (failure === "begin" || failure === "witness") expect(ops).not.toContain("delete");
-      if (failure === "begin") expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
+      if (failure === "begin" || failure === "generation") {
+        expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
+        expect(ops).not.toContain("delete");
+      }
+      if (failure === "witness") expect(ops).not.toContain("delete");
       if (failure === "prepare") expect(printCalls).toEqual([]);
       else expect(printCalls).toContain("POST /v4.0/orders/fixture/actions/cancel");
       verifyCleanup();
