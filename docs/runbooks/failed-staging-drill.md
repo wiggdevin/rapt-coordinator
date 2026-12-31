@@ -99,9 +99,18 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
    plain or encoded form. For a failed `chaos` or `load` scan, look for a
    missing, unexpected or invalid file. Never print the value to look for it.
 3. Run `chaos` and `load` again as often as you like. A failed or interrupted
-   `live` run can leave objects and witness versions under its
-   `drills/<run-id>-<attempt>/`. No protected workflow lists or clears them yet,
-   so leave them, note the prefix and escalate before you run `live` again.
+   `live` or `all` run can leave objects and witness versions under
+   `drills/<run-id>-<attempt>/`. Note the prefix and escalate for a protected
+   inspection before rerunning. Leave the objects in place.
+   - Check Log A and Witness B, including all witness versions. The final
+     provider cleanup covers only those two stores.
+   - For `all`, also check `R2_BUCKET_EDGE` under `providers/drill-10/`.
+     For drill 09 check `providers/drill-09-agent-isolation-negative/` in
+     Log A, Witness B, `R2_BUCKET_MEDIA`, `R2_BUCKET_EDGE`, `AGENT_R2_BUCKET`
+     and `AGENT_WITNESS_B_BUCKET`. These clears stop by second 480.
+   - For drill 08 check the media bucket under this attempt’s `orders/`,
+     `staging/` and `tmp/` prefixes, including unfinished multipart uploads.
+     A failed child can leave media even if it returned no artwork link.
 4. Read the evidence in the artifact `staging-drills-<run-id>-<attempt>`, kept
    for 14 days. Start with `summary.json`.
 

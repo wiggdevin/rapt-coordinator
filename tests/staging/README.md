@@ -43,19 +43,24 @@ Cleanup removes media and leaves database rows. Each run and attempt gets
 a distinct order ID.
 
 The workflow bridge starts the pinned `rapt-private/dist/drills/deletion.js`
-once per call. Send one JSON object on stdin. Resolve with the parsed compact
+once per call. Send one JSON object on stdin. Accept stdout only on exit 0,
+even if a failing process wrote a complete answer. On success parse the compact
 stdout object `{requests:{logA,postgres},result}`. Counts are per-call deltas
 including retries and refusals. Include zero counts for unused providers.
 The worker adds them once. A failed `delete` with exit 1 and empty stdout
 may run once more with the identical request. A preload reports one byte per
 fetch or SQL call on a separate pipe so the first attempt stays in the count.
-Invalid replies, signals and parent timeouts fail the proof. No other private
+The child reports `Out of time` at 59 seconds, `Unexpected error` for uncaught
+failures and `The listed artwork is missing` if a listed object disappears.
+The bridge discards deletion stderr. Invalid replies, signals and parent
+timeouts fail the proof. No other private
 operation repeats, even on queue redelivery. Keep requests,
 artwork URLs and replies out of the logs. Pass only `RAPT_ENVIRONMENT`,
 `RAPT_STORE_PREFIX`, `CLOUDFLARE_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`,
 `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_MEDIA`, `PGHOST`, `PGPORT`, `PGDATABASE`
 and `PGUSER` to the child. The coordinator alone calls Prodigi.
-Every operation is idempotent and receives `orderId` (1–64 letters, digits,
+Finish `prepare` before `begin`. After `begin` commits, `prepare` is refused.
+Run `cleanup` even if `prepare` failed. Each operation receives `orderId` (1–64 letters, digits,
 underscores or hyphens), `generation` (1) and `op`. The witnessed `DELETE_ORDER`
 payload binds `order_id` to the new generation returned by `begin`.
 
@@ -74,6 +79,8 @@ seconds to settle before the 440-second worker limit. Even at that limit,
 before the shared storage cleanup deadline at second 570. The provider
 step ends at second 600. The job summary reads only numeric counts from
 `drill_deletion_runs.listing` for this order before discarding the database.
+For each prefix the private child lists open multipart uploads first, then
+objects. The summary counts their pages separately.
 
 Use the original deletion entry's sequence and hash even when later entries
 have advanced the witness. After successful checks and fixture cleanup,

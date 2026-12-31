@@ -76,7 +76,7 @@ export class FakeShell {
     if (!match || req.method !== "POST") return json({}, 404);
     if (match[3] === "a" && this.settlement && this.failedPromotes > 0) {
       this.failedPromotes--;
-      if (this.failedPromotes === Infinity) res.setHeader("x-fixture-timeout", "1");
+      if (this.failedPromotes === Infinity) res.setHeader("x-fixture-timeout", "360");
       return json({}, 503);
     }
     if (this.target === match[3]) {

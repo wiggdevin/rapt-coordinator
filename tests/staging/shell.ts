@@ -185,16 +185,21 @@ export async function shellFixture(drill: string) {
 
   async function restore(original: Version, failure?: unknown) {
     restoring = true;
+    // Leave the final 20 seconds for a direct restore, even after a lost POST.
+    async function waitForLatePost() {
+      const remaining = started + 340_000 - Date.now();
+      if (remaining > 0) await sleep(Math.min(10_000, remaining));
+    }
     let waited = false;
     try {
       if (await live() !== original) await publish(original, "restore");
       // A POST with a lost response may still displace the restored alias.
-      if (failure !== undefined) { await sleep(10_000); waited = true; }
+      if (failure !== undefined) { await waitForLatePost(); waited = true; }
       assert.equal(await live(), original);
     } catch (restoreError) {
       // Storage can be unavailable after the forward POST. Only restore
       // this staging project's known baseline. A rescue never earns proof.
-      if (!waited) await sleep(10_000);
+      if (!waited) await waitForLatePost();
       const baseline = ids.get(original)!;
       while (Date.now() < started + 360_000 && requests.vercel < 500) {
         try {
