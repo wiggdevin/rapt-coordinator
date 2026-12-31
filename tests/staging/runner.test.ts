@@ -75,7 +75,7 @@ const server = createServer(async (req, res) => {
   const target = buckets[bucket];
   if (!target) return reply(400);
   if (bucket === "edge" && edgeFault) {
-    if (req.method === "DELETE" && edgeFault === "delete") return reply(403);
+    if (req.method === "DELETE" && (edgeFault === "delete" || edgeFault === "failure+delete")) return reply(403);
     if (req.method === "GET" && url.pathname.includes("/bundles/")) {
       bundleCalls++;
       if (edgeFault === "bytes") return reply(200, "wrong");
@@ -198,7 +198,7 @@ async function run(overrides = {}, scan = false) {
   }
   return promisify(execFile)(process.execPath, [
     "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging/run.js"),
-  ], { env, cwd: edgeFault === "proof" ? cwd : undefined, timeout: fail === "slow" ? 240_000 : 45_000 });
+  ], { env, cwd: edgeFault === "proof" || edgeFault === "failure" || edgeFault === "failure+delete" ? cwd : undefined, timeout: fail === "slow" ? 240_000 : 45_000 });
 }
 
 function verifyCleanup() {
@@ -550,12 +550,15 @@ if (pgPort) {
     verifyCleanup();
   }, 30_000);
 
-  it.each(["ok", "retry", "limited", "proof", "undercount", "checkpoint", "occupied", "failure", "warnings", "unavailable", "hash", "ledger", "generation", "bytes", "delete"])(
+  it.each(["ok", "retry", "limited", "proof", "undercount", "checkpoint", "occupied", "failure", "failure+delete", "warnings", "unavailable", "hash", "ledger", "generation", "bytes", "delete"])(
     "verifies the restored edge matrix and cleans only this attempt (%s)", async fault => {
       edgeFault = fault;
       const edge = buckets.edge!;
       edge.r2.set("drills/123-1/providers/drill-10/keep", { body: "", etag: '"keep"' });
-      if (fault === "proof") symlinkSync(resolve("docs"), join(cwd, "docs"), "dir");
+      const childFailure = fault === "failure" || fault === "failure+delete";
+      const deleteFailure = fault === "delete" || fault === "failure+delete";
+      const fullRunner = fault === "proof" || childFailure;
+      if (fullRunner) symlinkSync(resolve("docs"), join(cwd, "docs"), "dir");
       const current = prefix + "drill-10/";
       if (fault === "checkpoint") fail = "checkpoint";
       if (fault === "occupied") edge.r2.set(current + "head", { body: "", etag: '"old"' });
@@ -565,7 +568,10 @@ if (pgPort) {
         const input = JSON.parse(fs.readFileSync(0, "utf8"));
         fs.writeFileSync("called", JSON.stringify(input));
         const fault = ${JSON.stringify(fault)};
-        if (fault === "failure") process.exit(1);
+        if (${childFailure}) {
+          console.error("Edge drill failed: R2 get failed: 200 NoUsableETag");
+          process.exit(1);
+        }
         const cards = input.cards.map(({ copy_id, edition_id, state, bundle_sha256 }) => ({
           copy_id, edition_id, allowed: state === "allowed", detail: null, requests: 2,
           reason: state === "allowed" ? "active" : state,
@@ -579,7 +585,7 @@ if (pgPort) {
         const warnings = fault === "warnings" ? { rejected: 1 } : {};
         console.log(JSON.stringify({ requests: fault === "undercount" ? 8 : 9, result: { warnings, cards } }));
       `);
-      const child = run({ ...postgres, R2_BUCKET_EDGE: "edge-staging-abcdef", EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/" }, fault !== "proof");
+      const child = run({ ...postgres, R2_BUCKET_EDGE: "edge-staging-abcdef", EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/" }, !fullRunner);
       if (fault === "proof") {
         const { stdout } = await child;
         const proof = JSON.parse(readFileSync(join(cwd, "provider-proofs/drill-10-scan-matrix-dr-restore.json"), "utf8"));
@@ -587,6 +593,13 @@ if (pgPort) {
         expect(proof.checks).toEqual({ restored_restrictions_enforced: true, allowed_scan_resolves: true });
         expect(proof.requests.edge).toBe(JSON.parse(stdout).requests.edge);
         expect(proof.requests.edge).toBeGreaterThan(9);
+      } else if (childFailure) {
+        await expect(child).rejects.toMatchObject({
+          code: 1,
+          stderr: "Provider drill failed: drill-10-scan-matrix-dr-restore Edge drill failed: R2 get failed: 200 NoUsableETag\n" +
+            (deleteFailure ? "Provider drill failed: drill-10-scan-matrix-dr-restore edge cleanup failed\n" : ""),
+        });
+        expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
       } else if (["ok", "occupied", "retry"].includes(fault)) {
         const { stdout } = await child;
         const { result, requests } = JSON.parse(stdout);
@@ -607,11 +620,11 @@ if (pgPort) {
       }
       if (fault === "checkpoint") expect(readdirSync(join(cwd, "rapt-private"))).not.toContain("called");
       if (fault === "limited") expect(bundleCalls).toBe(2);
-      if (fault === "delete") expect(edge.r2.size).toBeGreaterThan(1);
+      if (deleteFailure) expect(edge.r2.has(current + "bundles/before")).toBe(true);
       else expect([...edge.r2.keys()]).toEqual(["drills/123-1/providers/drill-10/keep"]);
       expect(fake.requests.some(r => r.key.includes("drill-10-") && r.key.includes("checkpoint-segments/"))).toBe(true);
       edge.r2.delete("drills/123-1/providers/drill-10/keep");
-      if (fault !== "delete") verifyCleanup();
+      if (!deleteFailure) verifyCleanup();
     }, 30_000);
 
   it("withholds proof and cleans both stores after a damaged checkpoint", async () => {
