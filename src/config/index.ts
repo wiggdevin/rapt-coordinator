@@ -15,9 +15,8 @@ type RequiredVariable = typeof requiredStorageVariables[number];
 export type StorageEnvironment = Partial<Record<RequiredVariable | "RAPT_STORE_PREFIX" | "WAL_AES_GCM_KEY_ID" | "WAL_AES_GCM_HISTORICAL_KEYS_JSON" |
   "WAL_CHECKPOINT_LEDGER_ID" | "WAL_CHECKPOINT_PUBLIC_KEY_PEM" | "WAL_CHECKPOINT_PRIVATE_KEY_PEM", string>>;
 
-function checkpointKeys(env: StorageEnvironment): CheckpointKeys | undefined {
+function checkpointKeys(env: StorageEnvironment): CheckpointKeys {
   const { WAL_CHECKPOINT_LEDGER_ID: ledgerId, WAL_CHECKPOINT_PUBLIC_KEY_PEM: pub, WAL_CHECKPOINT_PRIVATE_KEY_PEM: priv } = env;
-  if (ledgerId === undefined && pub === undefined && priv === undefined && env.RAPT_ENVIRONMENT === "local") return;
   if (!ledgerId?.trim() && !pub?.trim()) {
     throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_LEDGER_ID and WAL_CHECKPOINT_PUBLIC_KEY_PEM");
   }
