@@ -19,6 +19,8 @@
     "test:load": "vitest run tests/load/ --passWithNoTests"
   },
   "dependencies": {
+    "aws4fetch": "^1.0.20",
+    "saxes": "^6.0.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
