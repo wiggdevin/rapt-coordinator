@@ -93,7 +93,7 @@ describe("S3 response boundaries", () => {
   });
   it("caps distinct pagination cursors and sends max-keys", async () => {
     const fake = new FakeS3();
-    const log = new R2ObjectStore({ ...cfg().r2, maxPages: 2, maxKeys: 1 }, { fetch: fake.fetch });
+    const log = new R2ObjectStore(cfg().r2.withLimits(1, 2), { fetch: fake.fetch });
     for (const k of ["a", "b", "c"]) await log.putIfAbsent(k, k);
     await expect(log.list("")).rejects.toThrow(/page limit/);
   });

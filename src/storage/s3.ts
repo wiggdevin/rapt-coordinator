@@ -99,7 +99,7 @@ export class S3Client {
         for (const [k, v] of Object.entries(options.query ?? {})) url.searchParams.set(k, v);
         const datetime = (this.runtime.now?.() ?? new Date()).toISOString().replace(/[:-]|\.\d{3}/g, "");
         request = await this.#client.sign(url, {
-          method, body: options.body, aws: { datetime }, redirect: "error", signal: AbortSignal.timeout(this.runtime.timeoutMs ?? 15_000),
+          method, body: options.body, aws: { datetime }, redirect: conditional ? "error" : "manual", signal: AbortSignal.timeout(this.runtime.timeoutMs ?? 15_000),
           headers: { ...options.headers, ...(method === "GET" && { "accept-encoding": "identity" }), "x-amz-content-sha256": sha256Hex(options.body ?? "") },
         });
       } catch {
@@ -120,18 +120,21 @@ export class S3Client {
       if (status === 412 || conflict === "ObjectLockedByBucketPolicy") throw new PreconditionFailedError("S3 precondition failed");
       if (status === 401 || status === 403) throw new StorageAuthError("S3 authorization failed");
       if (status === 501 && conditional) throw new UnsupportedConditionalError("S3 conditional operation unsupported");
+      if (status === 501 || (status >= 300 && status < 400)) throw new StorageResponseError("Unsupported S3 response");
       if (status >= 500 || status === 429 || status === 408) {
         const wait = headers.get("retry-after");
         if (wait) {
           const ms = /^\d+$/.test(wait) ? Number(wait) * 1000 : Date.parse(wait) - (this.runtime.now?.() ?? new Date()).getTime();
           retryAfter = Math.max(0, Math.min(ms || 0, 5000));
         }
+        if (status === 429 && conditional && method === "PUT") retryAfter = Math.max(1000, retryAfter);
         continue;
       }
       if (status === 404 && options.allowMissing && errorCode(new TextDecoder().decode(bytes)) === "NoSuchKey") return { status, headers, body: "" };
       if (status !== 200 && !(method === "DELETE" && status === 204)) {
         throw new RecoveryFailClosedError(`Unexpected S3 status ${status}`);
       }
+      if (method !== "GET" && bytes.length) throw new StorageResponseError("Unexpected S3 write response body");
       try {
         const body = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
         return { status, headers, body };

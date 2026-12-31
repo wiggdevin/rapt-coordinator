@@ -176,7 +176,7 @@ it("keeps the live suite staging-only even with complete production settings", a
   }
 });
 
-it("does not infer supersession from a higher marker without a holder", async () => {
+it("recognizes supersession after the next holder has already released", async () => {
   const fake = new FakeS3();
   const store = new R2ObjectStore(cfg().r2, { ...runtime, fetch: async req => {
     if (req.method === "PUT") {
@@ -185,7 +185,7 @@ it("does not infer supersession from a higher marker without a holder", async ()
     }
     return fake.fetch(req);
   } });
-  await expect(releaseLease(store, "lock", 1, '"old"')).rejects.toMatchObject({ name: "StorageUnavailableError" });
+  await expect(releaseLease(store, "lock", 1, '"old"')).resolves.toEqual({ status: "superseded", generation: 2 });
 });
 
 it.each(["success", "lost"])("rejects conflicting witness bytes after a %s receipt", async mode => {

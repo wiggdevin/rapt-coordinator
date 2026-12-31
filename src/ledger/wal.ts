@@ -507,9 +507,12 @@ export class TwoPhaseLedger {
     const prefix = await this.preflight(params.op_id, false, params.ref_seq);
     const prop = atSeq(prefix, params.ref_seq);
     const stale = params.epoch < (prefix.entries.at(-1)?.epoch ?? 0);
-    if (prop?.kind !== "PROPOSE" || prop.op_id !== params.op_id || prop.seq > height(prefix.history) ||
+    if (prop?.kind !== "PROPOSE" || prop.op_id !== params.op_id ||
         (stale && !prefix.entries.some(e => e.kind === "COMMIT" && e.op_id === params.op_id))) {
       throw new PreconditionFailedError("COMMIT proposal mismatch or stale epoch");
+    }
+    if (prop.seq > height(prefix.history)) {
+      throw new PreconditionFailedError("COMMIT proposal is unwitnessed. Retry the proposal first");
     }
     const { hash } = await this.writeAtomicDecision({
       op_id: params.op_id, decision: "COMMIT", ref_seq: params.ref_seq,

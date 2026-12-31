@@ -16,6 +16,7 @@ import { B2WitnessStore, R2ObjectStore } from "../../src/storage/index.js";
 import { parsePage } from "../../src/storage/listing.js";
 import { FakeS3, runtime, testEnv } from "./fakes.js";
 
+const target = { bucket: "store", endpoint: "https://s3.invalid", region: "auto", accessKeyId: "fixture", secretAccessKey: "fixture" };
 const cfg = () => readStorageConfig(testEnv());
 const wkey = "witness/00000000000000000001.json";
 const record = { seq: 1, epoch: 1, head_hash: sha256Hex("1"), updated_at: runtime.now().toISOString() };
@@ -45,10 +46,10 @@ it("accepts an object exactly at the response cap", async () => {
   ).toBe(MAX_OBJECT_BYTES);
 });
 it("rejects delimiters in bucket names", () => {
-  expect(() => new R2ObjectStore({ ...cfg().r2, bucket: "a?b" })).toThrow();
+  expect(() => new R2ObjectStore({ ...target, bucket: "a?b" })).toThrow();
 });
 it("requires HTTPS", () => {
-  expect(() => new R2ObjectStore({ ...cfg().r2, endpoint: "http://a.invalid" })).toThrow();
+  expect(() => new R2ObjectStore({ ...target, endpoint: "http://a.invalid" })).toThrow();
 });
 it("rejects a null listed version ID", async () => {
   const f = new FakeS3();

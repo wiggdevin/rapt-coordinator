@@ -23,7 +23,7 @@ export function checkWitness(entry: LogAEntry | undefined, record: WitnessHead) 
 
 export function checkIds(data: Record<string, unknown>) {
   for (const [name, id] of Object.entries(data)) {
-    if (name.endsWith("_id") && typeof id === "string" && !id.trim()) {
+    if (name.endsWith("_id") && typeof id === "string" && (!id.trim() || /[\u0000-\u001f\ud800-\udfff\ufffe\uffff]/u.test(id))) {
       throw new RecoveryFailClosedError("Invalid ledger identifier");
     }
   }

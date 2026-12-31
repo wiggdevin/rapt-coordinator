@@ -1,3 +1,4 @@
+import { PlaintextTestCipher } from "./storage/plaintext.js";
 import { createStoresFromEnv } from "../src/config/index.js";
 import { releaseLease } from "../src/ledger/lease.js";
 import { fakeStores, runtime } from "./storage/fakes.js";
@@ -14,7 +15,7 @@ import {
   compareSemver,
 } from "../src/coordinator/vercel.js";
 import {
-  InMemoryObjectStore, PlaintextTestCipher, PreconditionFailedError,
+  InMemoryObjectStore, PreconditionFailedError,
   InMemoryWitnessStore,
   TwoPhaseLedger,
   sha256Hex,

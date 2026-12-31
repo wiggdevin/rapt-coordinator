@@ -1,8 +1,9 @@
+import { PlaintextTestCipher } from "./plaintext.js";
 import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
 import {
-  canonicalJson, decisionKey, PlaintextTestCipher, PreconditionFailedError, RecoveryFailClosedError,
+  canonicalJson, decisionKey, PreconditionFailedError, RecoveryFailClosedError,
   sha256Hex, StorageUnavailableError, TwoPhaseLedger, type CacheEvent,
 } from "../../src/ledger/wal.js";
 import { StorageAuthError } from "../../src/storage/index.js";

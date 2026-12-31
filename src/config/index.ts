@@ -12,11 +12,24 @@ export const requiredStorageVariables = [
 type RequiredVariable = typeof requiredStorageVariables[number];
 export type StorageEnvironment = Partial<Record<RequiredVariable | "RAPT_STORE_PREFIX" | "WAL_AES_GCM_KEY_ID" | "WAL_AES_GCM_HISTORICAL_KEYS_JSON", string>>;
 
-function redact(config: S3Options) {
-  return Object.defineProperties(config, {
-    toJSON: { value: () => "[redacted]" },
-    [inspect.custom]: { value: () => "[redacted]" },
-  });
+// Neither console inspection nor object/structured copies enumerate the
+// configuration. Access only the properties required by the S3 client.
+class StorageTarget implements S3Options {
+  readonly #options: S3Options;
+  constructor(options: S3Options) { this.#options = options; }
+  get endpoint() { return this.#options.endpoint; }
+  get bucket() { return this.#options.bucket; }
+  get region() { return this.#options.region; }
+  get prefix() { return this.#options.prefix; }
+  get accessKeyId() { return this.#options.accessKeyId; }
+  get secretAccessKey() { return this.#options.secretAccessKey; }
+  get maxKeys() { return this.#options.maxKeys; }
+  get maxPages() { return this.#options.maxPages; }
+  withLimits(maxKeys: number, maxPages?: number) {
+    return new StorageTarget({ ...this.#options, maxKeys, maxPages });
+  }
+  toJSON() { return "[redacted]"; }
+  [inspect.custom]() { return "[redacted]"; }
 }
 
 export function readStorageConfig(env: StorageEnvironment = process.env) {
@@ -50,7 +63,9 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
     throw new RecoveryFailClosedError("Invalid RAPT_STORE_PREFIX");
   }
   const endpoint = required("WITNESS_B_ENDPOINT");
-  if (!/^https:\/\/[a-z0-9.-]+\/?$/i.test(endpoint)) throw new RecoveryFailClosedError("Invalid WITNESS_B_ENDPOINT");
+  if (!/^https:\/\/[a-z0-9.-]+\/?$/i.test(endpoint) || /(?:^|[./])cloudflarestorage\.com\.*\/?$/i.test(endpoint)) {
+    throw new RecoveryFailClosedError("Invalid WITNESS_B_ENDPOINT");
+  }
   const r2: S3Options = {
     endpoint: `https://${account}.r2.cloudflarestorage.com`, region: "auto",
     bucket: required("R2_BUCKET_WAL"), prefix,
@@ -67,6 +82,9 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
     try {
       const historical = JSON.parse(env.WAL_AES_GCM_HISTORICAL_KEYS_JSON);
       if (!historical || typeof historical !== "object" || Array.isArray(historical)) throw new Error();
+      // This flat schema only permits labels and hexadecimal strings, so
+      // every colon separates a member. JSON.parse collapses duplicate keys.
+      if (env.WAL_AES_GCM_HISTORICAL_KEYS_JSON.split(":").length - 1 !== Object.keys(historical).length) throw new Error();
       for (const [kid, value] of Object.entries(historical)) {
         if (kid === active || !/^[a-z0-9_.-]+$/i.test(kid) ||
             typeof value !== "string" || !/^[0-9a-f]{64}$/i.test(value)) throw new Error();
@@ -76,7 +94,7 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
       throw new RecoveryFailClosedError("Invalid WAL_AES_GCM_HISTORICAL_KEYS_JSON");
     }
   }
-  return { r2: redact(r2), b2: redact(b2), cipher: new AesGcmPayloadCipher(keys, environment, active) };
+  return { r2: new StorageTarget(r2), b2: new StorageTarget(b2), cipher: new AesGcmPayloadCipher(keys, environment, active) };
 }
 
 export function createStoresFromEnv(env: StorageEnvironment = process.env, runtime?: StorageRuntime) {
