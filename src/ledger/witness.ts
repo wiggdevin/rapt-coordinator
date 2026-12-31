@@ -1,4 +1,4 @@
-import { StorageUnavailableError } from "./errors.js";
+import { LedgerIntegrityError, WitnessForkError, StorageUnavailableError } from "./errors.js";
 import { WitnessHeadSchema, type WitnessHead } from "../contract/jan-v1-contract.js";
 import {
   canonicalJson, PreconditionFailedError, RecoveryFailClosedError, sha256Hex, type WitnessStore,
@@ -13,26 +13,29 @@ export interface WitnessVersion {
 function parseHead(value: unknown): WitnessHead {
   const parsed = WitnessHeadSchema.safeParse(value);
   if (!parsed.success || !Number.isSafeInteger(parsed.data.seq) || !Number.isSafeInteger(parsed.data.epoch) || !/^[a-f0-9]{64}$/i.test(parsed.data.head_hash) || parsed.data.seq < 1) {
-    throw new RecoveryFailClosedError("Invalid Witness B record");
+    throw new LedgerIntegrityError("Invalid Witness B record");
   }
   return parsed.data;
 }
 
 function fork(): never {
-  throw new RecoveryFailClosedError("Witness B fork");
+  throw new WitnessForkError("Witness B fork");
 }
 
 /** Shared verification for append-only stores. Version order and wall time carry no authority. */
 export abstract class VersionedWitnessStore implements WitnessStore {
   private readonly proofs = new WeakSet<WitnessHead[]>();
-  protected abstract readVersions(onlySeq?: number): Promise<WitnessVersion[]>;
+  protected abstract readVersions(onlySeq?: number, first?: number, signal?: AbortSignal): Promise<WitnessVersion[]>;
   protected abstract append(seq: number, body: string): Promise<string>;
 
-  private async verify(written?: WitnessVersion): Promise<WitnessHead[]> {
-    const versions = await this.readVersions(written?.seq);
+  private async verify({ written, onlySeq = written?.seq, first = 1, signal }: {
+    written?: WitnessVersion; onlySeq?: number; first?: number; signal?: AbortSignal;
+  }): Promise<WitnessHead[]> {
+    const versions = await this.readVersions(onlySeq, first, signal);
     const records = new Map<number, { hash: string; body: string }>();
     let found = false;
     for (const { seq, id, body } of versions) {
+      if (onlySeq !== undefined && seq !== onlySeq) throw new LedgerIntegrityError("Invalid Witness B sequence");
       const hash = sha256Hex(body);
       if (written && written.seq === seq && written.id === id) {
         if (written.body !== body) fork();
@@ -45,41 +48,58 @@ export abstract class VersionedWitnessStore implements WitnessStore {
     if (written && !found) throw new RecoveryFailClosedError("Witness B write not visible");
     const history: WitnessHead[] = [];
     for (let i = 1; i <= records.size; i++) {
-      const seq = written?.seq ?? i;
+      const seq = onlySeq ?? (first + i - 1);
       const version = records.get(seq);
-      if (!version) throw new RecoveryFailClosedError("Witness B gap");
+      if (!version) throw new LedgerIntegrityError("Witness B gap");
       const { body } = version;
       let record: WitnessHead;
       try {
         record = parseHead(JSON.parse(body));
       } catch {
-        throw new RecoveryFailClosedError("Invalid Witness B record");
+        throw new LedgerIntegrityError("Invalid Witness B record");
       }
       if (seq !== record.seq || canonicalJson(record) !== body) {
-        throw new RecoveryFailClosedError("Invalid Witness B key or noncanonical record");
+        throw new LedgerIntegrityError("Invalid Witness B key or noncanonical record");
       }
       history.push(record);
     }
     return history;
   }
 
-  async getHistory() {
-    const history = await this.verify();
+  // A point read verifies all versions at one key. It cannot authorize
+  // appending a new head, so never register it as a verified range.
+  async getRecord(seq: number, signal?: AbortSignal): Promise<WitnessHead> {
+    if (!Number.isSafeInteger(seq) || seq < 1) throw new RecoveryFailClosedError("Invalid witness sequence");
+    const [record] = await this.verify({ onlySeq: seq, signal });
+    if (!record) throw new LedgerIntegrityError("Witness B gap");
+    return record;
+  }
+
+  async getHistory(signal?: AbortSignal) {
+    return this.verifiedRange(1, signal);
+  }
+
+  protected async verifiedRange(first: number, signal?: AbortSignal) {
+    if (!Number.isSafeInteger(first) || first < 1) throw new RecoveryFailClosedError("Invalid witness range");
+    const history = await this.verify({ first, signal });
+    if (first > 1 && !history.length) throw new RecoveryFailClosedError("Witness B anchor missing");
     history.forEach(Object.freeze);
     this.proofs.add(Object.freeze(history) as WitnessHead[]);
     return history;
   }
 
-  async getHead() {
-    return (await this.getHistory()).at(-1) ?? null;
+  async getHead(signal?: AbortSignal) {
+    return (await this.getHistory(signal)).at(-1) ?? null;
   }
 
   // A verified append extends this single-use prefix for the next adjacent
   // record. Every PUT still receives its own pinned version verification.
-  async commitBatch(records: WitnessHead[], verified: WitnessHead[], onWitnessed?: (head: WitnessHead) => void) {
+  async commitBatch(records: WitnessHead[], verified: WitnessHead[], onWitnessed?: (head: WitnessHead) => void,
+    beforeWrite?: () => Promise<void>) {
     let proof = verified;
     for (const record of records) {
-      if (record.seq !== (proof.at(-1)?.seq ?? 0) + 1) throw new RecoveryFailClosedError("Witness B gap");
+      if (record.seq !== (proof.at(-1)?.seq ?? 0) + 1) throw new LedgerIntegrityError("Witness B gap");
+      await beforeWrite?.();
       const head = await this.commitHead(record, proof);
       onWitnessed?.(head);
       proof = [Object.freeze(head)];
@@ -94,7 +114,7 @@ export abstract class VersionedWitnessStore implements WitnessStore {
     const head = proof && this.proofs.delete(proof) ? proof.at(-1) : await this.getHead();
     const current = head?.seq ?? 0;
     if (seq < current) throw new PreconditionFailedError("Witness B sequence regression");
-    if (seq > current + 1) throw new RecoveryFailClosedError("Witness B gap");
+    if (seq > current + 1) throw new LedgerIntegrityError("Witness B gap");
     if (head && seq === current) {
       if (canonicalJson(head) !== body) fork();
       return head;
@@ -109,7 +129,7 @@ export abstract class VersionedWitnessStore implements WitnessStore {
       if (canonicalJson(observed) !== body) fork();
       return observed;
     }
-    return (await this.verify({ seq, id, body }))[0]!;
+    return (await this.verify({ written: { seq, id, body } }))[0]!;
   }
 }
 
