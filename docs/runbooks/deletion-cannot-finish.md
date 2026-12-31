@@ -87,12 +87,18 @@ These are also requirements on that operation:
 - Before every run of `finalizeSweepAndIssueReceipt`, save a copy of any
   existing receipt, and pass for each of the three outside copies only what you
   have proved.
-- **Orphans:** call `deleteAllUnderPrefix` on `finalPrefixFor(orderId)` and
-  `stagingPrefixFor(orderId)`, find how the object got there, then confirm again.
-  Escalate at once if the receipt already says `FINAL`.
+- **Orphans:** if any revision of the receipt was `FINAL`, or you cannot
+  establish its history, freeze confirmation, escalate at once and follow
+  [a copy found after a `FINAL` receipt](copy-found-after-final.md). Otherwise
+  call `deleteAllUnderPrefix` on `finalPrefixFor(orderId)` and
+  `stagingPrefixFor(orderId)`, find how the object got there, then confirm
+  again.
 - **`missing_dispatcher`:** have a person open the ticket with the vendor, keep
   the ticket ID and leave `print_vendor` `outstanding`.
-- **`PROVISIONAL`:** chase each outstanding copy and get written proof.
+- **`PROVISIONAL`:** if any revision was `FINAL`, or you cannot establish the
+  history, do not confirm: follow
+  [a copy found after a `FINAL` receipt](copy-found-after-final.md) instead.
+  Otherwise chase each outstanding copy and get written proof.
   - Print vendor: `requestDeletion` only ever answers `outstanding`. Automatic
     expiry at the vendor is not proof.
   - Downloaded composite: delete within 7 days of shipment.

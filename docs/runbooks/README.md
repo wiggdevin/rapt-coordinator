@@ -156,6 +156,7 @@ resets them at the provider. Record that as not proven and escalate.
 | A bad release is live | [Emergency rollback](emergency-rollback.md) |
 | `Print provider ...` or another print error code, dead or stuck print jobs | [Print vendor outage](print-vendor-outage.md) |
 | An order stays `DELETING`, a receipt stays `PROVISIONAL` | [A deletion that cannot finish](deletion-cannot-finish.md) |
+| A copy of an order's media turns up after its `FINAL` receipt | [A copy found after a `FINAL` receipt](copy-found-after-final.md) |
 | Failing webhooks, a paid order not marked, a refunded or disputed card still playing | [Webhook backlog](webhook-backlog.md) |
 | A storage key is leaked, expiring or rejected | [Storage credential rotation](storage-credential-rotation.md) |
 | A red "Staging drills" run | [A failed staging drill](failed-staging-drill.md) |
