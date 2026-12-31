@@ -3,7 +3,7 @@
 For `WAL_AES_GCM_KEY_HEX`, the AES-256-GCM key that encrypts ledger payloads,
 its label `WAL_AES_GCM_KEY_ID` (`default` when unset), and the earlier keys in
 `WAL_AES_GCM_HISTORICAL_KEYS_JSON` (a secret JSON object of label to hex key).
-Checked against `main` at `ef5476e`.
+Checked against `main` at `2e1e823`.
 
 Live values and live operations stay inside a protected GitHub Actions
 environment (see [who runs live operations](README.md#who-runs-live-operations)).
@@ -21,21 +21,20 @@ vault value you have not compared with the one in use.
 
 - Each encrypted object stores the label of its key. A reader needs the right key
   under that exact label.
-- Payload objects and cache bundles are encrypted. Once #9 lands, checkpoint
-  segments are too. Log entries, decisions, locks and witness records are not.
+- Payload objects, cache bundles and checkpoint segments are encrypted. Log
+  entries, decisions, locks and witness records are not.
 - Nothing re-encrypts old objects. **Keep every old key for good.**
-- Start-up checks only the format. A process with a wrong key starts, and on
-  `main` it can publish. It can usually record withdrawals and deletions too, so
-  a successful one shows nothing about the key. While a proposal in the log is
-  still unwitnessed, the same call fails with `Payload authentication failed` on
-  `main`, and returns `witnessed: false` once #9 lands: send it again with the
-  same `op_id` once the key is right.
-- **Once #9 lands,** a process on a signed ledger that cannot open a record it has
-  to read fails its reads and publications with `Payload authentication failed`,
-  and refuses publications until it is restarted. It does not open closed records
-  behind the last checkpoint, so a missing old key can go unseen until `audit()`.
-- A process that holds a new key the others lack can still publish records they
-  cannot read.
+- Start-up checks only the format. A process with a wrong key starts, and can
+  usually still record withdrawals and deletions, so a successful one shows
+  nothing about the key. While a proposal in the log is still unwitnessed, the
+  same call returns `witnessed: false`: send it again with the same `op_id` once
+  the key is right.
+- On a signed ledger, a process that cannot open a record it has to read fails
+  its reads and publications with `Payload authentication failed`, and refuses
+  publications until it is restarted. It does not open closed records behind the
+  last checkpoint, so a missing old key can go unseen until `audit()`.
+- A process that holds a key the others lack can still publish records they
+  cannot read, under a new label or on a ledger with nothing encrypted yet.
 - **The second copy of this key lives in the owner's vault,** with its label. A
   key that exists only in GitHub is a setup fault: tell the owner before real
   data depends on it. Keep every old key there too. A workflow must never print
@@ -152,9 +151,9 @@ the environment:
   CLI (once #11 lands) cannot: in `staging` and `production` it refuses `--replay`
   and takes no payload key, so its `ok` says nothing about this key. A CLI run
   does not clear anyone to reconcile or write.
-- **Once #9 lands,** a ledger with signed checkpoints skips closed records behind
-  the checkpoint. Only `audit()` proves that all of them still decrypt. No
-  workflow or command runs it yet.
+- A ledger with signed checkpoints skips closed records behind the checkpoint.
+  Only `audit()` proves that all of them still decrypt. No workflow or command
+  runs it yet.
 - The head still matches your
   [record of the witness head](README.md#inspecting-the-ledger).
 

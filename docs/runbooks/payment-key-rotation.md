@@ -1,6 +1,6 @@
 # Payment provider key and webhook secret rotation
 
-For Stripe. **Applies once `rapt-private` #6 lands** (checked at its `f0f8681`).
+For Stripe. **Applies once `rapt-private` #6 lands** (checked at its `a79dcc5`).
 No Stripe API adapter or webhook host exists yet, so neither secret has a setting
 name: the host will pass them in. On `main` there is only a signature check that
 takes one secret, and nothing calls it.

@@ -1,7 +1,6 @@
 # Checkpoint signing key rotation and recovery
 
-**Everything on this page applies once #9 lands.** Checked at #9 `9df9aad`.
-`main` signs nothing.
+Checked against `main` at `2e1e823`.
 
 | Setting | What it is |
 | --- | --- |
@@ -45,7 +44,7 @@ write a script to do them.
   `witnessed: false`.
 - **`staging` and `production` must sign.** Without the ledger ID and public key a
   process there does not start (`Missing WAL_CHECKPOINT_...`). Only `local` runs
-  unsigned. So turn #9 on for the first time only on a ledger with no checkpoint
+  unsigned. So turn signing on for the first time only on a ledger with no checkpoint
   of any kind. If the ledger already holds an unsigned one, do not: escalate.
 - Code from before #9 ignores these settings and runs **unsigned**. It cannot
   read a signed ledger (`Invalid baseline checkpoint`), but it can still write to

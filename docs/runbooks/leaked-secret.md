@@ -54,7 +54,7 @@ misses formats, each looks in only some places, and a green scan proves nothing.
 
 ## By name
 
-"Once #9 lands" and similar mean the secret exists only after that pull request.
+"Once #11 lands" and similar mean the secret exists only after that pull request.
 
 | Secret | Do first | Then |
 | --- | --- | --- |
@@ -62,7 +62,7 @@ misses formats, each looks in only some places, and a green scan proves nothing.
 | `WITNESS_B_ACCESS_KEY_ID` + `WITNESS_B_SECRET_ACCESS_KEY` | Delete the key in Backblaze | [Storage credential rotation](storage-credential-rotation.md) |
 | `RAPT_OPS_R2_...`, `RAPT_OPS_WITNESS_B_...` (once #11 lands) | Delete the key in Cloudflare or Backblaze | Escalate for a new read-only key |
 | `WAL_AES_GCM_KEY_HEX`, `WAL_AES_GCM_HISTORICAL_KEYS_JSON` | Cannot be revoked: restrict who can read the storage | [Payload key](payload-key-rotation.md) |
-| `WAL_CHECKPOINT_PRIVATE_KEY_PEM` (once #9 lands) | Cannot be revoked: stop the issuer | [Checkpoint key](checkpoint-key-rotation.md). Make a new pair only if no checkpoint was ever issued or tried |
+| `WAL_CHECKPOINT_PRIVATE_KEY_PEM` | Cannot be revoked: stop the issuer | [Checkpoint key](checkpoint-key-rotation.md). Make a new pair only if no checkpoint was ever issued or tried |
 | Edge publisher and media R2 token (`rapt-private` #5) | Revoke the token in Cloudflare | [Edge keys](edge-manifest-key-rotation.md#the-r2-token-for-the-edge-and-media-buckets) |
 | `EDGE_MANIFEST_ES256_PRIVATE_KEY`, `EDGE_MANIFEST_SIGNING_KEY` (`rapt-private` #5) | Cannot be revoked: needs player or publisher releases | [Edge keys](edge-manifest-key-rotation.md) |
 | Signed media link | Nothing to revoke: it dies within 5 minutes | If links keep leaking, stop what logs them. Ask the owner before revoking the edge R2 token: it takes every card down |
