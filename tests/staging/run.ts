@@ -8,6 +8,7 @@ import { failedResponse, resetResponse } from "./stores.js";
 import { cleanup, guard, removed, requests, started } from "./stores.js";
 import { databaseDrills, guardPostgres, scan } from "./postgres.js";
 import { isolation, isolationName, isolationConfigured } from "./isolation.js";
+import { edgeChildDiagnostic } from "./private.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
@@ -16,7 +17,8 @@ let stage = "preflight";
 function report(error: unknown) {
   const classes = [AssertionError, StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError];
   const kind = classes.find(type => error instanceof type)?.name ?? "Error";
-  const line = "Provider drill failed: " + stage + " " + kind + failedResponse + "\n";
+  const detail = edgeChildDiagnostic(error) ?? kind + failedResponse;
+  const line = "Provider drill failed: " + stage + " " + detail + "\n";
   // The writer's stderr is discarded. Only this fixed diagnostic reaches the parent.
   writeSync(process.argv[2] === "writer" ? 3 : 2, line);
   process.exitCode = 1;
