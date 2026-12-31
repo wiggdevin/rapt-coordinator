@@ -65,6 +65,21 @@ export function atSeq(prefix: Prefix, seq: number) {
   return prefix.entries[seq - (prefix.boundary?.seq ?? 0) - 1];
 }
 
+// Bound the whole inventory, including pagination, sleeps and custom stores
+// which do not implement cancellation. The S3 adapter also aborts in-flight I/O.
+async function observe<T>(signal: AbortSignal | undefined, read: () => Promise<T>): Promise<T> {
+  if (!signal) return read();
+  const expired = new StorageUnavailableError("Witness preflight deadline");
+  if (signal.aborted) throw expired;
+  let abort!: () => void;
+  const timeout = new Promise<never>((_, reject) => {
+    abort = () => reject(expired);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try { return await Promise.race([read(), timeout]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
+
 /** Snapshot B before A. A may legally advance between the two observations. */
 export class LogReader {
   readonly cache: LedgerCache;
@@ -96,10 +111,10 @@ export class LogReader {
   }
 
   // Inclusive overlap proves that neither store lost the verified boundary.
-  async suffix(boundary: LogAEntry): Promise<Prefix> {
+  async suffix(boundary: LogAEntry, signal?: AbortSignal): Promise<Prefix> {
     if (!this.witness.getHistoryFrom || !this.log.listObjects) throw new RecoveryFailClosedError("Range reads unavailable");
     const previous = this.knownHead;
-    const history = await this.witness.getHistoryFrom(boundary.seq);
+    const history = await observe(signal, () => this.witness.getHistoryFrom!(boundary.seq, signal));
     this.checkProgress(previous, history);
     if (!history.length) throw new RecoveryFailClosedError("Witness B checkpoint missing");
     checkWitness(boundary, history[0]!);
@@ -118,7 +133,7 @@ export class LogReader {
     return { boundary, entries: records.slice(1), history };
   }
 
-  async read(incremental = false, restricting = false, verifyFrom = Infinity): Promise<Prefix> {
+  async read(incremental = false, restricting = false, verifyFrom = Infinity, signal?: AbortSignal): Promise<Prefix> {
     // Legacy head-only witnesses authenticate the full previous-hash chain.
     const previous = this.knownHead;
     let unavailable = false;
@@ -126,10 +141,10 @@ export class LogReader {
     let head: WitnessHead | null | undefined;
     try {
       const first = Math.min(this.knownHead?.seq ?? 1, this.prefix.length, verifyFrom);
-      history = incremental && first > 1 && this.witness.getHistoryFrom
-        ? await this.witness.getHistoryFrom(first)
-        : this.witness.getHistory ? await this.witness.getHistory() : [];
-      head = this.witness.getHistory ? history.at(-1) : await this.witness.getHead();
+      history = await observe(signal, async () => incremental && first > 1 && this.witness.getHistoryFrom
+        ? this.witness.getHistoryFrom(first, signal)
+        : this.witness.getHistory ? this.witness.getHistory(signal) : []);
+      head = this.witness.getHistory ? history.at(-1) : await observe(signal, () => this.witness.getHead(signal));
     } catch (error) {
       if (!restricting || !(error instanceof StorageUnavailableError)) {
         if (error instanceof RecoveryFailClosedError) throw error;

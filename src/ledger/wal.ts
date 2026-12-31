@@ -49,12 +49,12 @@ export interface ConditionalObjectStore {
 }
 
 export interface WitnessStore {
-  getHistoryFrom?(first: number): Promise<WitnessHead[]>;
-  getHistory?(): Promise<WitnessHead[]>;
+  getHistoryFrom?(first: number, signal?: AbortSignal): Promise<WitnessHead[]>;
+  getHistory?(signal?: AbortSignal): Promise<WitnessHead[]>;
   exportVersions?(): Array<[string, string]>;
   resetVersions?(): void;
   primeVersions?(versions: Array<[string, string]>): void;
-  getHead(): Promise<WitnessHead | null>;
+  getHead(signal?: AbortSignal): Promise<WitnessHead | null>;
   commitHead(head: WitnessHead, verified?: WitnessHead[]): Promise<WitnessHead>;
   commitBatch?(records: WitnessHead[], verified: WitnessHead[], onWitnessed?: (head: WitnessHead) => void): Promise<void>;
 }
@@ -204,9 +204,14 @@ export class TwoPhaseLedger {
       onCacheEvent?: (event: CacheEvent) => void;
       primaryHook?: PrimaryDurableHook;
       maxAppendRetries?: number;
+      restrictionPreflightMs?: number;
     },
   ) {
     if (!options?.cipher) throw new RecoveryFailClosedError("Payload cipher required");
+    const deadline = options.restrictionPreflightMs ?? 1000;
+    if (!Number.isSafeInteger(deadline) || deadline <= 0 || deadline > 1000) {
+      throw new RecoveryFailClosedError("Invalid restriction preflight deadline");
+    }
     if (options.checkpoints) {
       if (!logA.listObjects || !witnessB.getHistoryFrom) throw new RecoveryFailClosedError("Checkpoint range support required");
       this.checkpoints = new Checkpoints(logA, options.cipher, options.checkpoints);
@@ -218,17 +223,18 @@ export class TwoPhaseLedger {
     return this.options.now?.() ?? new Date();
   }
 
-  private async preflight(opId: string, restricting = false, ref = Infinity) {
+  private async preflight(opId: string, signal?: AbortSignal, ref = Infinity) {
+    if (this.auditRequired && signal) throw new RecoveryFailClosedError("Full audit required");
     if (this.auditRequired) await this.audit();
     const base = this.active;
     if (!base || base.operations.has(opId) || ref <= base.boundary.seq) {
-      return this.reader.read(true, restricting, ref);
+      return this.reader.read(true, !!signal, ref, signal);
     }
     try {
-      return await this.reader.suffix(base.boundary);
+      return await this.reader.suffix(base.boundary, signal);
     } catch (error) {
-      if (!restricting || !(error instanceof StorageUnavailableError)) throw error;
-      return this.reader.read(false, true);
+      if (!signal || !(error instanceof StorageUnavailableError)) throw error;
+      return this.reader.read(false, true, Infinity, AbortSignal.abort());
     }
   }
 
@@ -256,8 +262,11 @@ export class TwoPhaseLedger {
     proposalBytes?: string,
   ) {
     const limit = this.options.maxAppendRetries ?? 32;
+    // One preflight budget per restriction, even across sequence races.
+    let signal = partial.kind === "RESTRICT" ? AbortSignal.timeout(this.options.restrictionPreflightMs ?? 1000) : undefined;
     for (let attempt = 0; attempt < limit; attempt++) {
-      const prefix = attempt === 0 && initial ? initial : await this.preflight(partial.op_id, partial.kind === "RESTRICT", partial.ref_seq);
+      const prefix = attempt === 0 && initial ? initial : await this.preflight(partial.op_id, signal, partial.ref_seq);
+      if (prefix.unavailable) signal = AbortSignal.abort();
       const { entries } = prefix;
       if (partial.kind === "PROPOSE" && entries.some((e) => e.op_id === partial.op_id && e.kind === "ABORT")) {
         throw new PreconditionFailedError("Operation already aborted");
@@ -504,7 +513,7 @@ export class TwoPhaseLedger {
 
   async commitGrant(params: { epoch: number; op_id: string; ref_seq: number }) {
     checkIds(params);
-    const prefix = await this.preflight(params.op_id, false, params.ref_seq);
+    const prefix = await this.preflight(params.op_id, undefined, params.ref_seq);
     const prop = atSeq(prefix, params.ref_seq);
     const stale = params.epoch < (prefix.entries.at(-1)?.epoch ?? 0);
     if (prop?.kind !== "PROPOSE" || prop.op_id !== params.op_id ||
@@ -711,8 +720,10 @@ export class TwoPhaseLedger {
       // later signed boundary until a complete audit succeeds again.
       this.active = undefined;
       this.audited = undefined;
-      this.auditRequired = true;
-      const result = await this.replay();
+      const result = await this.replay().catch(error => {
+        if (!(error instanceof StorageUnavailableError)) this.auditRequired = true;
+        throw error;
+      });
       this.auditRequired = false;
       const boundary = result.entries.at(-1);
       if (boundary && boundary.seq === result.state.witnessedSeq && !result.state.orphanedDecisions.size) {

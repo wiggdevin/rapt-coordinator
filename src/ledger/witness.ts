@@ -25,11 +25,11 @@ function fork(): never {
 /** Shared verification for append-only stores. Version order and wall time carry no authority. */
 export abstract class VersionedWitnessStore implements WitnessStore {
   private readonly proofs = new WeakSet<WitnessHead[]>();
-  protected abstract readVersions(onlySeq?: number, first?: number): Promise<WitnessVersion[]>;
+  protected abstract readVersions(onlySeq?: number, first?: number, signal?: AbortSignal): Promise<WitnessVersion[]>;
   protected abstract append(seq: number, body: string): Promise<string>;
 
-  private async verify(written?: WitnessVersion, first = 1): Promise<WitnessHead[]> {
-    const versions = await this.readVersions(written?.seq, first);
+  private async verify(written?: WitnessVersion, first = 1, signal?: AbortSignal): Promise<WitnessHead[]> {
+    const versions = await this.readVersions(written?.seq, first, signal);
     const records = new Map<number, { hash: string; body: string }>();
     let found = false;
     for (const { seq, id, body } of versions) {
@@ -63,21 +63,21 @@ export abstract class VersionedWitnessStore implements WitnessStore {
     return history;
   }
 
-  async getHistory() {
-    return this.verifiedRange(1);
+  async getHistory(signal?: AbortSignal) {
+    return this.verifiedRange(1, signal);
   }
 
-  protected async verifiedRange(first: number) {
+  protected async verifiedRange(first: number, signal?: AbortSignal) {
     if (!Number.isSafeInteger(first) || first < 1) throw new RecoveryFailClosedError("Invalid witness range");
-    const history = await this.verify(undefined, first);
+    const history = await this.verify(undefined, first, signal);
     if (first > 1 && !history.length) throw new RecoveryFailClosedError("Witness B anchor missing");
     history.forEach(Object.freeze);
     this.proofs.add(Object.freeze(history) as WitnessHead[]);
     return history;
   }
 
-  async getHead() {
-    return (await this.getHistory()).at(-1) ?? null;
+  async getHead(signal?: AbortSignal) {
+    return (await this.getHistory(signal)).at(-1) ?? null;
   }
 
   // A verified append extends this single-use prefix for the next adjacent

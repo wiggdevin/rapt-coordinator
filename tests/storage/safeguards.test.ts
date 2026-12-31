@@ -95,3 +95,37 @@ it("waits a second after a 429 and retries release before the next reconciliatio
   expect(writes).toBe(5);
   expect(waits).toEqual([1000]);
 });
+
+it("bounds a silent witness across three sequence collisions and cancels its in-flight request", async () => {
+  const fake = new FakeS3();
+  let witnessCalls = 0;
+  let puts = 0;
+  let aborted = false;
+  const { logA, witnessB, cipher } = createStoresFromEnv(testEnv(), { ...runtime, fetch: async req => {
+    if (new URL(req.url).hostname === "witness.invalid") {
+      witnessCalls++;
+      return new Promise<Response>((_, reject) => req.signal.addEventListener("abort", () => {
+        aborted = true;
+        reject(new Error());
+      }));
+    }
+    if (req.method === "PUT" && ++puts <= 3) return new Response(null, { status: 412 });
+    return fake.fetch(req);
+  } });
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, restrictionPreflightMs: 50 });
+  const started = performance.now();
+  expect((await ledger.recordRestriction(withdraw)).witnessed).toBe(false);
+  expect(performance.now() - started).toBeLessThan(1000);
+  expect(puts).toBe(4);
+  expect(witnessCalls).toBe(1);
+  expect(aborted).toBe(true);
+  expect(await logA.list("log/")).toHaveLength(1);
+}, 2000);
+
+it("times out an uncooperative witness even if it ignores cancellation", async () => {
+  const { logA, witnessB, cipher } = fakeStores();
+  witnessB.getHistory = () => new Promise(() => {});
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, restrictionPreflightMs: 25 });
+  expect((await ledger.recordRestriction(withdraw)).witnessed).toBe(false);
+  expect(await logA.list("log/")).toHaveLength(1);
+}, 1000);

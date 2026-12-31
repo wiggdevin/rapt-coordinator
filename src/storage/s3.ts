@@ -44,7 +44,7 @@ export function validatePath(path: string) {
 }
 
 type Query = Record<string, string>;
-type Options = { query?: Query; body?: string; headers?: Record<string, string>; allowMissing?: boolean };
+type Options = { signal?: AbortSignal; query?: Query; body?: string; headers?: Record<string, string>; allowMissing?: boolean };
 
 export class S3Client {
   readonly #client: AwsClient;
@@ -88,9 +88,11 @@ export class S3Client {
     const attempts = method === "GET" || (method === "PUT" && !conditional) ? 3 : 1;
     let retryAfter = 0;
     for (let attempt = 0; attempt < attempts; attempt++) {
+      if (options.signal?.aborted) throw new StorageUnavailableError("S3 request cancelled");
       if (attempt) {
         await this.backoff(attempt, retryAfter);
         retryAfter = 0;
+        if (options.signal?.aborted) throw new StorageUnavailableError("S3 request cancelled");
       }
       let request: Request;
       try {
@@ -98,13 +100,16 @@ export class S3Client {
         const url = new URL(this.#base + path);
         for (const [k, v] of Object.entries(options.query ?? {})) url.searchParams.set(k, v);
         const datetime = (this.runtime.now?.() ?? new Date()).toISOString().replace(/[:-]|\.\d{3}/g, "");
+        const timeout = AbortSignal.timeout(this.runtime.timeoutMs ?? 15_000);
         request = await this.#client.sign(url, {
-          method, body: options.body, aws: { datetime }, redirect: conditional ? "error" : "manual", signal: AbortSignal.timeout(this.runtime.timeoutMs ?? 15_000),
+          method, body: options.body, aws: { datetime }, redirect: conditional ? "error" : "manual",
+          signal: options.signal ? AbortSignal.any([timeout, options.signal]) : timeout,
           headers: { ...options.headers, ...(method === "GET" && { "accept-encoding": "identity" }), "x-amz-content-sha256": sha256Hex(options.body ?? "") },
         });
       } catch {
         throw new RecoveryFailClosedError("S3 request signing failed");
       }
+      if (options.signal?.aborted) throw new StorageUnavailableError("S3 request cancelled");
       let response: Response;
       let bytes: Uint8Array;
       try {
@@ -145,7 +150,7 @@ export class S3Client {
     throw new StorageUnavailableError("S3 unavailable", retryAfter);
   }
 
-  async list(prefix: string, versions: boolean, startAfter?: string): Promise<ListedObject[]> {
+  async list(prefix: string, versions: boolean, startAfter?: string, signal?: AbortSignal): Promise<ListedObject[]> {
     const fullPrefix = this.#prefix + prefix;
     const query: Query = versions ? { versions: "", prefix: fullPrefix } : { "list-type": "2", prefix: fullPrefix };
     query["max-keys"] = String(this.#maxKeys);
@@ -154,7 +159,7 @@ export class S3Client {
     const result: ListedObject[] = [];
     for (;;) {
       if (seen.size >= this.#maxPages) throw new StorageResponseError("S3 listing page limit exceeded");
-      const { body } = await this.request("GET", null, { query });
+      const { body } = await this.request("GET", null, { query, signal });
       const { items, next } = parsePage(body, versions);
       for (const item of items) {
         if (!item.key.startsWith(fullPrefix)) throw new RecoveryFailClosedError("S3 listing outside prefix");

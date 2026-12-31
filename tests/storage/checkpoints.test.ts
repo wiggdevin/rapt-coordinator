@@ -247,3 +247,13 @@ it("advances the warm overlap after signed recovery without losing operation ide
   expect((await warm.proposeGrant({ ...grant, op_id: "grant-0" })).entry.seq).toBe(4);
   expect(await warm.reconstruct()).toEqual(await warm.audit());
 });
+
+it("preserves the restriction path during an outage after a failed cold read", async () => {
+  const { ledger, fake } = setup();
+  fake.unavailable = true;
+  await expect(ledger.reconstruct()).rejects.toThrow();
+  expect((await ledger.recordRestriction(restrict)).witnessed).toBe(false);
+  fake.unavailable = false;
+  await ledger.reconcilePendingDecisions(1);
+  expect((await ledger.audit()).withdrawnCopies.has("c")).toBe(true);
+});

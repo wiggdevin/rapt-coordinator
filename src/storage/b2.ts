@@ -26,14 +26,14 @@ export class B2WitnessStore extends VersionedWitnessStore {
     }
   }
 
-  async getHistoryFrom(first: number) {
-    return this.verifiedRange(first);
+  async getHistoryFrom(first: number, signal?: AbortSignal) {
+    return this.verifiedRange(first, signal);
   }
 
-  protected async readVersions(onlySeq?: number, first = 1): Promise<WitnessVersion[]> {
+  protected async readVersions(onlySeq?: number, first = 1, signal?: AbortSignal): Promise<WitnessVersion[]> {
     const prefix = onlySeq ? witnessKey(onlySeq) : "witness/";
     const marker = first > 1 ? witnessKey(first - 1) : undefined;
-    let items = await this.client.list(prefix, true, marker);
+    let items = await this.client.list(prefix, true, marker, signal);
     for (let pass = 0; pass < 8; pass++) {
       let fetched = false;
       const versions = await mapReads(items, async ({ key, versionId, deleted }) => {
@@ -46,7 +46,7 @@ export class B2WitnessStore extends VersionedWitnessStore {
         let body = this.#cache.get(token);
         if (body === undefined) {
           fetched = true;
-          const res = await this.client.request("GET", key, { query: { versionId } });
+          const res = await this.client.request("GET", key, { query: { versionId }, signal });
           if (res.headers.get("x-amz-version-id") !== versionId || res.headers.has("x-amz-delete-marker")) {
             throw new RecoveryFailClosedError("Missing or hidden Witness B version");
           }
@@ -56,7 +56,7 @@ export class B2WitnessStore extends VersionedWitnessStore {
         return { seq, id: versionId, body };
       });
       if (!fetched) return versions;
-      const confirmed = await this.client.list(prefix, true, marker);
+      const confirmed = await this.client.list(prefix, true, marker, signal);
       const ids = (list: typeof items) => list.map((v) => JSON.stringify([v.key, v.versionId, v.deleted])).sort();
       const before = ids(items);
       const after = ids(confirmed);
