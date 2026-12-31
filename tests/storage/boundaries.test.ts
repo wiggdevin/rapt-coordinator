@@ -175,3 +175,28 @@ it("keeps the live suite staging-only even with complete production settings", a
     expect(() => readStorageConfig(env)).toThrow(/mismatch/);
   }
 });
+
+it("does not infer supersession from a higher marker without a holder", async () => {
+  const fake = new FakeS3();
+  const store = new R2ObjectStore(cfg().r2, { ...runtime, fetch: async req => {
+    if (req.method === "PUT") {
+      fake.r2.set("lock", { body: JSON.stringify({ generation: 2, nonce: "n", state: "released" }), etag: '"later"' });
+      return new Response(null, { status: 503 });
+    }
+    return fake.fetch(req);
+  } });
+  await expect(releaseLease(store, "lock", 1, '"old"')).rejects.toMatchObject({ name: "StorageUnavailableError" });
+});
+
+it.each(["success", "lost"])("rejects conflicting witness bytes after a %s receipt", async mode => {
+  const fake = new FakeS3();
+  const store = new B2WitnessStore(cfg().b2, { ...runtime, fetch: async req => {
+    const response = await fake.fetch(req);
+    if (req.method === "PUT") {
+      fake.versions[0]!.body = canonicalJson({ ...record, epoch: 2 });
+      if (mode === "lost") return new Response(null, { status: 503 });
+    }
+    return response;
+  } });
+  await expect(store.commitHead(record)).rejects.toThrow(/fork/);
+});

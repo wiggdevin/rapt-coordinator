@@ -225,3 +225,15 @@ it("requires a cipher environment and rejects malformed envelope encodings", () 
     expect(() => aes.decrypt(JSON.stringify({ ...envelope, [name]: envelope[name] + "!" }), grant)).toThrow(PayloadDecryptionError);
   }
 });
+
+it.each([" ", "missing"])("rejects unusable active key labels (%#)", active => {
+  const keys = new Map([[active === " " ? active : "old", randomBytes(32)]]);
+  expect(() => new AesGcmPayloadCipher(keys, "staging", active)).toThrow(RecoveryFailClosedError);
+});
+
+it("permits takeover at the exact reconciliation expiry", async () => {
+  const { log } = shared();
+  await acquireReconcileLock(log, () => new Date(0));
+  await acquireReconcileLock(log, () => new Date(300000));
+  expect(JSON.parse((await log.get("locks/wal-reconcile.json"))!.body).generation).toBe(2);
+});

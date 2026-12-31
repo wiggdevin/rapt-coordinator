@@ -151,7 +151,7 @@ it("rejects a baseline covering an unwitnessed sequence", async () => {
     .rejects.toBeInstanceOf(RecoveryFailClosedError);
 });
 
-it.each([9999, undefined])("rejects a stored baseline that could skip withdrawals (%#)", async checkpoint_seq => {
+it.each([9999, undefined, 2])("rejects a stored baseline that could skip withdrawals (%#)", async checkpoint_seq => {
   const { logA, witnessB } = fixture();
   const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
   await ledger.recordRestriction(withdraw);
@@ -226,7 +226,7 @@ it("refuses a proposal after sequenced ABORT", async () => {
   await expect(ledger.proposeGrant(pointer)).rejects.toBeInstanceOf(PreconditionFailedError);
 });
 
-it("reports an oversized cache, ignores a broken alert and never sends the bundle", async () => {
+it.each(["sync", "async"])("reports an oversized cache and ignores a broken %s alert", async mode => {
   const { logA, witnessB, cipher, fake } = fixture();
   const size = 16 * 1024 * 1024 + 1;
   const events: CacheEvent[] = [];
@@ -234,9 +234,11 @@ it("reports an oversized cache, ignores a broken alert and never sends the bundl
   cipher.encrypt = (text, context) => context.op_type === "CACHE" ? "x".repeat(size) : encrypt(text, context);
   const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, onCacheEvent(event) {
     events.push(event);
+    if (mode === "async") return Promise.reject(new Error("alert"));
     throw new Error();
   } });
   expect((await ledger.writeBaselineCheckpoint(1, "base")).seq).toBe(2);
+  await new Promise(resolve => setImmediate(resolve));
   expect(events).toEqual([{ kind: "oversize", size, sequence: 2 }]);
   expect(fake.requests.some(r => r.key.startsWith("checkpoints/"))).toBe(false);
 });
@@ -365,4 +367,159 @@ it.each(["log/", "payloads/", "decisions/", "versions"])("discards wrong cached 
   object.body = cipher.encrypt(JSON.stringify(bundle), context);
   expect((await open().reconstruct()).editions.has("ed")).toBe(true);
   expect(events).toEqual([{ kind: "read", sequence: 4, size: Buffer.byteLength(object.body) }]);
+});
+
+it("requires exactly one ABORT reference", async () => {
+  const { ledger, logA } = fixture();
+  await logA.putIfAbsent(decisionKey("op"), JSON.stringify({ op_id: "op", decision: "ABORT", ref_seq: 1,
+    ref_intent_id: "i", decided_at: runtime.now().toISOString() }));
+  await expect(ledger.getDecision("op")).rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+it("rejects duplicate restrictions from an earlier epoch", async () => {
+  const { ledger } = fixture();
+  await ledger.recordRestriction({ ...withdraw, epoch: 2 });
+  await expect(ledger.recordRestriction(withdraw)).rejects.toBeInstanceOf(PreconditionFailedError);
+});
+
+it("rejects a COMMIT retry after the mutex was reformatted", async () => {
+  const { ledger, fake } = fixture();
+  await ledger.proposeGrant(pointer);
+  await ledger.commitGrant(commit);
+  fake.r2.get(decisionKey("publish"))!.body += " ";
+  await expect(ledger.commitGrant(commit)).rejects.toBeInstanceOf(PreconditionFailedError);
+});
+
+it.each(["proposal", "decision"])("checks missing predecessor %s before witness catch-up", async kind => {
+  const { ledger, fake, remove } = fixture();
+  if (kind === "proposal") {
+    fake.failWrites = true;
+    await expect(ledger.proposeGrant(pointer)).rejects.toBeInstanceOf(StorageUnavailableError);
+    remove(JSON.parse(fake.r2.get(entryKey(1))!.body).payload_blob_key);
+  } else {
+    await ledger.proposeGrant(pointer);
+    fake.failWrites = true;
+    await ledger.commitGrant(commit);
+    remove(decisionKey(commit.op_id));
+  }
+  fake.failWrites = false;
+  fake.requests.length = 0;
+  await expect(ledger.recordRestriction(withdraw)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(fake.requests.some(r => r.witness && r.method === "PUT")).toBe(false);
+});
+
+it("rejects a COMMIT referencing a matching digest for an ABORT", async () => {
+  const { ledger, logA, witnessB } = fixture();
+  const { entry } = await ledger.proposeGrant(pointer);
+  const { hash } = await ledger.writeAtomicDecision({ op_id: "publish", decision: "ABORT", ref_seq: 1 });
+  const fields = { ...commit, seq: 2, prev_hash: entry.entry_hash, kind: "COMMIT" as const,
+    decision_hash: hash, ts: runtime.now().toISOString() };
+  const next = { ...fields, entry_hash: sha256Hex(canonicalJson(fields)) };
+  await logA.putIfAbsent(entryKey(2), canonicalJson(next));
+  await witnessB.commitHead(toWitness(next));
+  await expect(ledger.reconstruct()).rejects.toThrow(/mutex mismatch/);
+});
+
+it("verifies the digest of a syntactically valid replacement payload", async () => {
+  const { logA, witnessB } = fixture();
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
+  const { entry } = await ledger.proposeGrant(pointer);
+  const key = entry.payload_blob_key!;
+  await logA.putIfMatch(key, "{}", (await logA.get(key))!.etag);
+  await expect(ledger.reconstruct()).rejects.toThrow(/Corrupt payload blob digest/);
+});
+
+it("resumes a sequenced COMMIT after an epoch advance", async () => {
+  const { ledger } = fixture();
+  await ledger.proposeGrant(pointer);
+  await ledger.commitGrant(commit);
+  await ledger.recordRestriction({ op_id: "inc", epoch: 2, op_type: "EPOCH_INCREMENT", payload: { new_epoch: 2 } });
+  expect((await ledger.commitGrant(commit)).entry.seq).toBe(2);
+});
+
+it("resumes an intent ABORT after a delayed PROPOSE", async () => {
+  const { ledger } = fixture();
+  const intent = { op_id: "publish", ref_intent_id: "i" };
+  await ledger.writeAtomicDecision({ ...intent, decision: "ABORT" });
+  await ledger.proposeGrant(pointer);
+  expect((await ledger.abortGrant({ ...intent, epoch: 1 })).entry).toMatchObject({ kind: "ABORT", seq: 2 });
+});
+
+it.each([{ epoch: 2 }, { updated_at: "2000-01-01T00:00:00.000Z" }])("compares witnessed metadata (%#)", async change => {
+  const { ledger, open, fake } = fixture();
+  await ledger.recordRestriction(withdraw);
+  const version = fake.versions[0]!;
+  version.body = canonicalJson({ ...JSON.parse(version.body), ...change });
+  await expect(open().reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+it("verifies the entry digest on unwitnessed restrictions", async () => {
+  const { ledger, open, fake } = fixture();
+  fake.failWrites = true;
+  await ledger.recordRestriction(withdraw);
+  const object = fake.r2.get(entryKey(1))!;
+  object.body = canonicalJson({ ...JSON.parse(object.body), payload: { edition_id: "different" } });
+  await expect(open().reconstruct()).rejects.toThrow(/Corrupt entry_hash/);
+});
+
+it("refuses to replace the vanished unwitnessed warm tail", async () => {
+  const { ledger, fake, remove } = fixture();
+  fake.failWrites = true;
+  await ledger.recordRestriction(withdraw);
+  remove(entryKey(1));
+  fake.failWrites = false;
+  await expect(ledger.recordRestriction({ ...withdraw, op_id: "new" })).rejects.toThrow(/Log A tail truncated/);
+});
+
+it("rejects epoch regression even in a witnessed chain", async () => {
+  const { ledger, logA, witnessB } = fixture();
+  const { entry } = await ledger.recordRestriction({ ...withdraw, epoch: 2 });
+  const fields = { ...withdraw, op_id: "second", seq: 2, prev_hash: entry.entry_hash,
+    kind: "RESTRICT" as const, ts: runtime.now().toISOString() };
+  const next = { ...fields, entry_hash: sha256Hex(canonicalJson(fields)) };
+  await logA.putIfAbsent(entryKey(2), canonicalJson(next));
+  await witnessB.commitHead(toWitness(next));
+  await expect(ledger.reconstruct()).rejects.toThrow(/Epoch regression/);
+});
+
+it("checks the remembered hash during a witness outage", async () => {
+  const { ledger, fake, logA } = fixture();
+  const { entry } = await ledger.recordRestriction(withdraw);
+  const { entry_hash, ...fields } = { ...entry, op_id: "replaced" };
+  const body = canonicalJson({ ...fields, entry_hash: sha256Hex(canonicalJson(fields)) });
+  await logA.putIfMatch(entryKey(1), body, fake.r2.get(entryKey(1))!.etag);
+  fake.unavailable = true;
+  await expect(ledger.recordRestriction({ ...withdraw, op_id: "new" })).rejects.toThrow(/mismatch/);
+});
+
+it.each([{ bundle_sha256: "nonhex" }, { extra: 1 }])("strictly validates snapshot editions (%#)", async change => {
+  const { ledger } = fixture();
+  await expect(ledger.proposeGrant({ ...baseline, payload: { ...snapshot, editions: [{ ...pointer.payload, ...change }] } }))
+    .rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+it("requires a baseline proposal for cache anchoring", async () => {
+  const { ledger, open, cipher, logA, events } = fixture();
+  await ledger.proposeGrant(pointer);
+  const { entry } = await ledger.commitGrant(commit);
+  const body = cipher.encrypt(JSON.stringify({ objects: [], versions: [] }),
+    { op_id: entry.entry_hash, op_type: "CACHE", epoch: 2 });
+  await logA.putIfAbsent("checkpoints/0000000000000002-" + entry.entry_hash + ".json", body);
+  expect((await open().reconstruct()).editions.size).toBe(1);
+  expect(events).toEqual([{ kind: "read", size: Buffer.byteLength(body), sequence: 2 }]);
+});
+
+it("propagates witness unavailability immediately despite a primed cache", async () => {
+  const { ledger, logA, witnessB, cipher } = fixture();
+  await ledger.writeBaselineCheckpoint(1, "base");
+  vi.spyOn(witnessB, "getHistory").mockRejectedValueOnce(new StorageUnavailableError());
+  await expect(new TwoPhaseLedger(logA, witnessB, { cipher }).reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+});
+
+it("revalidates cached bodies against the current ETag", async () => {
+  const { ledger, fake } = fixture();
+  await ledger.recordRestriction(withdraw);
+  await ledger.reconstruct();
+  fake.r2.set(entryKey(1), { body: "invalid", etag: '"new"' });
+  await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
 });

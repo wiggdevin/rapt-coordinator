@@ -679,3 +679,9 @@ it("drives a COMMIT arriving between decision lookup and reconstruction and repo
   });
   expect(provider.rollbackCalls).toEqual([]);
 });
+
+it("rejects a release marker missing its nonce", async () => {
+  const { coord, fake } = publication();
+  fake.r2.set(SHELL_LEASE_KEY, { body: JSON.stringify({ state: "released", generation: 1 }), etag: '"marker"' });
+  await expect(coord.readLease()).rejects.toMatchObject({ name: "RecoveryFailClosedError" });
+});
