@@ -17,11 +17,12 @@ Until the provider runner covers all ten drills, **`all` must fail**. A green
 diagnostic suite cannot authorize deployment. Even a green deployment gate
 does not establish capacity for 1,500 orders an hour or 100,000 scans with
 edge p95 below 200 ms. Those targets require separate measurements.
+A pass also leaves production settings, credentials and providers untested.
 
 The ten drills cover provider settlement, WAL takeover, concurrent withdrawal,
 offline rollback, baseline reconstruction, aborted reinstatement, log truncation,
 deletion, agent isolation and the scan/restore matrix. Keep separate evidence
-for physical scans, off-host recovery, real provider permissions and capacity.
+for physical scans, off-host recovery, provider console permissions and capacity.
 
 ## Before dispatch
 
@@ -111,24 +112,77 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-[provider-manifest.json](provider-manifest.json) lists the mandatory providers
-and guarantee checks per drill. Log A uses R2 and Witness B uses B2. Other
-requirements cover Postgres, Vercel, the Prodigi print sandbox and edge delivery.
-The provider step writes one compact JSON object per drill to
-`$RUNNER_TEMP/provider-proofs/<drill>.json` before the simulated suites run.
-Use the exact drill stem, decimal strings `run_id` and `attempt`, `commit_sha`,
-UTC ISO timestamps `started_at` and `ended_at`, and three maps. The `adapters`
-map names the approved adapter for each provider. The `requests` map counts
-actual requests as positive integers. Every named guarantee in `checks` must
-be boolean true. No target names, paths, credentials or free text belong here.
+**Not built yet.** The workflow has no provider step and passes neither `PROVIDERS_OUTCOME` nor `PROVIDER_DIGEST`, so `all` always fails today. The rest of this section is the contract for that step.
 
-The provider step emits the SHA-256 digest of the compact JSON array of its
-proof objects in drill order. The gate checks that step's outcome and digest
-and rejects extra, missing, repeated, stale or malformed proof. This binds the
-files to the step. Review the runner itself to verify what each check measures.
-The summary lists accepted drills and outstanding issues under `provider_proofs`.
-Only validated objects are copied into `results` as `<drill>-provider.json`
-for the same sensitive-value scan as the other artifacts.
+Keep the provider step in the same job as the gate.
+[provider-manifest.json](provider-manifest.json) lists the required providers
+and checks. Log A uses R2 and Witness B uses B2. The `postgres-disposable`
+adapter uses a real Postgres 16 server the job creates and may destroy.
+This server is separate from the staging database. A pass proves nothing
+about staging's settings, pooler or roles.
+
+Before the simulated suites run, write one compact JSON object per drill to
+`$RUNNER_TEMP/provider-proofs/<drill>.json`. The drill stem must match
+`drill`. The decimal strings `run_id` and `attempt`, together with
+`commit_sha`, bind proof to the exact run, attempt and commit. The job uses
+one clock. Format `started_at` and `ended_at` with JavaScript `toISOString()`
+(`YYYY-MM-DDTHH:mm:ss.sssZ`). The end cannot precede the start. When the
+gate reads proof, the start must be within the preceding six hours and the
+end at most one minute ahead.
+
+Use exactly the required keys in each map. The `adapters` map names each
+approved adapter. The `requests` map counts every HTTP request or SQL statement
+sent to each provider, including retries and refused requests, as a positive
+integer. Every guarantee in `checks` must be boolean true. Keep targets,
+paths, credentials and free text out of evidence.
+
+Emit the SHA-256 digest of the compact JSON array of proofs sorted by drill
+name. The gate requires a successful provider step, matching digest and
+no extra files before it copies validated proofs to `results` as
+`<drill>-provider.json` for scanning. The summary lists accepted drills and
+issues under `provider_proofs`. Missing drills block deployment even when
+the gate accepts the available proofs.
+
+Rollback settlement belongs to drill 04. Only the simulated suite covers
+a provider timeout and a job that stays stale for three minutes, because
+neither condition can be triggered reliably on the real provider.
+
+| Drill | Check | Required observation |
+| --- | --- | --- |
+| 01 | `alias_settled` | Vercel reported successful alias settlement and the public address served the target version before the Log A publication committed. |
+| 01 | `conflict_frozen` | Repeated Vercel conflicts left the Log A lease held without a publication decision. |
+| 01 | `invalid_token_refused` | Vercel refused both a read and a promotion with an invalid token, and the live version stayed unchanged. |
+| 02 | `takeover_epoch_witnessed` | A second holder advanced the epoch in Log A and Witness B confirmed that entry. |
+| 02 | `stale_writer_refused` | The first holder's late COMMIT was refused without a new Log A decision. |
+| 02 | `decision_recovered_once` | Repeated reconciliation sequenced the interrupted decision in Log A exactly once. |
+| 02 | `commit_witnessed` | Witness B confirmed the recovered Log A COMMIT hash and sequence. |
+| 03 | `withdrawal_wins` | Replay of Log A and Witness B kept the edition withdrawn despite a racing COMMIT. |
+| 03 | `primary_restricted` | Postgres blocked activation while withdrawal was pending and after it became durable. |
+| 04 | `offline_rollback` | With the primary offline, the ledger-backed rollback settled on Vercel and the public address served the rollback version. |
+| 04 | `incompatible_shell_refused` | The coordinator refused a shell incompatible with the witnessed active editions before changing the Vercel alias. |
+| 05 | `signed_baseline_restored` | Recovery verified the signed Log A checkpoint against Witness B and restored its state to Postgres. |
+| 05 | `suffix_replayed` | Postgres reflected the witnessed Log A changes after the checkpoint. |
+| 05 | `withdrawals_retained` | Postgres kept withdrawals from both sides of the checkpoint after recovery. |
+| 05 | `primary_rebuilt_after_loss` | The job dropped the drill database and rebuilt a new Postgres database from the two stores. |
+| 05 | `active_cards_resolve` | The rebuilt Postgres primary returned the correct playable bundle for an active card and refused a withdrawn card. |
+| 06 | `abort_retained` | Log A and Witness B retained the ABORT after a lost acknowledgement. |
+| 06 | `withdrawn_after_witness_advance` | A cold ledger replay still denied the copy after Witness B advanced. |
+| 07 | `witness_ahead` | Witness B retained a confirmed head missing from Log A. |
+| 07 | `recovery_blocked` | Reconstruction refused the truncated Log A history and persisted an audit fence. |
+| 07 | `grant_blocked` | A fresh writer honored the Log A fence and wrote no grant. |
+| 08 | `worker_fenced` | Postgres prevented the active worker from completing work for the deleted generation. |
+| 08 | `delete_restriction_witnessed` | Witness B confirmed the deletion restriction in Log A. |
+| 08 | `objects_and_versions_absent` | Fresh R2 and B2 listings found no remaining targeted objects or versions. |
+| 08 | `receipt_provisional_while_vendor_outstanding` | The Postgres receipt stayed provisional until the print sandbox confirmed completion. |
+| 09 | `agent_denied_log_a` | R2 denied the restricted agent access to Log A. |
+| 09 | `agent_denied_witness_b` | B2 denied the restricted agent access to Witness B. |
+| 09 | `agent_denied_vercel` | Vercel denied the restricted agent project access. |
+| 09 | `agent_denied_print` | The print sandbox denied the restricted agent access. |
+| 09 | `agent_denied_edge` | Edge delivery denied the restricted agent access to protected content. |
+| 09 | `authorized_controls_passed` | Authorized controls succeeded on R2, B2, Vercel, the print sandbox and edge delivery. |
+| 09 | `evidence_redacted` | The job's artifact scan found no protected settings from those five providers in the evidence. |
+| 10 | `restored_restrictions_enforced` | Edge delivery denied restricted cards after Postgres recovery from Log A and Witness B. |
+| 10 | `allowed_scan_resolves` | Edge delivery returned the expected content for an allowed card after recovery. |
 
 ## Reading evidence
 

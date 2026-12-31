@@ -4,7 +4,7 @@ import { join } from "node:path";
 import requirements from "./provider-manifest.json" with { type: "json" };
 
 const adapters = {
-  logA: "r2", witnessB: "b2", postgres: "postgres", vercel: "vercel",
+  logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel",
   print: "prodigi-sandbox", edge: "edge-delivery",
 };
 const fields = [
@@ -21,7 +21,7 @@ function timestamp(value) {
     new Date(value).toISOString() === value;
 }
 
-function validate(proof, drill, env) {
+function validate(proof, drill, env, now) {
   const { providers, checks } = requirements[drill];
   if (!exact(proof, fields) || proof.drill !== drill) return ["invalid schema or drill"];
   const errors = [];
@@ -30,6 +30,7 @@ function validate(proof, drill, env) {
   }
   if (!/^[a-f0-9]{40}$/.test(env.GITHUB_SHA) || proof.commit_sha !== env.GITHUB_SHA) errors.push("invalid commit");
   if (!timestamp(proof.started_at) || !timestamp(proof.ended_at) ||
+      Date.parse(proof.started_at) < now - 6 * 3_600_000 || Date.parse(proof.ended_at) > now + 60_000 ||
       Date.parse(proof.ended_at) < Date.parse(proof.started_at)) errors.push("invalid interval");
   if (!exact(proof.adapters, providers) || !exact(proof.requests, providers) ||
       !exact(proof.checks, checks)) errors.push("invalid provider or check set");
@@ -45,6 +46,7 @@ function validate(proof, drill, env) {
 // Only manifest names and fixed reason strings reach diagnostics. Never copy
 // arbitrary files, reporter text, targets or provider responses into results.
 export function providerEvidence(temp, env, retain) {
+  const now = Date.now();
   const dir = join(temp, "provider-proofs");
   const issues = [];
   const accepted = [];
@@ -72,12 +74,9 @@ export function providerEvidence(temp, env, retain) {
       const proof = JSON.parse(raw);
       // A compact round trip also rejects duplicate JSON keys.
       if (raw !== JSON.stringify(proof)) throw new Error();
-      const errors = validate(proof, drill, env);
+      const errors = validate(proof, drill, env, now);
       for (const reason of errors) issues.push({ drill, reason });
-      if (errors.length) continue;
       proofs.push(proof);
-      accepted.push(drill);
-      retain(drill + "-provider", proof);
     } catch {
       issues.push({ drill, reason: "invalid proof file" });
     }
@@ -87,5 +86,17 @@ export function providerEvidence(temp, env, retain) {
   // The credentialed step commits to the exact set before simulated tests run.
   const digest = createHash("sha256").update(JSON.stringify(proofs)).digest("hex");
   if (env.PROVIDER_DIGEST !== digest) issues.push({ reason: "provider step digest mismatch" });
+  // Missing drills are expected during rollout. A partial set still has
+  // to match the successful step byte for byte before any proof is kept.
+  if (issues.every(issue => issue.reason === "missing proof")) {
+    for (const proof of proofs) {
+      try {
+        retain(proof.drill + "-provider", proof);
+        accepted.push(proof.drill);
+      } catch {
+        issues.push({ drill: proof.drill, reason: "could not retain proof" });
+      }
+    }
+  }
   return { accepted, issues };
 }

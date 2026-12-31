@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -41,7 +41,7 @@ async function report(suite: string, staging: string | null = "1", options: stri
 const providers: Record<string, {providers: string[]; checks: string[]}> =
   JSON.parse(readFileSync("docs/ops/provider-manifest.json", "utf8"));
 const adapters: Record<string, string> = {
-  logA: "r2", witnessB: "b2", postgres: "postgres", vercel: "vercel", print: "prodigi-sandbox", edge: "edge-delivery",
+  logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", print: "prodigi-sandbox", edge: "edge-delivery",
 };
 const evidenceEnv = {
   GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: sha, PROVIDERS_OUTCOME: "success",
@@ -57,7 +57,7 @@ function fixtures() {
       adapters: Object.fromEntries(names.map(name => [name, adapters[name]])),
       requests: Object.fromEntries(names.map(name => [name, 1])),
       checks: Object.fromEntries(checks.map(name => [name, true])),
-      started_at: "2026-01-01T00:00:00.000Z", ended_at: "2026-01-01T00:01:00.000Z",
+      started_at: new Date(Date.now() - 60_000).toISOString(), ended_at: new Date().toISOString(),
     };
     writeFileSync(join(dir, drill + ".json"), JSON.stringify(proof));
     return proof;
@@ -67,6 +67,48 @@ function fixtures() {
 }
 
 it("requires provider coverage for the ten exact chaos drills", () => {
+  expect(providers).toEqual({
+    "drill-01-vercel-settlement": {
+      "providers": ["logA", "witnessB", "vercel"],
+      "checks": ["alias_settled", "conflict_frozen", "invalid_token_refused"]
+    },
+    "drill-02-wal-takeover-crash": {
+      "providers": ["logA", "witnessB"],
+      "checks": ["takeover_epoch_witnessed", "stale_writer_refused", "decision_recovered_once", "commit_witnessed"]
+    },
+    "drill-03-concurrent-withdraw": {
+      "providers": ["logA", "witnessB", "postgres"],
+      "checks": ["withdrawal_wins", "primary_restricted"]
+    },
+    "drill-04-ops-offline-litmus": {
+      "providers": ["logA", "witnessB", "vercel"],
+      "checks": ["offline_rollback", "incompatible_shell_refused"]
+    },
+    "drill-05-primary-destruction-baseline": {
+      "providers": ["logA", "witnessB", "postgres"],
+      "checks": ["signed_baseline_restored", "suffix_replayed", "withdrawals_retained", "primary_rebuilt_after_loss", "active_cards_resolve"]
+    },
+    "drill-06-aborted-reinstatement": {
+      "providers": ["logA", "witnessB"],
+      "checks": ["abort_retained", "withdrawn_after_witness_advance"]
+    },
+    "drill-07-truncated-log-fail-closed": {
+      "providers": ["logA", "witnessB"],
+      "checks": ["witness_ahead", "recovery_blocked", "grant_blocked"]
+    },
+    "drill-08-deletion-active-worker": {
+      "providers": ["logA", "witnessB", "postgres", "print"],
+      "checks": ["worker_fenced", "delete_restriction_witnessed", "objects_and_versions_absent", "receipt_provisional_while_vendor_outstanding"]
+    },
+    "drill-09-agent-isolation-negative": {
+      "providers": ["logA", "witnessB", "vercel", "print", "edge"],
+      "checks": ["agent_denied_log_a", "agent_denied_witness_b", "agent_denied_vercel", "agent_denied_print", "agent_denied_edge", "authorized_controls_passed", "evidence_redacted"]
+    },
+    "drill-10-scan-matrix-dr-restore": {
+      "providers": ["logA", "witnessB", "postgres", "edge"],
+      "checks": ["restored_restrictions_enforced", "allowed_scan_resolves"]
+    }
+  });
   expect(Object.keys(providers).sort()).toEqual(drills.map(file => file.split("/").pop()!.split(".")[0]).sort());
   for (const { providers: names, checks } of Object.values(providers)) {
     expect(names).toEqual(expect.arrayContaining(["logA", "witnessB"]));
@@ -79,6 +121,10 @@ it.each([
   ["zero", "logA requests"], ["string", "witnessB requests"], ["fraction", "logA requests"],
   ["missing count", "logA requests"], ["fake", "logA adapter"], ["failed", "commit_witnessed"],
   ["omitted", "decision_recovered_once"], ["private", "invalid schema"], ["time", "invalid interval"],
+  ["extra adapter", "invalid provider or check set"], ["extra request", "invalid provider or check set"],
+  ["extra check", "invalid provider or check set"], ["truthy", "commit_witnessed"],
+  ["number", "commit_witnessed"], ["timestamp", "invalid interval"], ["old", "invalid interval"],
+  ["future", "invalid interval"], ["symlink", "invalid proof file"], ["oversize", "invalid proof file"],
   ["skipped step", "step did not succeed"], ["backfill", "digest mismatch"],
 ])("rejects provider evidence with %s", async (scenario, reason) => {
   const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
@@ -99,16 +145,53 @@ it.each([
     case "failed": proof.checks.commit_witnessed = false; break;
     case "omitted": delete proof.checks.decision_recovered_once; break;
     case "private": Object.assign(proof, { host: "private message" }); break;
-    case "time": proof.started_at = "2027-01-01T00:00:00.000Z"; break;
+    case "time": proof.started_at = new Date(Date.now() + 1000).toISOString(); break;
+    case "old": proof.started_at = new Date(Date.now() - 6 * 3_600_000 - 1).toISOString(); break;
+    case "future": proof.ended_at = new Date(Date.now() + 61_000).toISOString(); break;
+    case "timestamp": proof.started_at = proof.started_at.replace("Z", "+00:00"); break;
+    case "extra adapter": proof.adapters.unexpected = "fake"; break;
+    case "extra request": proof.requests.unexpected = 1; break;
+    case "extra check": proof.checks.unexpected = true; break;
+    case "truthy": Object.assign(proof.checks, { commit_witnessed: "true" }); break;
+    case "number": Object.assign(proof.checks, { commit_witnessed: 1 }); break;
+    case "oversize": proof.run_id = "1".repeat(16385 - JSON.stringify(proof).length + proof.run_id.length); break;
     case "skipped step": env.PROVIDERS_OUTCOME = "skipped"; break;
     case "backfill": proof.requests.logA = 2; break;
   }
   const raw = JSON.stringify(proof);
   writeFileSync(join(dir, name + ".json"), scenario === "duplicate key" ? raw.replace("{", '{"attempt":"1",') : raw);
+  if (scenario === "symlink") {
+    const path = join(dir, name + ".json");
+    const target = join(cwd, "copy.json");
+    writeFileSync(target, raw);
+    rmSync(path);
+    symlinkSync(target, path);
+  }
   const retain = vi.fn();
   const result = providerEvidence(cwd, env, retain);
   expect(result.issues).toContainEqual(expect.objectContaining({ reason: expect.stringContaining(reason) }));
+  expect(result.accepted).toEqual([]);
+  expect(retain).not.toHaveBeenCalled();
   expect(JSON.stringify([result, retain.mock.calls])).not.toContain("private message");
+});
+
+it("allows the exact six-hour and one-minute timestamp boundaries in a partial set", async () => {
+  const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+  const { dir, proof } = fixtures();
+  const now = Date.now();
+  proof.started_at = new Date(now - 6 * 3_600_000).toISOString();
+  proof.ended_at = new Date(now + 60_000).toISOString();
+  for (const name of Object.keys(providers)) rmSync(join(dir, name + ".json"));
+  writeFileSync(join(dir, proof.drill + ".json"), JSON.stringify(proof));
+  const env = { ...evidenceEnv, PROVIDER_DIGEST: createHash("sha256").update(JSON.stringify([proof])).digest("hex") };
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    const retain = vi.fn();
+    const result = providerEvidence(cwd, env, retain);
+    expect(result.accepted).toEqual([proof.drill]);
+    expect(retain).toHaveBeenCalledWith(proof.drill + "-provider", proof);
+    expect(result.issues).toHaveLength(9);
+  } finally { clock.mockRestore(); }
 });
 
 function check(suite: string, success: boolean, step = "success", ref = "refs/heads/main", commit = sha) {
