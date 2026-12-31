@@ -29,7 +29,7 @@ exist yet, and these runs contact no provider.
 | 5 | Primary DB destruction and baseline reconstruction | 15 | 0 |
 | 6 | Aborted reinstatement under an advancing witness | 29 | 0 |
 | 7 | Truncated Log A behind Witness B stays fail-closed | 34 | 0 |
-| 8 | Deletion during an active Mode B worker, receipts, Prodigi faults | 29 | 2 |
+| 8 | Deletion during an active Mode B worker, receipts, Prodigi faults | 29 | 0 |
 | 9 | Agent isolation negative test and credential hygiene scan | 37 | 0 |
 | 10 | Credential resolution, scan matrix and off-host restore | 13 | 0 |
 
@@ -65,7 +65,6 @@ A green normal run therefore does **not** mean the guarantees hold.
 | No entry point | No standalone emergency rollback when no lease is held. | 4 |
 | Primary down | A ledger wired to the primary hook cannot complete a primary-down rollback. | 2 |
 | Compatibility gate | `compareSemver` mishandles hyphenated prereleases and build metadata. | 4 |
-| Receipts | A `FINAL` deletion receipt is accepted with an external copy outstanding, or without `finalized_at`. | 8 |
 
 ## What these drills do not prove
 
