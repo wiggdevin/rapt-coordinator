@@ -249,7 +249,11 @@ function tokenLabel(id: string, token: string) {
 }
 
 function checkRollbackMinimums(target: string, state: ReconstructedLedgerState, active: string[] = []) {
-  for (const minimum of [...active, ...Array.from(state.editions.values(), e => e.min_shell_version)]) {
+  const minimums = [...active];
+  for (const [id, edition] of state.editions) {
+    if (!state.withdrawnEditions.has(id)) minimums.push(edition.min_shell_version);
+  }
+  for (const minimum of minimums) {
     if (compareSemver(target, minimum) < 0) {
       throw new IncompatibleShellError(`Target shell ${target} is older than required min_shell_version ${minimum}`);
     }
@@ -738,8 +742,14 @@ export class SerializedShellCoordinator {
       }
     }
 
-    // Reconciliation writes a lock and may advance the set of active editions.
-    checkRollbackMinimums(params.rollbackTargetShellVersion, await this.ledger.reconstruct());
+    const completedRollback = intent.action === "ROLLBACK" && priorSettlement.outcome === "succeeded" &&
+      intent.target_deployment_id === params.rollbackTargetDeploymentId;
+    // Check witnessed editions before the reconciliation lock. Reconciliation only finishes
+    // existing decisions. Check caller minimums after the activation gate so a primary
+    // outage can still report blocked_pending_primary_activation for a late COMMIT.
+    if (!completedRollback) {
+      checkRollbackMinimums(params.rollbackTargetShellVersion, await this.ledger.reconstruct());
+    }
 
     // Step 2: Reconcile any orphaned atomic decisions & unwitnessed COMMIT/ABORT entries first
     const reconciled = await this.ledger.reconcilePendingDecisions(intent.expected_epoch);
@@ -794,13 +804,8 @@ export class SerializedShellCoordinator {
       }
     }
 
-    // Step 4: Check the reconciled editions and the caller's active set.
-    checkRollbackMinimums(params.rollbackTargetShellVersion, state, params.activeEditionMinShellVersions);
-
     // The prior owner may have lost the POST response or stopped before release.
-    // Only a correlated successful rollback can finish the original lease here.
-    if (intent.action === "ROLLBACK" && priorSettlement.outcome === "succeeded" &&
-        intent.target_deployment_id === params.rollbackTargetDeploymentId) {
+    if (completedRollback) {
       if (state.epoch < intent.expected_epoch || state.witnessedSeq !== state.logASeq) {
         throw new SettlementFreezeError("Rollback epoch not witnessed. Lease retained.");
       }
@@ -819,6 +824,9 @@ export class SerializedShellCoordinator {
         productionDeploymentId: intent.target_deployment_id,
       };
     }
+
+    // Step 4: Check the reconciled editions and the caller's active set.
+    checkRollbackMinimums(params.rollbackTargetShellVersion, state, params.activeEditionMinShellVersions);
 
     // Step 5: If no decision exists yet, seal ABORT with ref_seq (if PROPOSE exists) OR ref_intent_id (pre-PROPOSE!)
     const ledger: RecoveryLedger = this.ledger;

@@ -145,11 +145,18 @@ A ready deployment by itself proves nothing about a particular mutation.
 Keep generic forbidden responses distinct.
 
 An authorized emergency retry can reconcile a single unwitnessed epoch
-increment. If two or more entries await a witness, pause the rollback.
-From the operator process, call `ledger.reconcilePendingDecisions(state.epoch)`
-using the epoch from `await ledger.reconstruct()`. Reconstruct again and
-confirm that Log A and Witness B agree and no decisions or commits remain
-pending. Verify the current baseline and obtain fresh authorization before retrying.
+increment only after a prior lease. At generation zero, pause rollback even
+for that single increment. At any generation, pause rollback for
+any other entry, or two or more entries, awaiting a witness.
+
+Only the [protected ledger repair workflow](../runbooks/README.md#who-runs-live-operations)
+in GitHub Actions may perform this repair. Until that workflow exists, keep
+rollback frozen and escalate. The workflow must first pass the checks in
+[Before you reconcile](../runbooks/witness-fork-or-gap.md#before-you-reconcile).
+It then calls `ledger.reconcilePendingDecisions(state.epoch)` using
+the epoch from `await ledger.reconstruct()`. Reconstruct again and confirm that
+Log A and Witness B agree and no decisions or commits remain pending. Verify
+the current baseline and obtain fresh authorization before retrying.
 
 ## Printing
 
