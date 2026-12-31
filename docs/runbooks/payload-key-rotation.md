@@ -83,8 +83,8 @@ delete the temporary one.
    failed meanwhile.
 6. Restart every process. They may restart one at a time: after step 4 each of
    them already holds both keys.
-7. [Check it worked](#check-it-worked). Check again after the first publication,
-   from a fresh process. It is the first record under the new key.
+7. [Check it worked](#check-it-worked). Check again, from a fresh process, after
+   the first write that encrypts anything: a publication or a checkpoint.
 
 Set each key from one source. If two processes ever used one label for two
 different keys, stop all publishing, keep both keys and escalate.
@@ -144,8 +144,9 @@ the environment:
   anyone to reconcile or write.
 - `audit()` succeeds too. Only it proves that every record still decrypts. No
   workflow or command runs it yet.
-- The head still matches your
-  [record of the witness head](README.md#inspecting-the-ledger).
+- The entries up to your [record of the witness
+  head](README.md#inspecting-the-ledger) are unchanged, and you can account for
+  every entry after it.
 
 | Error | Meaning |
 | --- | --- |
@@ -163,7 +164,7 @@ Always keep the new key, for good. A record may already use it.
   To go back, do parts 2 to 5 with the old label and the old key. To go on, do
   them with the new ones. Then do steps 6 and 7.
 - **After step 5:** do all five parts with old and new swapped, then steps 6 and
-  7. Until step 6, processes still use the new key.
+  7. Each running process keeps the keys it started with until it restarts.
 
 The same rules hold if a roll back stops part way.
 

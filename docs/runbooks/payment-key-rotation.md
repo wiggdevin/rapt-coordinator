@@ -1,8 +1,8 @@
 # Payment provider key and webhook secret rotation
 
-For Stripe. **Applies once `rapt-private` #6 lands** (checked at its `a79dcc5`).
-No Stripe API adapter or webhook host exists yet, so neither secret has a
-setting name: the host will pass them in.
+For Stripe. Checked against `rapt-private` `main` at `02f7a70`, which has #6. No
+Stripe API adapter or webhook host exists yet, so neither secret has a setting
+name: the host will pass them in.
 
 | Secret | Notes |
 | --- | --- |
@@ -13,19 +13,34 @@ Live values and live operations stay inside a protected GitHub Actions
 environment: see [who runs live operations](README.md#who-runs-live-operations).
 **No workflow rotates these yet.** Do not start a planned rotation: escalate to
 the owner. Revoking a leaked secret is done by hand in the Stripe Dashboard, by
-the Lead or the owner ([how](README.md#revoking-a-secret-by-hand)). Who makes a
-replacement and puts it in GitHub is not settled: escalate, and copy no value to
+the Lead or the owner ([how](README.md#revoking-a-secret-by-hand)). The Lead or
+the owner also makes the replacement by hand: escalate, and copy no value to
 your machine. The other steps below are what that workflow must do.
 
 ## Know this first
 
-- **Do not restart for a planned change** without the owner's approval. After
-  any restart, resend the webhook events from the Dashboard (up to 15 days).
-  Then check the cards of refunded and disputed orders, and escalate any that
-  play.
+- **Do not restart the webhook service for a planned change** without the
+  owner's approval. Before any restart, and after one you did not plan, follow
+  [Lost or doubtful holds](#lost-or-doubtful-holds).
 - **Do not overwrite a secret during a change.** Save the new value under a new
   secret name and keep the old one until the change is finished. GitHub never
   shows a saved secret again, and roll back needs the old value.
+
+## Lost or doubtful holds
+
+For any doubt that every refund and dispute hold is still in place.
+
+1. Immediately hold playback and fulfilment for every possibly affected order.
+2. Preserve events and holds durably outside the restarting process.
+3. If a credential leaked, the Lead or the owner revokes it by hand without
+   waiting.
+4. Require protected, idempotent recovery and reconcile all affected payments,
+   including missing, partial and unresolved events. Do not resend events from
+   the Dashboard or the CLI ([webhook backlog](webhook-backlog.md)).
+5. Keep the scope blocked until each restriction and its primary finalization
+   are verified.
+6. Escalate while that workflow is unavailable. No protected workflow for this
+   exists yet, so escalate at once.
 
 ## When to rotate
 
@@ -75,7 +90,6 @@ that is the time you chose. After that, create another key.
   still settling.
 - Paid events wait in the inbox and are retried, up to 30 minutes apart, and are
   listed as stuck from the eighth try.
-- Refunds and disputes still turn playback off. They need no API call.
 
 Stripe's documents do not say outright that a checkout retried with a new key in
 the same account gets the same page. Check it in test mode once.
@@ -102,21 +116,23 @@ A holder can forge payment events, including "paid".
 
 1. The Lead or the owner opens the endpoint under Workbench, Webhooks, picks
    **Roll secret** and expires the old one **now**.
-2. Escalate to have only the new one deployed. Never set a leaked value as
-   `previousSigningSecret`. **Step 1 is not enough on its own.** If the new
-   secret cannot go live at once, ask the owner to take the webhook route
+2. Follow [Lost or doubtful holds](#lost-or-doubtful-holds) before anything
+   restarts. Escalate to have only the new one deployed. Never set a leaked
+   value as `previousSigningSecret`. **Step 1 is not enough on its own.** If the
+   new secret cannot go live at once, ask the owner to take the webhook route
    offline. Do not disable the endpoint in Stripe.
 3. Until it is deployed, watch the Stripe Dashboard for payments, refunds and
-   disputes, and give the owner the order numbers. Stripe [retries for up to 3
-   days](https://docs.stripe.com/webhooks); after that, resend from the
-   Dashboard (up to 15 days).
+   disputes, hold the affected orders, and give the owner the order numbers.
+   Stripe [retries for up to 3 days](https://docs.stripe.com/webhooks): escalate
+   early, and do not resend by hand.
 4. **Prove the old secret is refused,** once every instance, older deployments
-   that still answer too, holds only the new one: an event signed with the old one
-   gets `Invalid Stripe webhook signature`
+   that still answer too, holds only the new one: an event signed with the old
+   one gets HTTP 400 with `signature_mismatch`
    ([check](README.md#revoking-a-secret-by-hand)). Until that has been shown on
    all of them, record it as not proven and treat the old secret as live.
 5. Check against Stripe every order marked paid, and every card turned off by a
-   refund or dispute, since the leak. Escalate anything that does not match.
+   refund or dispute, since the leak. Check that every refund and dispute since
+   then still has its hold. Escalate anything that does not match.
 
 See [webhook backlog](webhook-backlog.md).
 

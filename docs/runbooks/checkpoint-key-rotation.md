@@ -97,20 +97,27 @@ If the vault has no copy either:
 The sign is `Full audit required after ...`, or `audit_fence_present` from the
 operator CLI (once #11 lands).
 
-1. Find the process that was last changed or restarted with these settings. Stop
+1. The marker blocks ledger grants. Freeze every publisher before any recovery
+   work, and check which shell is live against your last record.
+2. Find the process that was last changed or restarted with these settings. Stop
    it, and keep the checkpoint job stopped.
-2. If the message says `Witness B fork`, `Witness B regressed`, or no setting was
-   wrong, treat it as damage:
-   [witness fork or gap](witness-fork-or-gap.md).
-3. Restore the original three settings. If that means saving over a GitHub secret
-   whose value is not in the owner's password vault, save nothing and escalate:
-   it may be the only pair that signed a checkpoint.
-4. Run `audit()` from a correctly set up process that can write to storage. A
-   clean audit clears the marker. No workflow or CLI command does this yet, so
-   escalate. If it fails after someone tried a new pair, see [Roll
-   back](#roll-back).
-5. Send again, with the same `op_id`, every withdrawal and deletion that returned
-   `witnessed: false` **or failed with an error**, until it returns `true`.
+3. Classify the failure. A `Witness B fork` or `Witness B regressed` message, a
+   storage or authorization error, a missing object, or no wrong setting means
+   possible damage: follow [witness fork or gap](witness-fork-or-gap.md).
+4. Establish which pair and ledger ID signed the checkpoint. Do not guess from a
+   failed audit.
+5. Restore those three settings. If that means saving over a GitHub secret whose
+   value is not in the owner's password vault, save nothing and escalate: it may
+   be the only pair that signed a checkpoint.
+6. Check that your retained record of the witness head is still in the ledger,
+   and account for every entry after it.
+7. Run a fresh full `audit()` from a correctly set up process that can write to
+   storage. A clean audit clears the marker. No workflow or CLI command does
+   this yet, so escalate. Keep writers frozen until it succeeds. If it fails
+   after someone tried a new pair, see [Roll back](#roll-back).
+8. Send again, with its original `op_id`, every withdrawal and deletion that
+   returned `witnessed: false` **or failed with an error**, until it returns
+   `true` and the primary shows it finalized.
 
 If nobody tried a new pair and `audit()` still fails with the original settings,
 do not keep trying and do not remove the settings: escalate.
@@ -129,8 +136,11 @@ do not keep trying and do not remove the settings: escalate.
   vault, restore the old settings and run `audit()` with them first. A failed
   attempt often writes nothing, and then the old pair still passes. If it is not
   in the vault, save nothing over it and escalate.
-- If the old pair fails, the log holds a checkpoint made with the new pair. If
-  there were no earlier checkpoints, keep the new pair. If there were, escalate.
+- If the old pair fails, do not assume why. Classify the failure and establish
+  which pair signed each checkpoint ([If the marker is
+  up](#if-the-marker-is-up)). Keep the new pair only if you can show that it
+  signed the only checkpoints. Otherwise escalate. Keep writers frozen until a
+  fresh full `audit()` succeeds.
 - Do not roll the code back past #9 after the first signed checkpoint. Older code
   cannot read the ledger.
 

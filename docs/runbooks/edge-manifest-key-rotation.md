@@ -13,11 +13,17 @@ host, scheduled publish or player exists yet.
 
 Live values and live operations stay inside a protected GitHub Actions
 environment: see [who runs live operations](README.md#who-runs-live-operations).
-**No workflow rotates these keys yet.** Do not do it by hand. Keep things as
-they are and escalate to the owner. The steps below are what that workflow must
-do. Revoking a Cloudflare token is the exception: the Lead or the owner does it by
-hand ([how](README.md#revoking-a-secret-by-hand)). Who makes a replacement and
-puts it in GitHub is not settled: escalate, and copy no value to your machine.
+**No workflow rotates these keys yet.** Do not start a planned rotation: keep
+things as they are and escalate to the owner. Making a replacement and revoking
+a Cloudflare token are done by hand, by the Lead or the owner
+([how](README.md#revoking-a-secret-by-hand)). The other steps below are what
+that workflow must do.
+
+**Replacement keys.** The Lead or owner creates each replacement by hand. Save
+the key and its identifier in the owner's password vault first, then in the
+protected GitHub environment. This applies to the signing key, standby signing
+key and reference key. A GitHub-only copy is a setup fault. No workflow or
+script generates these keys.
 
 ## Know this first
 
@@ -32,13 +38,11 @@ puts it in GitHub is not settled: escalate, and copy no value to your machine.
   shows a saved secret again, and roll back needs the old value.
 - **Never delete an old `EDGE_MANIFEST_SIGNING_KEY` value.** Keep it as long as
   anyone may hold a reference made with it.
-- A saved GitHub secret cannot be read back, so ask the owner to have new edge
-  keys saved in the owner's vault first and only then in GitHub, as the ledger's
-  keys are. The reference key matters most.
-- **Before you need it:** ask the owner to build a second, unused public key into
-  every player, with its private key saved in a protected environment that no
-  running job uses. A leaked key can then be replaced without waiting for a
-  release to add the new one.
+- **Before you need it:** ask the Lead or owner to make a standby signing key,
+  as under Replacement keys, and to have its public key built into every player.
+  Its private key goes into a protected environment that no running job uses. A
+  leaked key can then be replaced without waiting for a release to add the new
+  one.
 
 ## When to rotate
 
@@ -48,10 +52,10 @@ puts it in GitHub is not settled: escalate, and copy no value to your machine.
 
 ## Signing key: order of steps
 
-1. Create a new P-256 key and a `kid` that was never used. The job must not
-   print the private key. Derive the public `x` and `y` from the new private
-   key: players pin exactly these. The job must also check that they match the
-   private key before players pin them.
+1. The Lead or owner creates a new P-256 key and a `kid` that was never used
+   (see Replacement keys above). Players pin exactly the public `x` and `y` of
+   that private key. A protected job derives them, never prints the private key,
+   and checks that they match it before players pin them.
 2. Release players, and the health monitor, that pin **both** public keys. Wait
    until builds with only the old key are out of use.
 3. Deploy every publisher with the old public key in `previousKeys`. Then switch
@@ -84,14 +88,19 @@ first, `kid` last.
 The rule: every publisher has both keys before anything hands out a new
 reference.
 
-1. In the publisher host, pass a deriver for the old key in `previousRefs`.
+1. The Lead or owner creates the new reference key (see Replacement keys above).
+   In the publisher host, pass a deriver for the old key in `previousRefs`.
 2. Deploy all publishers together with the new `EDGE_MANIFEST_SIGNING_KEY` and
    the old one in `previousRefs`.
 3. Publish. Require `published` and read the warnings. `restriction_unmatched`
    means an edition is off because a withdrawn copy or deleted order could not
-   be named under the new key. With the old key still in `previousRefs`, first
-   put the missing copy or order back into the ledger's answer, then issue a new
-   witnessed reinstatement of the edition. Wait 10 minutes.
+   be named under the new key. Leave the edition off. With the old key still in
+   `previousRefs`, put the missing copy or order back into the ledger's answer.
+   Then check every withdrawal, deletion and payment restriction on the edition.
+   Reinstating it is a separate step that needs its own authorization. Do it
+   only if the edition is eligible on its own, as a witnessed coordinator
+   reinstatement. No protected operation does this yet, so escalate. After any
+   change, wait 10 minutes.
 4. Only then let whatever issues references use the new key.
 5. Remove `previousRefs` only when nobody holds an old reference. If references
    are printed on cards, never.
@@ -113,7 +122,7 @@ Only a player release that removes it ends the exposure.
    leaked key in `previousKeys`, and escalate. Stop here. Do not remove or
    replace the head yourself. Nobody does until the ledger has been checked to
    list every restriction.
-2. Use the standby key, or create a new key and `kid`.
+2. Use the standby key, or have the Lead or owner create a new key and `kid`.
 3. Release players that pin **only** the new key, and switch the publisher at the
    same time. Pass the leaked public key in `previousKeys` only until one publish
    returns `published`. Then publish `v2/jwks.json` again with only the keys
@@ -129,6 +138,9 @@ remove the leaked key from `previousRefs`, references made with it stop working.
 
 ## If a key is lost
 
+If the owner's password vault has the key, the Lead or owner saves it again in
+GitHub. Never save over a key that still works. If there is no copy:
+
 - **Signing key:** publishing stops and every card goes unavailable within 10
   minutes, until players with a new key ship. A standby key shortens this. When
   you switch, pass the lost key's public half in `previousKeys` until one publish
@@ -139,9 +151,9 @@ remove the leaked key from `previousRefs`, references made with it stop working.
 
 ## The R2 token for the edge and media buckets
 
-1. Create a second token limited to those buckets. A person has to, and how is
-   not settled yet. Do not use Cloudflare's "Roll":
-   the old secret stops working at once.
+1. The Lead or owner creates a second token limited to those buckets, by hand in
+   Cloudflare. Do not use Cloudflare's "Roll": the old secret stops working at
+   once.
 2. Put it in the protected environment and restart the publisher, the link minter
    and whatever runs the media deletion sweeps. They read it once.
 3. Check one publish and one new media link.
@@ -150,7 +162,7 @@ remove the leaked key from `previousRefs`, references made with it stop working.
    [proven refused](README.md#revoking-a-secret-by-hand).
 
 **Roll back:** until step 4 the old token still works. If you no longer hold it,
-create another.
+have another created.
 
 **Leaked:** the Lead or the owner revokes it at once, in the Cloudflare
 dashboard under R2, Account Details, Manage next to API Tokens. **Prove it:**
