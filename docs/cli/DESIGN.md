@@ -138,13 +138,23 @@ healthy ledger, and entry 1 alone does not tell them apart. Before anything else
 the CLI reads the entry at the anchor's `SEQ` and compares its hash.
 
 - It matches: the command runs.
-- It is missing or different: finding `target_anchor_mismatch`, and nothing else
-  is read.
+- It is missing: the CLI lists `log/seq-` once to tell an empty target from one
+  that lacks this entry. If the listing is empty it reads the witness history
+  too.
 - Both stores are empty: unknown `no_ledger` and `target_unverified`, and the
   command does not run.
-- It cannot be read, or no anchor is set: unknown `target_unverified`. The
-  command runs, but nothing comes out `ok` and `freeze explain` gives no
-  all-clear.
+- It is different, or missing from a target that is not empty: finding
+  `target_anchor_mismatch`, and the command reads nothing more.
+- It cannot be read: unknown `target_unverified`. The command runs, but nothing
+  comes out `ok` and `freeze explain` gives no all-clear.
+
+`staging` and `production` require the anchor. A run without it is `usage`,
+before any request. `local` takes none, so a local run shows nothing about which
+ledger it reached.
+
+What the anchor entry showed counts as seen. The command holds every later look
+at the ledger to it, so an anchor entry that is gone or changed afterwards is
+damage, and an anchor that is a `COMMIT` stays binding.
 
 Set it from the `record` line of `ledger head`, taken from a run you trust, and
 refresh it after releases.
@@ -152,8 +162,10 @@ refresh it after releases.
 **What this does not prove.** The settings are well formed, the bucket names
 match the environment and the log holds the recorded head. None of that shows
 that the account, the endpoint and the two buckets are the approved ones: a copy
-of the ledger made after the anchor looks the same. Independent verification of
-both destinations needs trusted values from outside the CLI. It is not built.
+of the ledger made after the anchor looks the same. The repository holds no
+accepted values to compare with. The CLI takes the settings from the protected
+environment as they are: it refuses to run when one is missing, takes none from
+the command line and prints none.
 
 ### `local`
 
@@ -322,11 +334,16 @@ runtime.
 read-only wrappers. It adds decryption, payload contents and baselines, and
 prints counts only.
 
-One failure is tried again, five seconds later. The replay reads the witness
+One failure may be tried again, five seconds later. The replay reads the witness
 before it lists the log, so a baseline written in between points past the head it
 holds, and `reconstruct()` answers "Invalid baseline checkpoint"
-(`checkpoint_invalid`). Every other failure stays in the result at once: a read
-that failed after the client's own retries, a refused key, damage.
+(`checkpoint_invalid`). The same answer also means a malformed snapshot or a
+witness that went backwards. So the CLI tries again only when a second read of
+the witness shows that another writer moved it forward: it is longer than the one
+the replay read, and every record of that one is still in it, unchanged.
+Otherwise it is a finding. What the first attempt read is held against the
+second. Every other failure stays in the result at once: a read that failed after
+the client's own retries, a refused key, damage.
 
 What a replay saw of work on its way binds the answer as much as the walk does. A
 `COMMIT` it reports as pending that the walk did not see is a finding
@@ -363,10 +380,13 @@ One run, both stores, every retry, second look and replay pass together:
 | Requests in flight, each until its body has been read or dropped | 16 |
 | Time, one deadline for the whole run | 15 minutes |
 
-The deadline is counted from when the stores are built to the end of the last
-response body, waits between reads included. When it passes, what is in flight is
-cut off and the run does not answer `ok`. Nothing is still running when the report
-is made. When a limit runs out no new request starts, the report carries
+The deadline is counted from when the stores are built, and covers the last
+response body, the waits between reads and building the verdict: the time is
+checked once more after the verdict is decided, and a run past it gives no verdict
+to act on. When it passes, what is in flight is cut off and the run does not
+answer `ok`. Cancellation has finished before the report is printed: every
+request that was cut off has settled and every body that was dropped has been
+cancelled. When a limit runs out no new request starts, the report carries
 `read_budget_requests`, `_pages`, `_bytes` or `_time` as an unknown, and findings
 already made stand. A list that was not completed is `null`, never a partial list shown
 as complete. The limits are tested with each one set low, at every request count
@@ -426,8 +446,10 @@ finding. Only the anchor catches another ledger.
 
 ## `freeze explain`
 
-It reads both locks and walks the ledger. Then, for the operation the lease
-names, it reads the decision object again, and reads the locks again.
+It reads both locks and walks the ledger. Then, for the operation the first read
+of the lease named, it reads the decision object again. Only after that does it
+read both locks a last time, so a lock that moved during any other read is seen
+and reported.
 
 **A takeover** names the operation it took over behind `rb-op-`, and can be taken
 over in turn. An operation may also have been named that way to begin with, so
@@ -526,7 +548,7 @@ must do.
 | --- | --- |
 | A protected environment, read-only keys, no writes | The CLI attempts no write. The environment, its rules and the keys are planned and not verified. |
 | Verify the ledger and both destinations | **Partly.** The settings are checked and the anchor checks Log A. Witness B is checked against the log, so an empty or foreign one shows as findings. That both are the approved destinations is not verified. `lease show` does not read Witness B. |
-| Any failed witness read fails the inspection | Met, also when a later read in the same run works, and in a replay. |
+| Any failed witness read fails the inspection | Met, also when a later read in the same run works, and in a replay. The one replay failure that is tried again is not a failed read, and needs a witness that moved forward. |
 | `reconstruct()` with the production cipher | **Not met.** The Lead ruled that this version never holds the payload key. |
 | A full `audit()` of a signed ledger | Not in this version. |
 | Report a lock only after validating it | Met. |
@@ -687,9 +709,8 @@ socket to check that a request that hangs is given up on time.
 | --- | --- | --- |
 | The workflow file above | Lead | The CLI runs only locally. |
 | `bin` and a `./cli` export in `package.json` | Lead | Run `node dist/cli/bin.js`. |
-| The prefix and anchor variables in both environments | Lead | Live runs are refused without a prefix, and unverified without an anchor. |
+| The prefix and anchor variables in both environments | Lead | Live runs are refused without either. |
 | The checkpoint ledger ID and public key variables in both environments | Lead | No live command starts without them. |
-| Trusted values for the two destinations, to compare the settings with | Lead | The account, endpoint and buckets are not independently verified. |
 | Read-only keys in both environments | Owner | The workflow cannot run. |
 
 ## Later
