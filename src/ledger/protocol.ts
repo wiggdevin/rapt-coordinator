@@ -1,5 +1,6 @@
 import type { LogAEntry, WitnessHead } from "../contract/jan-v1-contract.js";
-import { LogAEntrySchema } from "../contract/jan-v1-contract.js";
+import { z } from "zod";
+import { LogAEntrySchema, RestrictingOpTypeSchema, type RestrictingOpType } from "../contract/jan-v1-contract.js";
 import { canonicalJson, sha256Hex, type ConditionalObjectStore, type WitnessStore } from "./wal.js";
 import { LedgerCache, type CacheEvent } from "./cache.js";
 import { RecoveryFailClosedError, StorageUnavailableError } from "./errors.js";
@@ -29,8 +30,17 @@ export function checkIds(data: Record<string, unknown>) {
   }
 }
 
+export const RestrictPayloadSchemas: Record<RestrictingOpType, z.ZodTypeAny> = {
+  WITHDRAW_EDITION: z.object({ edition_id: z.string().min(1) }).passthrough(),
+  WITHDRAW_COPY: z.object({ copy_id: z.string().min(1) }).passthrough(),
+  DELETE_ORDER: z.object({ order_id: z.string().min(1) }).passthrough(),
+  EPOCH_INCREMENT: z.object({ new_epoch: z.number().int().positive() }).passthrough(),
+};
+
 export function checkEpoch(entry: Pick<LogAEntry, "op_type" | "epoch" | "payload">) {
-  if (entry.op_type === "EPOCH_INCREMENT" && !(entry.epoch >= Number(entry.payload?.new_epoch))) {
+  if (entry.op_type !== "EPOCH_INCREMENT") return;
+  const next = entry.payload?.new_epoch;
+  if (typeof next !== "number" || !Number.isSafeInteger(next) || next < 1 || next > entry.epoch) {
     throw new RecoveryFailClosedError("Invalid epoch increment");
   }
 }
@@ -40,6 +50,10 @@ function decode(body: string) {
     const entry = LogAEntrySchema.parse(JSON.parse(body));
     checkIds(entry);
     checkEpoch(entry);
+    if (entry.kind === "RESTRICT") {
+      const type = RestrictingOpTypeSchema.parse(entry.op_type);
+      RestrictPayloadSchemas[type].parse(entry.payload);
+    }
     if (entry.payload) checkIds(entry.payload);
     const { entry_hash, ...rest } = entry;
     if (sha256Hex(canonicalJson(rest)) !== entry_hash) throw new RecoveryFailClosedError("Corrupt entry_hash");
@@ -62,10 +76,20 @@ export class LogReader {
   private prefix: LogAEntry[] = [];
 
   private knownHead?: WitnessHead;
+  // A truncated log is evidence of loss even though its missing entry
+  // prevents us from accepting the witness hash as a verified head.
+  private truncated = false;
 
   constructor(private readonly log: ConditionalObjectStore, private readonly witness: WitnessStore,
     onCacheEvent?: (event: CacheEvent) => void) {
     this.cache = new LedgerCache(log, witness, onCacheEvent);
+  }
+
+  discardPrimedCache() {
+    if (!this.cache.discard()) return false;
+    this.knownHead = undefined;
+    this.prefix = [];
+    return true;
   }
 
   remember(entries: LogAEntry[]) {
@@ -95,7 +119,6 @@ export class LogReader {
       incremental = false;
       head = this.knownHead;
     }
-    if (head) this.witnessed(head);
     const cached = this.prefix;
     const prior = incremental ? cached : [];
     const skip = Math.max(0, Math.min(prior.length, verifyFrom) - 1);
@@ -121,7 +144,10 @@ export class LogReader {
       if (entry.epoch < (prev?.epoch ?? 0)) throw new RecoveryFailClosedError(`Epoch regression at seq ${entry.seq}`);
       entries.push(entry);
     }
-    if (head && head.seq > entries.length) throw new RecoveryFailClosedError("Log A truncated behind Witness B");
+    if ((head && head.seq > entries.length) || (unavailable && this.truncated)) {
+      this.truncated = true;
+      throw new RecoveryFailClosedError("Log A truncated behind Witness B");
+    }
     if (unavailable) {
       if (head) checkWitness(entries[head.seq - 1], head);
     } else if (this.witness.getHistory) {
@@ -130,6 +156,8 @@ export class LogReader {
       checkWitness(entries[head.seq - 1], head);
       history.push(...entries.slice(0, head.seq).map(toWitness));
     }
+    if (!unavailable) this.truncated = false;
+    if (head) this.witnessed(head);
     // A full read may discover that an unwitnessed COMMIT was lost. Drop
     // its cached slot only after checking B, without racing a fresher reader.
     if (!incremental && this.prefix === cached) this.prefix = entries;

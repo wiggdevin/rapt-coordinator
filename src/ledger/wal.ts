@@ -18,7 +18,7 @@ import { acquireReconcileLock } from "./lease.js";
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
 import type { CacheEvent } from "./cache.js";
 export type { CacheEvent, SerializedBaselineSnapshot };
-import { checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, toWitness, type Prefix } from "./protocol.js";
+import { RestrictPayloadSchemas, checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, toWitness, type Prefix } from "./protocol.js";
 
 export class PreconditionFailedError extends Error {
   readonly status = 412;
@@ -126,13 +126,6 @@ export function decisionKey(opId: string): string {
 function payloadKey(opId: string, digest: string): string {
   return `payloads/${opId}-${digest}.json`;
 }
-
-const RestrictPayloadSchemas: Record<RestrictingOpType, z.ZodTypeAny> = {
-  WITHDRAW_EDITION: z.object({ edition_id: z.string().min(1) }).passthrough(),
-  WITHDRAW_COPY: z.object({ copy_id: z.string().min(1) }).passthrough(),
-  DELETE_ORDER: z.object({ order_id: z.string().min(1) }).passthrough(),
-  EPOCH_INCREMENT: z.object({ new_epoch: z.number().int().positive() }).passthrough(),
-};
 
 function parseDecision(body: string) {
   try {
@@ -587,10 +580,13 @@ export class TwoPhaseLedger {
     const { cache } = this.reader;
     const missingCache = await cache.prime(this.options.cipher);
     try {
-      return await this.replay(missingCache);
+      const result = await this.replay(missingCache);
+      // The anchor alone cannot vouch for cached decisions and payloads.
+      cache.accept();
+      return result;
     } catch (error) {
       if (!(error instanceof RecoveryFailClosedError) || error instanceof StorageAuthError ||
-          error instanceof StorageUnavailableError || !cache.discard()) throw error;
+          error instanceof StorageUnavailableError || !this.reader.discardPrimedCache()) throw error;
       return this.replay();
     }
   }
@@ -725,7 +721,6 @@ export class TwoPhaseLedger {
       if (e.kind === "RESTRICT") {
         const p = e.payload ?? {};
         const opType = RestrictingOpTypeSchema.parse(e.op_type);
-        RestrictPayloadSchemas[opType].parse(p);
         if (opType === "WITHDRAW_EDITION") {
           const edId = String(p.edition_id);
           state.withdrawnEditions.add(edId);

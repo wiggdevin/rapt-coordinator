@@ -38,6 +38,10 @@ export class LedgerCache {
     try { void Promise.resolve(this.onEvent?.(event)).catch(() => {}); } catch {}
   }
 
+  accept() {
+    this.#anchor = undefined;
+  }
+
   discard() {
     if (!this.#anchor) return false;
     const { seq, size } = this.#anchor;
