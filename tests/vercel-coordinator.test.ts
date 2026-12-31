@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { createStoresFromEnv } from "../src/config/index.js";
+import { releaseLease } from "../src/ledger/lease.js";
+import { fakeStores, runtime } from "./storage/fakes.js";
+import { describe, expect, it, vi } from "vitest";
 import {
-  IncompatibleShellError,
+  IncompatibleShellError, SHELL_LEASE_KEY,
   PrimaryPublicationAdapter,
   PublicationRejectedError,
   RevokedTokenError,
@@ -11,8 +14,8 @@ import {
   compareSemver,
 } from "../src/coordinator/vercel.js";
 import {
-  InMemoryObjectStore,
-  InMemoryWitnessStore,
+  InMemoryObjectStore, PlaintextTestCipher, PreconditionFailedError,
+  InMemoryWitnessStore, StorageUnavailableError,
   TwoPhaseLedger,
   sha256Hex,
 } from "../src/ledger/wal.js";
@@ -97,11 +100,13 @@ class FakeVercelApiClient implements VercelApiClient {
   }
 }
 
-describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs", () => {
+describe.each([
+  { name: "memory", stores: () => ({ logA: new InMemoryObjectStore(), witnessB: new InMemoryWitnessStore() }) },
+  { name: "R2 + B2", stores: () => fakeStores() },
+])("SerializedShellCoordinator $name", ({ stores }) => {
   it("executes coordinated forward publication and auto-reverts shell on concurrent withdrawal", async () => {
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -133,7 +138,7 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
         pollIntervalMs: 0,
         retryBackoffMs: 0,
         primary,
-        approval: {
+        approval: Object.freeze({
           approval_id: "appr-fwd-1",
           edition_id: "date-book-v1",
           release_epoch: 1,
@@ -148,21 +153,22 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
           approver_id: "devin-passkey",
           pre_signed_rollback_targets: ["dpl-A"],
           nonce: "n1",
+          issued_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           signature: "sig-ok",
-        },
+        }),
       }),
     ).rejects.toBeInstanceOf(PublicationRejectedError);
 
     expect(vercel.productionDeploymentId).toBe("dpl-A"); // Cleanly reverted!
     expect(await coord.readLease()).toBeNull();
+    expect(JSON.parse((await store.get(SHELL_LEASE_KEY))!.body).state).toBe("released");
     expect((await ledger.getDecision("op-fwd-1"))?.record.decision).toBe("ABORT");
   });
 
   it("handles pre-PROPOSE vs post-PROPOSE ABORT accurately and refuses unwitnessed EPOCH_INCREMENT or failed rollback", async () => {
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -221,9 +227,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
   });
 
   it("blocks rollback even when primaryDbRecovered=true unless primaryPointerActivatedAndApprovalConsumed=true", async () => {
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -282,9 +287,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
     expect(compareSemver("1.0.0", "1.0.0-rc.1")).toBeGreaterThan(0);
     expect(compareSemver("2.0.0", "1.9.9")).toBeGreaterThan(0);
 
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
     const baseline = await vercel.getSettlementInfo("prj_rapt", "tok-old");
@@ -321,9 +325,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
   });
 
   it("aborts post-PROPOSE and rolls back shell if withdrawal occurs between PROPOSE and COMMIT", async () => {
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -364,7 +367,7 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
         pollIntervalMs: 0,
         retryBackoffMs: 0,
         primary,
-        approval: {
+        approval: Object.freeze({
           approval_id: "appr-postprop",
           edition_id: "date-book-v1",
           release_epoch: 1,
@@ -379,14 +382,16 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
           approver_id: "devin-passkey",
           pre_signed_rollback_targets: ["dpl-A"],
           nonce: "n2",
+          issued_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           signature: "sig-ok",
-        },
+        }),
       }),
     ).rejects.toBeInstanceOf(PublicationRejectedError);
 
     expect(vercel.productionDeploymentId).toBe("dpl-A"); // Shell rolled back cleanly!
     expect(await coord.readLease()).toBeNull();
+    expect(JSON.parse((await store.get(SHELL_LEASE_KEY))!.body).state).toBe("released");
     const dec = await ledger.getDecision("op-fwd-postprop");
     expect(dec?.record.decision).toBe("ABORT");
     expect(dec?.record.ref_seq).toBeDefined();
@@ -397,9 +402,8 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
     expect(compareSemver("1.0.0-rc.10", "1.0.0-rc.2")).toBeGreaterThan(0);
     expect(compareSemver("1.0.0-1", "1.0.0-alpha")).toBeLessThan(0);
 
-    const store = new InMemoryObjectStore();
-    const witness = new InMemoryWitnessStore();
-    const ledger = new TwoPhaseLedger(store, witness);
+    const { logA: store, witnessB: witness } = stores();
+    const ledger = new TwoPhaseLedger(store, witness, { cipher: new PlaintextTestCipher() });
     const vercel = new FakeVercelApiClient();
     const coord = new SerializedShellCoordinator("prj_rapt", vercel, store, ledger);
 
@@ -482,4 +486,252 @@ describe("SerializedShellCoordinator — Hardened Astra 6.3 Criterion 1 Proofs",
     expect(queriedApprovals).toEqual(["appr-target-400"]);
     expect(res.status).toBe("blocked_pending_primary_activation");
   });
+});
+
+it("recovers a lost lease ACK and fences a stale release without DELETE", async () => {
+  const { fake, env } = fakeStores();
+  const { logA, witnessB, cipher } = createStoresFromEnv(env, {
+    ...runtime, fetch: async (req) => {
+      const result = await fake.fetch(req);
+      if (req.method === "PUT" && result.ok) throw new Error("lost ACK");
+      return result;
+    },
+  });
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  const coord = new SerializedShellCoordinator("fixture", new FakeVercelApiClient(), logA, ledger, runtime.now);
+  const args = { holderId: "holder", tokenId: "fixture", intent: {
+    intent_id: "attempt", op_id: "op", publication_rev: 1, expected_epoch: 1,
+    action: "PROMOTE" as const, prev_deployment_id: "a", target_deployment_id: "b",
+    prev_last_alias_request: null, started_at: runtime.now().toISOString(),
+  } };
+  const first = await coord.acquireLease(args);
+  await expect(coord.acquireLease({ ...args, holderId: "other" })).rejects.toBeInstanceOf(PreconditionFailedError);
+  await releaseLease(logA, SHELL_LEASE_KEY, 1, first.etag);
+  expect(await coord.readLease()).toBeNull();
+  const second = await coord.acquireLease(args);
+  expect(second.lease.lease_generation).toBe(2);
+  await expect(releaseLease(logA, SHELL_LEASE_KEY, 1, first.etag)).rejects.toBeInstanceOf(PreconditionFailedError);
+  expect(await coord.readLease()).toEqual(second);
+  expect(fake.requests.some((r) => r.method === "DELETE")).toBe(false);
+});
+
+function publication() {
+  const { fake, logA, witnessB, cipher } = fakeStores();
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  const provider = new FakeVercelApiClient();
+  const coord = new SerializedShellCoordinator("fixture", provider, logA, ledger);
+  let consumed = false;
+  const primary: PrimaryPublicationAdapter = {
+    async validatePreconditions() { return { ok: true }; },
+    async activatePointerAndConsumeApproval(p) {
+      expect(await coord.readLease()).not.toBeNull();
+      consumed = p.approvalId === "approval" && p.editionId === "ed" && p.bundleSha256 === sha256Hex("bundle");
+    },
+    async isPointerActivatedAndApprovalConsumed() { return consumed; },
+    async revertEditionPointersBeforeShellRollback() {},
+  };
+  const forward = () => coord.executeForwardPublication({
+    holderId: "owner", tokenId: "tok-old", token: "tok-old", opId: "forward", intentId: "intent",
+    minShellVersion: "1.0.0", publicationRev: 1, pollIntervalMs: 0, retryBackoffMs: 0, primary,
+    approval: {
+      approval_id: "approval", edition_id: "ed", release_epoch: 1, git_sha: "abc1234", deployment_id: "dpl-B",
+      env_config_digest: sha256Hex("env"), bundle_sha256: sha256Hex("bundle"), release_rev: 1, rights_rev: 1,
+      receipt_id: "receipt", proposer_id: "author", approver_id: "owner", pre_signed_rollback_targets: ["dpl-A"],
+      ...{ issued_at: new Date().toISOString() },
+      nonce: "nonce", expires_at: new Date(Date.now() + 3600000).toISOString(), signature: "fixture",
+    },
+  });
+  const recover = (adapter?: PrimaryPublicationAdapter, recovered = true) => coord.recoverOrEmergencyRollback({
+    newHolderId: "owner", newTokenId: "tok-new", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
+    rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
+    activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
+  });
+  return { fake, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+}
+
+it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
+  const { fake, ledger, provider, coord, primary, forward, consumed } = publication();
+  const commit = ledger.commitGrant.bind(ledger);
+  ledger.commitGrant = async params => {
+    const result = await commit(params);
+    await ledger.recordRestriction({ op_type: "WITHDRAW_EDITION", epoch: 1, op_id: "withdraw", payload: { edition_id: "ed" } });
+    return result;
+  };
+  if (mode !== "success") primary.activatePointerAndConsumeApproval = async () => {
+    if (mode === "throws") throw new Error("primary unavailable");
+  };
+  await expect(forward()).rejects.toThrow();
+  expect(consumed()).toBe(mode === "success");
+  expect((await coord.readLease()) !== null).toBe(mode !== "success");
+  expect((await ledger.reconstruct()).withdrawnEditions.has("ed")).toBe(true);
+  expect(provider.productionDeploymentId).toBe("dpl-B");
+  expect(fake.requests.some(r => r.method === "DELETE")).toBe(false);
+});
+
+it.each(["repaired", "pending", "inactive"])("rechecks a late COMMIT before rollback (%s)", async mode => {
+  const { ledger, coord, fake, forward, recover, provider } = publication();
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const reconcile = ledger.reconcilePendingDecisions.bind(ledger);
+  let calls = 0;
+  ledger.reconcilePendingDecisions = async epoch => {
+    if (++calls === 1) {
+      const result = await reconcile(epoch);
+      await ledger.writeAtomicDecision({ op_id: "forward", decision: "COMMIT", ref_seq: 1 });
+      return result;
+    }
+    return mode === "pending" ? { drivenCommits: [], drivenAborts: [] } : reconcile(epoch);
+  };
+  if (mode === "inactive") {
+    const reconstruct = ledger.reconstruct.bind(ledger);
+    ledger.reconstruct = async () => ({ ...await reconstruct(), editions: new Map() });
+  }
+  if (mode === "repaired") {
+    expect((await recover()).status).toBe("rolled_back");
+    expect(calls).toBe(2);
+    expect((await ledger.reconstruct()).pendingLogACommits.size).toBe(0);
+    expect(fake.requests.some(r => r.method === "DELETE")).toBe(false);
+  } else {
+    await expect(recover()).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(await coord.readLease()).not.toBeNull();
+    expect(provider.rollbackCalls).toEqual([]);
+  }
+});
+
+it("releases a live publication by a marker only", async () => {
+  const { fake, forward } = publication();
+  expect((await forward()).status).toBe("LIVE_VERIFIED");
+  expect(JSON.parse(fake.r2.get(SHELL_LEASE_KEY)!.body).state).toBe("released");
+});
+
+it("leaves a marker on a terminal failed promotion", async () => {
+  const { provider, forward, fake } = publication();
+  const promote = provider.promote.bind(provider);
+  provider.promote = async (...args) => {
+    const result = await promote(...args);
+    provider.lastAliasRequest!.jobStatus = "failed";
+    provider.productionDeploymentId = "dpl-A";
+    return result;
+  };
+  await expect(forward()).rejects.toBeInstanceOf(PublicationRejectedError);
+  expect(JSON.parse(fake.r2.get(SHELL_LEASE_KEY)!.body).state).toBe("released");
+});
+
+it("recovers a witnessed pointer withdrawn between PROPOSE and COMMIT after a primary crash", async () => {
+  const { ledger, coord, forward, primary, recover, provider } = publication();
+  const commit = ledger.commitGrant.bind(ledger);
+  ledger.commitGrant = async params => {
+    await ledger.recordRestriction({ op_type: "WITHDRAW_EDITION", epoch: 1, op_id: "withdraw", payload: { edition_id: "ed" } });
+    return commit(params);
+  };
+  primary.activatePointerAndConsumeApproval = async () => { throw new Error("primary down"); };
+  await expect(forward()).rejects.toThrow("primary down");
+  const checkDenied = async () => {
+    const state = await ledger.reconstruct();
+    expect(state.withdrawnEditions.has("ed")).toBe(true);
+    expect(state.editions.has("ed")).toBe(false);
+  };
+  expect((await ledger.reconstruct()).witnessedSeq).toBe(3);
+  await checkDenied();
+  expect((await recover(primary)).status).toBe("blocked_pending_primary_activation");
+  expect(provider.rollbackCalls).toEqual([]);
+  expect(await coord.readLease()).not.toBeNull();
+  await checkDenied();
+  primary.isPointerActivatedAndApprovalConsumed = async id => id === "approval";
+  expect((await recover(primary)).status).toBe("rolled_back");
+  expect(await coord.readLease()).toBeNull();
+  await checkDenied();
+});
+
+it.each(["bundle", "approval", "unconsumed", "missing", "unwitnessed"])("freezes on %s COMMIT evidence", async fault => {
+  const { ledger, forward, primary, recover, coord, provider } = publication();
+  primary.activatePointerAndConsumeApproval = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const reconstruct = ledger.reconstruct.bind(ledger);
+  ledger.reconstruct = async () => {
+    const state = await reconstruct();
+    const pointer = state.editions.get("ed")!;
+    if (fault === "bundle") pointer.bundle_sha256 = sha256Hex("different");
+    if (fault === "approval") {
+      pointer.approval_id = "other";
+      state.consumedApprovals.add("other");
+    }
+    if (fault === "unconsumed") state.consumedApprovals.clear();
+    if (fault === "unwitnessed") state.witnessedSeq = 1;
+    return state;
+  };
+  if (fault === "missing") ledger.findSequencedDecisionForOp = async () => null;
+  await expect(recover()).rejects.toBeInstanceOf(SettlementFreezeError);
+  expect(provider.rollbackCalls).toEqual([]);
+  expect(await coord.readLease()).not.toBeNull();
+});
+
+it("drives a COMMIT arriving between decision lookup and reconstruction and reports it while primary is down", async () => {
+  const { ledger, forward, recover, provider } = publication();
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const get = ledger.getDecision.bind(ledger);
+  ledger.getDecision = async id => {
+    const decision = await get(id);
+    ledger.getDecision = get;
+    await ledger.writeAtomicDecision({ decision: "COMMIT", op_id: id, ref_seq: 1 });
+    return decision;
+  };
+  expect(await recover(undefined, false)).toMatchObject({
+    status: "blocked_pending_primary_activation", drivenCommits: ["forward"],
+  });
+  expect(provider.rollbackCalls).toEqual([]);
+});
+
+it("rejects a release marker missing its nonce", async () => {
+  const { coord, fake } = publication();
+  fake.r2.set(SHELL_LEASE_KEY, { body: JSON.stringify({ state: "released", generation: 1 }), etag: '"marker"' });
+  await expect(coord.readLease()).rejects.toMatchObject({ name: "RecoveryFailClosedError" });
+});
+
+it.each([
+  ["orphan", false, true], ["sequenced", false, false], ["sequenced", false, true],
+  ["orphan", true, true], ["sequenced", true, false],
+] as const)("honours a late %s COMMIT (witness offline %s, activated %s)", async (mode, offline, activated) => {
+  const { ledger, forward, fake, provider, coord } = publication();
+  const commit = ledger.commitGrant.bind(ledger);
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const reconstruct = vi.spyOn(ledger, "reconstruct");
+  const abort = vi.spyOn(ledger, "abortGrant");
+  const get = ledger.getDecision.bind(ledger);
+  let reconstructedBeforeDecision = false;
+  ledger.getDecision = async id => {
+    const result = await get(id);
+    ledger.getDecision = get;
+    reconstructedBeforeDecision = reconstruct.mock.calls.length > 0;
+    if (mode === "orphan") await ledger.writeAtomicDecision({ decision: "COMMIT", op_id: id, ref_seq: 1 });
+    else await commit({ epoch: 1, op_id: id, ref_seq: 1 });
+    fake.unavailable = offline;
+    return result;
+  };
+  const recovery = coord.recoverOrEmergencyRollback({
+    newHolderId: "owner", newTokenId: "tok-new", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
+    rollbackTargetShellVersion: activated ? "1.0.0" : "0.9.0", primaryDbRecovered: activated,
+    primaryPointerActivatedAndApprovalConsumed: activated, activeEditionMinShellVersions: ["1.0.0"],
+    pollIntervalMs: 0, retryBackoffMs: 0,
+  });
+  if (offline) await expect(recovery).rejects.toBeInstanceOf(StorageUnavailableError);
+  else expect((await recovery).status).toBe(activated ? "rolled_back" : "blocked_pending_primary_activation");
+  expect(reconstructedBeforeDecision).toBe(true);
+  expect(abort).not.toHaveBeenCalled();
+  if (offline || !activated) {
+    expect(provider.rollbackCalls).toEqual([]);
+    expect(await coord.readLease()).not.toBeNull();
+  } else expect(await coord.readLease()).toBeNull();
+});
+
+it("skips abortGrant when recovery observes an existing ABORT", async () => {
+  const { ledger, forward, recover } = publication();
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  await ledger.abortGrant({ epoch: 1, op_id: "forward", ref_seq: 1 });
+  const abort = vi.spyOn(ledger, "abortGrant");
+  expect((await recover()).status).toBe("rolled_back");
+  expect(abort).not.toHaveBeenCalled();
 });

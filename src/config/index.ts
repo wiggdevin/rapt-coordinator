@@ -1,0 +1,85 @@
+import { inspect } from "node:util";
+import { AesGcmPayloadCipher, RecoveryFailClosedError } from "../ledger/wal.js";
+import { B2WitnessStore, R2ObjectStore, type S3Options, type StorageRuntime } from "../storage/index.js";
+import { validatePath } from "../storage/s3.js";
+
+export const requiredStorageVariables = [
+  "RAPT_ENVIRONMENT", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY",
+  "WAL_AES_GCM_KEY_HEX", "CLOUDFLARE_ACCOUNT_ID", "R2_BUCKET_WAL", "WITNESS_B_ENDPOINT",
+  "WITNESS_B_BUCKET", "WITNESS_B_REGION",
+] as const;
+
+type RequiredVariable = typeof requiredStorageVariables[number];
+export type StorageEnvironment = Partial<Record<RequiredVariable | "RAPT_STORE_PREFIX" | "WAL_AES_GCM_KEY_ID" | "WAL_AES_GCM_HISTORICAL_KEYS_JSON", string>>;
+
+function redact(config: S3Options) {
+  return Object.defineProperties(config, {
+    toJSON: { value: () => "[redacted]" },
+    [inspect.custom]: { value: () => "[redacted]" },
+  });
+}
+
+export function readStorageConfig(env: StorageEnvironment = process.env) {
+  function required(name: RequiredVariable): string {
+    const value = env[name];
+    if (!value?.trim()) throw new RecoveryFailClosedError(`Missing ${name}`);
+    if (/\s/.test(value)) throw new RecoveryFailClosedError(`Invalid ${name}`);
+    return value;
+  }
+  for (const name of requiredStorageVariables) required(name);
+  const environment = required("RAPT_ENVIRONMENT");
+  if (environment !== "staging" && environment !== "production") throw new RecoveryFailClosedError("Invalid RAPT_ENVIRONMENT");
+  for (const name of ["R2_BUCKET_WAL", "WITNESS_B_BUCKET"] as const) {
+    const parts = required(name).toLowerCase().split(/[._-]/);
+    const mixed = environment === "staging"
+      ? parts.some(part => /prod|prd|live/.test(part))
+      : parts.includes("staging");
+    if (!parts.includes(environment) || mixed) {
+      throw new RecoveryFailClosedError(`Environment mismatch for ${name}`);
+    }
+  }
+  const key = required("WAL_AES_GCM_KEY_HEX");
+  if (!/^[0-9a-f]{64}$/i.test(key)) throw new RecoveryFailClosedError("Invalid WAL_AES_GCM_KEY_HEX");
+  const account = required("CLOUDFLARE_ACCOUNT_ID");
+  if (!/^[a-z0-9-]+$/i.test(account)) throw new RecoveryFailClosedError("Invalid CLOUDFLARE_ACCOUNT_ID");
+  const prefix = env.RAPT_STORE_PREFIX ?? "";
+  try {
+    if (/^\/|\/\/|\s/.test(prefix)) throw new Error();
+    validatePath(prefix);
+  } catch {
+    throw new RecoveryFailClosedError("Invalid RAPT_STORE_PREFIX");
+  }
+  const endpoint = required("WITNESS_B_ENDPOINT");
+  if (!/^https:\/\/[a-z0-9.-]+\/?$/i.test(endpoint)) throw new RecoveryFailClosedError("Invalid WITNESS_B_ENDPOINT");
+  const r2: S3Options = {
+    endpoint: `https://${account}.r2.cloudflarestorage.com`, region: "auto",
+    bucket: required("R2_BUCKET_WAL"), prefix,
+    accessKeyId: required("R2_ACCESS_KEY_ID"), secretAccessKey: required("R2_SECRET_ACCESS_KEY"),
+  };
+  const b2: S3Options = {
+    endpoint, region: required("WITNESS_B_REGION"), bucket: required("WITNESS_B_BUCKET"), prefix,
+    accessKeyId: required("WITNESS_B_ACCESS_KEY_ID"), secretAccessKey: required("WITNESS_B_SECRET_ACCESS_KEY"),
+  };
+  const active = env.WAL_AES_GCM_KEY_ID || "default";
+  if (!/^[a-z0-9_.-]+$/i.test(active)) throw new RecoveryFailClosedError("Invalid WAL_AES_GCM_KEY_ID");
+  const keys = new Map([[active, Buffer.from(key, "hex")]]);
+  if (env.WAL_AES_GCM_HISTORICAL_KEYS_JSON) {
+    try {
+      const historical = JSON.parse(env.WAL_AES_GCM_HISTORICAL_KEYS_JSON);
+      if (!historical || typeof historical !== "object" || Array.isArray(historical)) throw new Error();
+      for (const [kid, value] of Object.entries(historical)) {
+        if (kid === active || !/^[a-z0-9_.-]+$/i.test(kid) ||
+            typeof value !== "string" || !/^[0-9a-f]{64}$/i.test(value)) throw new Error();
+        keys.set(kid, Buffer.from(value, "hex"));
+      }
+    } catch {
+      throw new RecoveryFailClosedError("Invalid WAL_AES_GCM_HISTORICAL_KEYS_JSON");
+    }
+  }
+  return { r2: redact(r2), b2: redact(b2), cipher: new AesGcmPayloadCipher(keys, environment, active) };
+}
+
+export function createStoresFromEnv(env: StorageEnvironment = process.env, runtime?: StorageRuntime) {
+  const { r2, b2, cipher } = readStorageConfig(env);
+  return { logA: new R2ObjectStore(r2, runtime), witnessB: new B2WitnessStore(b2, runtime), cipher };
+}

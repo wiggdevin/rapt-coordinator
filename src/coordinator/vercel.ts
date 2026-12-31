@@ -7,7 +7,8 @@ import {
   VercelAliasRequest,
   VercelAliasRequestSchema,
 } from "../contract/jan-v1-contract.js";
-import { ConditionalObjectStore, TwoPhaseLedger } from "../ledger/wal.js";
+import { writeLease, releaseLease, releasedGeneration } from "../ledger/lease.js";
+import { ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
 
 export const SHELL_LEASE_KEY = "locks/shell-mutation.json";
 export const VERCEL_STALE_JOB_MS = 3 * 60 * 1000;
@@ -196,22 +197,25 @@ export class SerializedShellCoordinator {
     intent: ShellMutationIntent;
     ttlMs?: number;
   }): Promise<{ lease: ExternalShellLease; etag: string }> {
+    const prior = await this.leaseStore.get(SHELL_LEASE_KEY);
+    const generation = prior ? releasedGeneration(prior.body) : 0;
+    if (generation === null) throw new PreconditionFailedError("Shell lease held");
     const acquired = this.now();
     const lease: ExternalShellLease = ExternalShellLeaseSchema.parse({
-      lease_generation: 1,
+      lease_generation: generation + 1,
       holder_id: params.holderId,
       token_id: params.tokenId,
       acquired_at: acquired.toISOString(),
       expires_at: new Date(acquired.getTime() + (params.ttlMs ?? 5 * 60 * 1000)).toISOString(),
       intent: params.intent,
     });
-    const stored = await this.leaseStore.putIfAbsent(SHELL_LEASE_KEY, JSON.stringify(lease));
+    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, lease, prior?.etag);
     return { lease, etag: stored.etag };
   }
 
   async readLease(): Promise<{ lease: ExternalShellLease; etag: string } | null> {
     const stored = await this.leaseStore.get(SHELL_LEASE_KEY);
-    if (!stored) return null;
+    if (!stored || releasedGeneration(stored.body) !== null) return null;
     return {
       lease: ExternalShellLeaseSchema.parse(JSON.parse(stored.body)),
       etag: stored.etag,
@@ -350,7 +354,7 @@ export class SerializedShellCoordinator {
       started_at: this.now().toISOString(),
     };
 
-    const { etag } = await this.acquireLease({
+    const { lease, etag } = await this.acquireLease({
       holderId: params.holderId,
       tokenId: params.tokenId,
       intent,
@@ -369,7 +373,7 @@ export class SerializedShellCoordinator {
       pollIntervalMs: params.pollIntervalMs,
     });
     if (settled.outcome !== "succeeded" || settled.productionDeploymentId !== approval.deployment_id) {
-      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
       throw new PublicationRejectedError(`Vercel promote terminated with outcome=${settled.outcome}`);
     }
 
@@ -408,7 +412,7 @@ export class SerializedShellCoordinator {
       if (rbSettled.outcome !== "succeeded" || rbSettled.productionDeploymentId !== intent.prev_deployment_id) {
         throw new SettlementFreezeError(`Reversion rollback failed (${rbSettled.outcome}). Lease retained.`);
       }
-      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
       throw new PublicationRejectedError(`Concurrent invalidation after shell settle: ${postShellCheck.reason}`);
     }
 
@@ -460,7 +464,7 @@ export class SerializedShellCoordinator {
       if (rbSettled.outcome !== "succeeded" || rbSettled.productionDeploymentId !== intent.prev_deployment_id) {
         throw new SettlementFreezeError(`Post-PROPOSE reversion rollback failed (${rbSettled.outcome}). Lease retained.`);
       }
-      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
       throw new PublicationRejectedError(`Withdrawal occurred during WAL PROPOSE for ${approval.edition_id}`);
     }
 
@@ -477,11 +481,6 @@ export class SerializedShellCoordinator {
 
     // Re-check ledger withdrawal precedence AFTER witnessed COMMIT before reporting LIVE_VERIFIED!
     const postCommitState = await this.ledger.reconstruct();
-    if (postCommitState.withdrawnEditions.has(approval.edition_id)) {
-      await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
-      throw new PublicationRejectedError(`Edition ${approval.edition_id} withdrawn concurrently during COMMIT; never LIVE_VERIFIED.`);
-    }
-
     // Step 4: Idempotent primary DB activation & approval consumption
     await params.primary.activatePointerAndConsumeApproval({
       editionId: approval.edition_id,
@@ -492,7 +491,13 @@ export class SerializedShellCoordinator {
       approvalId: approval.approval_id,
     });
 
-    await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, etag);
+    if (!await params.primary.isPointerActivatedAndApprovalConsumed(approval.approval_id)) {
+      throw new SettlementFreezeError("Primary activation unconfirmed. Lease retained.");
+    }
+    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
+    if (postCommitState.withdrawnEditions.has(approval.edition_id)) {
+      throw new PublicationRejectedError(`Edition ${approval.edition_id} withdrawn concurrently during COMMIT; never LIVE_VERIFIED.`);
+    }
     return {
       status: "LIVE_VERIFIED",
       ledgerSeq: commit.entry.seq,
@@ -538,17 +543,35 @@ export class SerializedShellCoordinator {
     const reconciled = await this.ledger.reconcilePendingDecisions(intent.expected_epoch);
 
     // Step 3: MANDATORY §2.2 Global Gate — inspect atomic decision mutex for intent.op_id
-    const decObj = await this.ledger.getDecision(intent.op_id);
-    if (decObj && decObj.record.decision === "COMMIT") {
+    let state = await this.ledger.reconstruct();
+    let decObj = await this.ledger.getDecision(intent.op_id);
+    let sequenced = await this.ledger.findSequencedDecisionForOp(intent.op_id);
+    // A delayed holder may have sealed a mutex during the sequence scan.
+    if (!decObj && !sequenced) decObj = await this.ledger.getDecision(intent.op_id);
+    const hasCommit = decObj?.record.decision === "COMMIT" || sequenced?.kind === "COMMIT" ||
+      state.orphanedDecisions.get(intent.op_id)?.decision === "COMMIT" || state.pendingLogACommits.has(intent.op_id);
+    if (hasCommit) {
+      if (state.pendingLogACommits.has(intent.op_id) || sequenced?.kind !== "COMMIT" || sequenced.seq > state.witnessedSeq) {
+        const retry = await this.ledger.reconcilePendingDecisions(intent.expected_epoch);
+        reconciled.drivenCommits.push(...retry.drivenCommits);
+        state = await this.ledger.reconstruct();
+        sequenced = await this.ledger.findSequencedDecisionForOp(intent.op_id);
+      }
+      const payload = await this.ledger.getProposalPayload(intent.op_id);
+      const approvalId = typeof payload?.approval_id === "string" && payload.approval_id.trim() ? payload.approval_id : undefined;
+      const editionId = typeof payload?.edition_id === "string" ? payload.edition_id : undefined;
+      const pointer = editionId ? state.editions.get(editionId) : undefined;
+      // Withdrawal can suppress the pointer during replay without undoing the COMMIT.
+      const matches = pointer && pointer.approval_id === approvalId && pointer.bundle_sha256 === payload?.bundle_sha256;
+      if (state.pendingLogACommits.has(intent.op_id) || sequenced?.kind !== "COMMIT" || sequenced.seq > state.witnessedSeq ||
+          !approvalId || !state.consumedApprovals.has(approvalId) || !editionId ||
+          (!matches && !state.withdrawnEditions.has(editionId))) {
+        throw new SettlementFreezeError("COMMIT not confirmed for this pointer. Lease retained.");
+      }
       let verifiedActivated = false;
       if (params.primaryDbRecovered) {
         if (params.primary) {
-          const propPayload = await this.ledger.getProposalPayload(intent.op_id);
-          const committedApprovalId =
-            typeof propPayload?.approval_id === "string" ? propPayload.approval_id : undefined;
-          verifiedActivated = committedApprovalId
-            ? await params.primary.isPointerActivatedAndApprovalConsumed(committedApprovalId)
-            : false;
+          verifiedActivated = await params.primary.isPointerActivatedAndApprovalConsumed(approvalId);
         } else {
           verifiedActivated = Boolean(params.primaryPointerActivatedAndApprovalConsumed);
         }
@@ -560,7 +583,7 @@ export class SerializedShellCoordinator {
           holder_id: params.newHolderId,
           token_id: params.newTokenId,
         };
-        await this.leaseStore.putIfMatch(SHELL_LEASE_KEY, JSON.stringify(updated), etag);
+        await writeLease(this.leaseStore, SHELL_LEASE_KEY, updated, etag);
         return {
           status: "blocked_pending_primary_activation",
           opId: intent.op_id,
@@ -579,7 +602,7 @@ export class SerializedShellCoordinator {
     }
 
     // Step 5: If no decision exists yet, seal ABORT with ref_seq (if PROPOSE exists) OR ref_intent_id (pre-PROPOSE!)
-    if (!decObj) {
+    if (!decObj && !hasCommit) {
       const existingProp = await this.ledger.findProposalForOp(intent.op_id);
       await this.ledger.abortGrant({
         epoch: intent.expected_epoch,
@@ -613,7 +636,7 @@ export class SerializedShellCoordinator {
       expires_at: new Date(this.now().getTime() + 5 * 60 * 1000).toISOString(),
       intent: rollbackIntent,
     };
-    const updatedStored = await this.leaseStore.putIfMatch(SHELL_LEASE_KEY, JSON.stringify(nextLease), etag);
+    const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, etag);
 
     const epochRes = await this.ledger.recordRestriction({
       epoch: newEpoch,
@@ -651,7 +674,7 @@ export class SerializedShellCoordinator {
     }
 
     // Step 9: Release external lease ONLY after proven positive settlement on target deployment
-    await this.leaseStore.deleteIfMatch(SHELL_LEASE_KEY, updatedStored.etag);
+    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, nextLease.lease_generation, updatedStored.etag);
     return {
       status: "rolled_back",
       opId: intent.op_id,
