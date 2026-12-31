@@ -179,3 +179,42 @@ it("releases a shell lease by marker even if DELETE ignores its condition", asyn
   await ledger.reconcilePendingDecisions(1);
   expect(del).not.toHaveBeenCalled();
 });
+
+it("does not let a concurrent stale reconstruction drop a newly appended warm prefix", async () => {
+  const { fake, env } = fakeStores();
+  const after: (string | null)[] = [];
+  const stores = createStoresFromEnv(env, { ...runtime, fetch: req => {
+    const q = new URL(req.url).searchParams;
+    if (q.get("prefix") === "log/seq-") after.push(q.get("start-after"));
+    return fake.fetch(req);
+  } });
+  const ledger = new TwoPhaseLedger(stores.logA, stores.witnessB, { cipher });
+  await ledger.recordRestriction(restrict);
+  const put = stores.logA.putIfAbsent.bind(stores.logA);
+  const list = stores.logA.listObjects.bind(stores.logA);
+  let resume!: () => void;
+  let listed!: () => void;
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  const snapshot = new Promise<void>(resolve => { listed = resolve; });
+  let stale!: ReturnType<typeof ledger.reconstruct>;
+  stores.logA.putIfAbsent = async (key, body) => {
+    if (key === entryKey(2)) {
+      stores.logA.listObjects = async (...args) => {
+        const result = await list(...args);
+        if (args[0] === "log/seq-") {
+          listed();
+          await paused;
+        }
+        return result;
+      };
+      stale = ledger.reconstruct();
+      await snapshot;
+    }
+    return put(key, body);
+  };
+  await ledger.recordRestriction({ ...restrict, op_id: "second" });
+  resume();
+  await stale;
+  await ledger.recordRestriction({ ...restrict, op_id: "third" });
+  expect(after.at(-1)).toBe(entryKey(1));
+});

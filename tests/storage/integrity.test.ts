@@ -89,10 +89,10 @@ it("requires a cipher, copies and hides key material, binds context and supports
   // @ts-expect-error missing configuration also fails at runtime
   expect(() => new TwoPhaseLedger(log, witness)).toThrow(/cipher required/);
   const key = randomBytes(32);
-  const rotated = new AesGcmPayloadCipher(new Map([["old", key], ["current", randomBytes(32)]]), "current");
-  const old = new AesGcmPayloadCipher(key, "old");
-  key.fill(0);
+  const rotated = new AesGcmPayloadCipher(new Map([["old", key], ["current", randomBytes(32)]]), "staging", "current");
+  const old = new AesGcmPayloadCipher(key, "staging", "old");
   const body = old.encrypt("hello", grant);
+  key.fill(0);
   expect(rotated.decrypt(body, grant)).toBe("hello");
   expect(JSON.stringify(old)).toBe("{}");
   expect(inspect(old).includes("Buffer")).toBe(false);
@@ -103,7 +103,7 @@ it("requires a cipher, copies and hides key material, binds context and supports
     expect(() => rotated.decrypt(JSON.stringify({ ...JSON.parse(body), ...change }), grant)).toThrow(PayloadDecryptionError);
   }
   await new TwoPhaseLedger(log, witness, { cipher: old }).proposeGrant(grant);
-  await expect(new TwoPhaseLedger(log, witness, { cipher: new AesGcmPayloadCipher(randomBytes(32)) })
+  await expect(new TwoPhaseLedger(log, witness, { cipher: new AesGcmPayloadCipher(randomBytes(32), "staging") })
     .reconcilePendingDecisions(1)).rejects.toBeInstanceOf(PayloadDecryptionError);
 });
 
@@ -130,4 +130,98 @@ it("recognizes a restriction retried across a takeover epoch without moving its 
   expect((await open().reconstruct()).logASeq).toBe(2);
   await expect(open().recordRestriction({ ...restrict, epoch: 2, payload: { copy_id: "different" } }))
     .rejects.toBeInstanceOf(PreconditionFailedError);
+});
+
+it.each(["null", "{bad", ...["bad", 0, -1, 1.5, Number.MAX_SAFE_INTEGER].map(generation =>
+  JSON.stringify({ holder_id: "h", generation, expires_at: "2020-01-01T00:00:00Z" }))])(
+  "rejects malformed or exhausted reconcile generation (%#)", async body => {
+    const { log } = shared();
+    await log.putIfAbsent("locks/wal-reconcile.json", body);
+    await expect(acquireReconcileLock(log, runtime.now)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  });
+
+it("preserves truncation and attaches release failure", async () => {
+  const { ledger, log } = shared();
+  await ledger.proposeGrant(grant);
+  log._chaosDelete(entryKey(1));
+  const release = new StorageUnavailableError("release");
+  log.putIfMatch = async () => { throw release; };
+  await expect(ledger.reconcilePendingDecisions(1)).rejects.toMatchObject({ message: expect.stringMatching(/truncated/), cause: release });
+});
+
+it.each(["orphan", "tail"])("checks expiry before driving the %s", async kind => {
+  const { witness, log, ledger } = shared();
+  await ledger.proposeGrant(grant);
+  if (kind === "orphan") await ledger.writeAtomicDecision({ op_id: grant.op_id, decision: "COMMIT", ref_seq: 1 });
+  else {
+    const commit = witness.commitHead.bind(witness);
+    witness.commitHead = async () => { throw new StorageUnavailableError(); };
+    await ledger.commitGrant({ epoch: 1, ref_seq: 1, op_id: grant.op_id });
+    witness.commitHead = commit;
+  }
+  let time = 0;
+  const now = () => new Date(time++ * 300001);
+  await expect(new TwoPhaseLedger(log, witness, { now, cipher }).reconcilePendingDecisions(1))
+    .rejects.toBeInstanceOf(ReconcileBusyError);
+  expect((await witness.getHead())!.seq).toBe(1);
+  if (kind === "orphan") expect(await log.get(entryKey(2))).toBeNull();
+});
+
+it("fails before append when the pending hook fails", async () => {
+  const { log, witness } = shared();
+  const ledger = new TwoPhaseLedger(log, witness, { cipher, primaryHook: {
+    async markPendingDurable() { throw new Error(); }, async finalizeRestriction() {},
+  } });
+  await expect(ledger.recordRestriction(restrict)).rejects.toBeInstanceOf(PrimaryHookError);
+  expect(await log.list("")).toEqual([]);
+});
+
+it("rejects ABORT with a different intent than its hashed mutex", async () => {
+  const { log, ledger, witness } = shared();
+  const { hash } = await ledger.writeAtomicDecision({ op_id: "aborted", decision: "ABORT", ref_intent_id: "first" });
+  const fields = { seq: 1, epoch: 1, op_id: "aborted", kind: "ABORT" as const, ref_intent_id: "other",
+    ts: runtime.now().toISOString(), decision_hash: hash, prev_hash: "0".repeat(64) };
+  const entry = { ...fields, entry_hash: sha256Hex(canonicalJson(fields)) };
+  await log.putIfAbsent(entryKey(1), JSON.stringify(entry));
+  await witness.commitHead(toWitness(entry));
+  await expect(ledger.reconstruct()).rejects.toThrow(/mutex mismatch/);
+});
+
+it("normalizes malformed decision and payload bytes", async () => {
+  const { log, ledger } = shared();
+  await log.putIfAbsent("decisions/bad.json", "{bad");
+  await expect(ledger.getDecision("bad")).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  await expect(ledger.reconcilePendingDecisions(1)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(() => cipher.decrypt("{bad")).toThrow(PayloadDecryptionError);
+});
+
+it("rejects whitespace identifiers before durable writes", async () => {
+  const { log, ledger } = shared();
+  await expect(ledger.proposeGrant({ ...grant, op_id: " " })).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  await expect(ledger.proposeGrant({ ...grant, payload: { copy_id: " " } })).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  await expect(ledger.recordRestriction({ ...restrict, payload: { copy_id: " " } })).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  await expect(ledger.abortGrant({ op_id: "x", epoch: 1, ref_intent_id: " " })).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(await log.list("")).toEqual([]);
+});
+
+it("validates Log A and witness schemas before allowing append", async () => {
+  const { log, ledger, witness } = shared();
+  const fields = { seq: 1, epoch: 1, kind: "invalid", prev_hash: "0".repeat(64), op_id: "op", ts: runtime.now().toISOString() };
+  await log.putIfAbsent(entryKey(1), canonicalJson({ ...fields, entry_hash: sha256Hex(canonicalJson(fields)) }));
+  await expect(ledger.recordRestriction(restrict)).rejects.toThrow(/Invalid Log A/);
+  expect(await log.get(entryKey(2))).toBeNull();
+  await expect(witness.commitHead({ seq: 1, epoch: 1, updated_at: "invalid", head_hash: sha256Hex("valid") }))
+    .rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(await witness.getHead()).toBeNull();
+});
+
+it("requires a cipher environment and rejects malformed envelope encodings", () => {
+  const key = randomBytes(32);
+  // @ts-expect-error required at runtime for JavaScript callers
+  expect(() => new AesGcmPayloadCipher(key)).toThrow(RecoveryFailClosedError);
+  const aes = new AesGcmPayloadCipher(key, "staging");
+  const envelope = JSON.parse(aes.encrypt("hello", grant));
+  for (const name of ["tag", "iv", "ct"]) {
+    expect(() => aes.decrypt(JSON.stringify({ ...envelope, [name]: envelope[name] + "!" }), grant)).toThrow(PayloadDecryptionError);
+  }
 });

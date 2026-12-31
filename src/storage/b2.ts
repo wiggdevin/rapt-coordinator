@@ -16,6 +16,8 @@ export class B2WitnessStore extends VersionedWitnessStore {
     this.client = new S3Client(config, runtime);
   }
 
+  resetVersions() { this.#cache.clear(); }
+
   exportVersions() { return [...this.#cache.entries()]; }
 
   primeVersions(versions: Array<[string, string]>) {

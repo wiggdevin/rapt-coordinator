@@ -45,8 +45,11 @@ export class R2ObjectStore implements ConditionalObjectStore {
         else if (!uncertain || !(error instanceof PreconditionFailedError)) throw error;
         const check = await this.client.request("GET", key, { allowMissing: true });
         if (check.status === 404) continue; // Race an in-flight request with the same condition and ID.
-        if (check.headers.get("x-amz-meta-write-id") !== id || check.body !== body) throw error;
-        return { body, etag: etag(check.headers.get("etag")) };
+        const current = etag(check.headers.get("etag"));
+        if (check.headers.get("x-amz-meta-write-id") === id && check.body === body) return { body, etag: current };
+        if (headers["If-Match"] === current) continue;
+        if (headers["If-None-Match"]) throw new PreconditionFailedError("S3 conditional create lost");
+        throw uncertain;
       }
     }
     throw uncertain!;

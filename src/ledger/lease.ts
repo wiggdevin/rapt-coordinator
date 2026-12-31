@@ -1,14 +1,29 @@
+import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { type ConditionalObjectStore, PreconditionFailedError } from "./wal.js";
 import { ReconcileBusyError, RecoveryFailClosedError, StorageUnavailableError } from "./errors.js";
 
-export function releasedGeneration(body: string): number | null {
-  const value = JSON.parse(body);
-  if (value.state !== "released") return null;
-  if (!Number.isSafeInteger(value.generation) || value.generation < 1 || !value.nonce) {
-    throw new RecoveryFailClosedError("Invalid lease marker");
+const generationSchema = z.number().int().safe().positive();
+const marker = z.object({ state: z.literal("released"), generation: generationSchema, nonce: z.string().regex(/\S/) }).strict();
+const reconcileLock = z.union([marker, z.object({
+  holder_id: z.string().regex(/\S/), expires_at: z.string().datetime(),
+  generation: generationSchema, nonce: z.string().regex(/\S/).optional(),
+}).strict()]);
+
+function readLeaseBody(body: string) {
+  try {
+    return z.record(z.unknown()).parse(JSON.parse(body));
+  } catch {
+    throw new RecoveryFailClosedError("Malformed lease");
   }
-  return value.generation;
+}
+
+export function releasedGeneration(body: string): number | null {
+  const value = readLeaseBody(body);
+  if (value.state !== "released") return null;
+  const result = marker.safeParse(value);
+  if (!result.success) throw new RecoveryFailClosedError("Invalid lease marker");
+  return result.data.generation;
 }
 
 export async function writeLease(store: ConditionalObjectStore, key: string, value: object, etag?: string) {
@@ -24,20 +39,38 @@ export async function writeLease(store: ConditionalObjectStore, key: string, val
 }
 
 export async function releaseLease(store: ConditionalObjectStore, key: string, generation: number, etag: string) {
-  await writeLease(store, key, { state: "released", generation }, etag);
+  try {
+    await writeLease(store, key, { state: "released", generation }, etag);
+    return { status: "released" as const, generation };
+  } catch (error) {
+    // A definite stale If-Match still throws. Only an ambiguous receipt
+    // may have been overtaken by acquisition of the next generation.
+    if (!(error instanceof StorageUnavailableError)) throw error;
+    const current = await store.get(key);
+    if (current) {
+      const body = readLeaseBody(current.body);
+      const next = generationSchema.safeParse(body.lease_generation ?? body.generation);
+      if (next.success && next.data > generation && typeof body.holder_id === "string" && body.holder_id.trim()) {
+        return { status: "superseded" as const, generation: next.data };
+      }
+    }
+    throw error;
+  }
 }
 
 export async function acquireReconcileLock(store: ConditionalObjectStore, now: () => Date) {
   const key = "locks/wal-reconcile.json";
   const current = await store.get(key);
   const time = now().getTime();
-  const prior = current && JSON.parse(current.body);
-  const generation = (prior?.generation ?? 0) + 1;
-  if (current && releasedGeneration(current.body) === null) {
-    if (!prior.holder_id || !Number.isFinite(Date.parse(prior.expires_at))) {
+  let generation = 1;
+  if (current) {
+    const parsed = reconcileLock.safeParse(readLeaseBody(current.body));
+    if (!parsed.success || parsed.data.generation === Number.MAX_SAFE_INTEGER) {
       throw new RecoveryFailClosedError("Malformed reconciliation lock");
     }
-    if (Date.parse(prior.expires_at) > time) throw new ReconcileBusyError("Reconciliation in progress");
+    const prior = parsed.data;
+    if ("expires_at" in prior && Date.parse(prior.expires_at) > time) throw new ReconcileBusyError("Reconciliation in progress");
+    generation = prior.generation + 1;
   }
   const expires = time + 300_000;
   const lease = { generation, holder_id: randomUUID(), expires_at: new Date(expires).toISOString() };

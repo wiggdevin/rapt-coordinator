@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { B2WitnessStore, R2ObjectStore } from "../../../src/storage/index.js";
 import { readStorageConfig, requiredStorageVariables } from "../../../src/config/index.js";
 import { canonicalJson, PreconditionFailedError, sha256Hex } from "../../../src/ledger/wal.js";
+import { requireStaging } from "../staging-guard.js";
 import { S3Client } from "../../../src/storage/s3.js";
 
 const reason = process.env.RAPT_LIVE_STAGING !== "1"
@@ -13,7 +14,7 @@ const reason = process.env.RAPT_LIVE_STAGING !== "1"
 if (reason) console.info(`Skipping live storage tests — ${reason}`);
 
 function stagingRun() {
-  if (reason || process.env.RAPT_ENVIRONMENT !== "staging") throw new Error("Staging suite disabled");
+  requireStaging(process.env, reason);
   const env = {
     ...process.env,
     RAPT_STORE_PREFIX: (process.env.RAPT_STORE_PREFIX ?? "") + `storage-drill/${randomUUID()}/`,
@@ -37,7 +38,9 @@ describe.skipIf(!!reason)("opt-in staging storage", () => {
     const { logA, r2 } = stagingRun();
     const key = "locks/shell-mutation.json";
     try {
-      const first = await logA.putIfAbsent(key, "a");
+      const large = "compressible text ".repeat(512);
+      const first = await logA.putIfAbsent(key, large);
+      expect(await logA.get(key)).toEqual(first);
       await expect(logA.putIfAbsent(key, "b")).rejects.toBeInstanceOf(PreconditionFailedError);
       const current = await logA.putIfMatch(key, "b", first.etag);
       await expect(logA.putIfMatch(key, "c", first.etag)).rejects.toBeInstanceOf(PreconditionFailedError);
@@ -59,6 +62,11 @@ describe.skipIf(!!reason)("opt-in staging storage", () => {
     const key = "witness/00000000000000000001.json";
     const record = { seq: 1, epoch: 1, updated_at: new Date().toISOString(), head_hash: sha256Hex("drill") };
     try {
+      const body = "compressible text ".repeat(512);
+      const large = await client.request("PUT", "large", { body });
+      const versionId = large.headers.get("x-amz-version-id");
+      if (!versionId) throw new Error("Missing staging version");
+      expect((await client.request("GET", "large", { query: { versionId } })).body).toBe(body);
       await witnessB.commitHead(record);
       await client.request("PUT", key, { body: canonicalJson(record) });
       expect(await witnessB.getHead()).toEqual(record);

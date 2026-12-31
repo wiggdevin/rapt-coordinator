@@ -1,7 +1,7 @@
 import { AwsClient } from "aws4fetch";
 import { setTimeout as delay } from "node:timers/promises";
 import { PreconditionFailedError, RecoveryFailClosedError, sha256Hex } from "../ledger/wal.js";
-import { StorageUnavailableError } from "../ledger/errors.js";
+import { checkSize, MAX_OBJECT_BYTES, StorageUnavailableError } from "../ledger/errors.js";
 import { errorCode, parsePage, type ListedObject } from "./listing.js";
 export { StorageUnavailableError };
 
@@ -22,6 +22,12 @@ export interface StorageRuntime {
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   timeoutMs?: number;
+}
+
+export class ConditionalRequestConflictError extends RecoveryFailClosedError {
+  override name = "ConditionalRequestConflictError";
+  readonly status = 409;
+  readonly retryable = true;
 }
 
 export class StorageAuthError extends RecoveryFailClosedError {
@@ -78,6 +84,7 @@ export class S3Client {
   }
 
   async request(method: "GET" | "PUT" | "DELETE", key: string | null, options: Options = {}) {
+    if (options.body !== undefined) checkSize(options.body);
     const fullKey = this.#prefix + (key ?? "");
     validatePath(fullKey);
     const conditional = !!(options.headers?.["If-Match"] || options.headers?.["If-None-Match"]);
@@ -96,7 +103,7 @@ export class S3Client {
         const datetime = (this.runtime.now?.() ?? new Date()).toISOString().replace(/[:-]|\.\d{3}/g, "");
         request = await this.#client.sign(url, {
           method, body: options.body, aws: { datetime }, redirect: "error", signal: AbortSignal.timeout(this.runtime.timeoutMs ?? 15_000),
-          headers: { ...options.headers, "x-amz-content-sha256": sha256Hex(options.body ?? "") },
+          headers: { ...options.headers, ...(method === "GET" && { "accept-encoding": "identity" }), "x-amz-content-sha256": sha256Hex(options.body ?? "") },
         });
       } catch {
         throw new RecoveryFailClosedError("S3 request signing failed");
@@ -111,7 +118,9 @@ export class S3Client {
         continue; // Never propagate provider errors, which may include the signed request.
       }
       const { status, headers } = response;
-      if (status === 412 || (status === 409 && errorCode(new TextDecoder().decode(bytes)) === "ObjectLockedByBucketPolicy")) throw new PreconditionFailedError("S3 precondition failed");
+      const conflict = status === 409 ? errorCode(new TextDecoder().decode(bytes)) : undefined;
+      if (conflict === "ConditionalRequestConflict") throw new ConditionalRequestConflictError("Retryable S3 conflict");
+      if (status === 412 || conflict === "ObjectLockedByBucketPolicy") throw new PreconditionFailedError("S3 precondition failed");
       if (status === 401 || status === 403) throw new StorageAuthError("S3 authorization failed");
       if (status === 501 && conditional) throw new UnsupportedConditionalError("S3 conditional operation unsupported");
       if (status >= 500 || status === 429 || status === 408) {
@@ -161,7 +170,7 @@ export class S3Client {
 }
 
 async function boundedBody(response: Response): Promise<Uint8Array> {
-  const limit = 16 * 1024 * 1024;
+  const limit = MAX_OBJECT_BYTES;
   if (Number(response.headers.get("content-length")) > limit) {
     void response.body?.cancel().catch(() => {});
     throw new StorageResponseError("S3 response exceeds size limit");

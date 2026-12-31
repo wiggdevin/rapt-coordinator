@@ -15,3 +15,13 @@ export class PrimaryHookError extends RecoveryFailClosedError {
 export class ReconcileBusyError extends RecoveryFailClosedError {
   override name = "ReconcileBusyError";
 }
+
+export const MAX_OBJECT_BYTES = 16 * 1024 * 1024;
+
+export class StorageSizeError extends RecoveryFailClosedError {
+  override name = "StorageSizeError";
+}
+
+export function checkSize(body: string) {
+  if (Buffer.byteLength(body) > MAX_OBJECT_BYTES) throw new StorageSizeError("Storage request exceeds size limit");
+}

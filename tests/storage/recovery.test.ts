@@ -1,0 +1,316 @@
+import { expect, it, vi } from "vitest";
+import { createStoresFromEnv } from "../../src/config/index.js";
+import { entryKey, toWitness } from "../../src/ledger/protocol.js";
+import {
+  canonicalJson, decisionKey, PlaintextTestCipher, PreconditionFailedError, RecoveryFailClosedError,
+  sha256Hex, StorageUnavailableError, TwoPhaseLedger, type CacheEvent,
+} from "../../src/ledger/wal.js";
+import { StorageAuthError } from "../../src/storage/index.js";
+import { fakeStores, runtime } from "./fakes.js";
+
+const pointer = { epoch: 1, op_id: "publish", op_type: "EDITION_POINTER_SET" as const, payload: {
+  edition_id: "ed", approval_id: "approval", publication_rev: 1, release_epoch: 1,
+  bundle_sha256: sha256Hex("bundle"), min_shell_version: "1.0.0",
+} };
+const commit = { epoch: 1, op_id: "publish", ref_seq: 1 };
+const withdraw = { epoch: 1, op_id: "withdraw", op_type: "WITHDRAW_EDITION" as const, payload: { edition_id: "ed" } };
+const snapshot = { checkpoint_seq: 0, epoch: 0, withdrawnEditions: [], withdrawnCopies: [],
+  deletedOrders: [], consumedApprovals: [], editions: [], batches: [], credentialMappings: [] };
+const baseline = { epoch: 1, op_id: "base", op_type: "BASELINE_CHECKPOINT" as const, payload: snapshot };
+
+function fixture() {
+  const stores = fakeStores();
+  const events: CacheEvent[] = [];
+  const open = () => {
+    const { logA, witnessB, cipher } = createStoresFromEnv(stores.env, { ...runtime, fetch: stores.fake.fetch });
+    return new TwoPhaseLedger(logA, witnessB, { cipher, onCacheEvent: (event: CacheEvent) => events.push(event) });
+  };
+  return { ...stores, events, open, ledger: open() };
+}
+
+it("rebuilds all four restrictions after a full witness outage", async () => {
+  const { ledger, fake, open } = fixture();
+  await ledger.proposeGrant(pointer);
+  await ledger.commitGrant(commit);
+  fake.unavailable = true;
+  for (const params of [withdraw,
+    { epoch: 1, op_id: "copy", op_type: "WITHDRAW_COPY", payload: { copy_id: "c" } },
+    { epoch: 1, op_id: "order", op_type: "DELETE_ORDER", payload: { order_id: "o" } },
+    { epoch: 2, op_id: "epoch", op_type: "EPOCH_INCREMENT", payload: { new_epoch: 2 } },
+  ] as const) expect((await ledger.recordRestriction(params)).witnessed).toBe(false);
+  await expect(open().reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+  fake.unavailable = false;
+  const state = await open().reconstruct();
+  expect(state).toMatchObject({ epoch: 2, witnessedSeq: 2, logASeq: 6,
+    withdrawnEditions: new Set(["ed"]), withdrawnCopies: new Set(["c"]), deletedOrders: new Set(["o"]) });
+  await open().reconcilePendingDecisions(2);
+  expect((await open().reconstruct()).witnessedSeq).toBe(6);
+});
+
+it("refuses truncation during an outage even after the last successful witness PUT", async () => {
+  const { ledger, fake, remove, open } = fixture();
+  await ledger.proposeGrant(pointer);
+  await ledger.commitGrant(commit);
+  remove(entryKey(2));
+  fake.unavailable = true;
+  await expect(ledger.recordRestriction(withdraw)).rejects.toThrow(/truncated/);
+  expect(fake.r2.has(entryKey(2))).toBe(false);
+  fake.unavailable = false;
+  await expect(open().reconstruct()).rejects.toThrow(/truncated/);
+});
+
+it("rechecks the whole chain when B is down and rejects non-tail holes", async () => {
+  const { ledger, fake, remove } = fixture();
+  await ledger.proposeGrant(pointer);
+  await ledger.commitGrant(commit);
+  remove(entryKey(1));
+  fake.unavailable = true;
+  await expect(ledger.recordRestriction(withdraw)).rejects.toThrow(/gap/);
+});
+
+it("never degrades an authorization error into an outage", async () => {
+  const { logA, witnessB, cipher, fake } = fixture();
+  vi.spyOn(witnessB, "getHistory").mockRejectedValue(new StorageAuthError());
+  await expect(new TwoPhaseLedger(logA, witnessB, { cipher }).recordRestriction(withdraw))
+    .rejects.toBeInstanceOf(StorageAuthError);
+  expect(fake.r2.size).toBe(0);
+});
+
+it.each(["outage", "truncated", "unwitnessed"])("warm COMMIT writes no decision on %s", async (failure) => {
+  const { ledger, fake, remove } = fixture();
+  if (failure === "unwitnessed") {
+    fake.failWrites = true;
+    await expect(ledger.proposeGrant(pointer)).rejects.toBeInstanceOf(StorageUnavailableError);
+  } else await ledger.proposeGrant(pointer);
+  if (failure === "truncated") remove(entryKey(1));
+  if (failure === "outage") fake.unavailable = true;
+  fake.requests.length = 0;
+  await expect(ledger.commitGrant(commit)).rejects.toThrow();
+  expect(fake.r2.has(decisionKey("publish"))).toBe(false);
+  expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
+});
+
+it("never uploads a grant blob while B is down", async () => {
+  const { ledger, fake } = fixture();
+  fake.unavailable = true;
+  await expect(ledger.proposeGrant(pointer)).rejects.toBeInstanceOf(StorageUnavailableError);
+  expect(fake.r2.size).toBe(0);
+});
+
+it("a warm reinstatement cannot beat an outage withdrawal", async () => {
+  const { ledger, fake, open } = fixture();
+  await ledger.proposeGrant({ ...pointer, op_type: "REINSTATE_EDITION" });
+  fake.unavailable = true;
+  await ledger.recordRestriction(withdraw);
+  await expect(ledger.commitGrant(commit)).rejects.toBeInstanceOf(StorageUnavailableError);
+  fake.unavailable = false;
+  await open().reconcilePendingDecisions(1);
+  expect((await open().reconstruct()).withdrawnEditions.has("ed")).toBe(true);
+});
+
+it.each(["missing", "different", "unwitnessed"])("refuses an orphan COMMIT with %s proposal before append", async (kind) => {
+  const { ledger, fake } = fixture();
+  if (kind === "different") await ledger.proposeGrant({ ...pointer, op_id: "other" });
+  if (kind === "unwitnessed") {
+    fake.failWrites = true;
+    await expect(ledger.proposeGrant(pointer)).rejects.toThrow();
+    fake.failWrites = false;
+  }
+  await ledger.writeAtomicDecision({ op_id: "publish", decision: "COMMIT", ref_seq: 1 });
+  const log = () => [...fake.r2.keys()].filter(k => k.startsWith("log/"));
+  const before = log();
+  await expect(ledger.reconcilePendingDecisions(1)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(log()).toEqual(before);
+});
+
+it("an unwitnessed pointer COMMIT leaves the edition inactive", async () => {
+  const { fake, ledger, open } = fixture();
+  await ledger.proposeGrant(pointer);
+  fake.failWrites = true;
+  expect((await ledger.commitGrant(commit)).witnessed).toBe(false);
+  const state = await open().reconstruct();
+  expect(state.pendingLogACommits.has("publish")).toBe(true);
+  expect(state.editions.size).toBe(0);
+  expect(state.consumedApprovals.size).toBe(0);
+});
+
+it.each([{ checkpoint_seq: 9999 }, { checkpoint_seq: 1 }, { checkpoint_seq: -1 }, { checkpoint_seq: undefined },
+  { epoch: -1 }, { withdrawnCopies: [" "] }, { extra: true }])("rejects malformed baseline proposals (%#)", async change => {
+  const { ledger, fake } = fixture();
+  await expect(ledger.proposeGrant({ ...baseline, payload: { ...snapshot, ...change } }))
+    .rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(fake.r2.size).toBe(0);
+});
+
+it("rejects a baseline covering an unwitnessed sequence", async () => {
+  const { fake, ledger } = fixture();
+  fake.unavailable = true;
+  await ledger.recordRestriction(withdraw);
+  fake.unavailable = false;
+  await expect(ledger.proposeGrant({ ...baseline, payload: { ...snapshot, checkpoint_seq: 1 } }))
+    .rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+it.each([9999, undefined])("rejects a stored baseline that could skip withdrawals (%#)", async checkpoint_seq => {
+  const { logA, witnessB } = fixture();
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher: new PlaintextTestCipher() });
+  await ledger.recordRestriction(withdraw);
+  // Model a legacy writer without going through the proposal validator.
+  const body = canonicalJson({ ...snapshot, checkpoint_seq });
+  const prev = await witnessB.getHead();
+  const fields = { seq: 2, epoch: 1, prev_hash: prev!.head_hash, op_id: "base", kind: "PROPOSE" as const,
+    op_type: baseline.op_type, payload_sha256: sha256Hex(body), payload_blob_key: "payloads/snap", ts: runtime.now().toISOString() };
+  const entry = { ...fields, entry_hash: sha256Hex(canonicalJson(fields)) };
+  await logA.putIfAbsent(fields.payload_blob_key, body);
+  await logA.putIfAbsent(entryKey(2), canonicalJson(entry));
+  await witnessB.commitHead(toWitness(entry));
+  await ledger.commitGrant({ epoch: 1, op_id: "base", ref_seq: 2 });
+  await ledger.recordRestriction({ ...withdraw, op_id: "later" });
+  await expect(ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
+});
+
+it("refuses oversized encrypted proposals before PUT", async () => {
+  const { logA, witnessB, cipher, fake } = fixture();
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  const put = vi.spyOn(logA, "putIfAbsent");
+  const error = await ledger.proposeGrant({ ...pointer, payload: { data: "x".repeat(13 * 1024 * 1024) } })
+    .then(() => "accepted", e => e.name);
+  expect(error).toBe("StorageSizeError");
+  expect(put.mock.calls.length).toBe(0);
+  expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
+});
+
+it("reports a 503 cache write without failing the witnessed checkpoint", async () => {
+  const { fake, open, events } = fixture();
+  const fetch = fake.fetch;
+  fake.fetch = req => req.method === "PUT" && req.url.includes("checkpoints/")
+    ? Promise.resolve(new Response(null, { status: 503 })) : fetch(req);
+  expect((await open().writeBaselineCheckpoint(1, "base")).seq).toBe(2);
+  expect(events).toContainEqual({ kind: "write", sequence: 2, size: expect.any(Number) });
+  expect((await open().reconstruct()).witnessedSeq).toBe(2);
+});
+
+it.each(["corrupt", "missing", "format", "anchor"])("falls back to full reads on %s cache", async kind => {
+  const { ledger, fake, cipher, open, events } = fixture();
+  await ledger.recordRestriction(withdraw);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const key = [...fake.r2.keys()].find(k => k.startsWith("checkpoints/"))!;
+  const obj = fake.r2.get(key)!;
+  const epoch = 3;
+  const context = { op_id: key.slice(-69, -5), epoch, op_type: "CACHE" };
+  if (kind === "format") obj.body = cipher.encrypt('{"versions":[],"objects":[[1,2]]}', context);
+  if (kind === "corrupt") obj.body = "bad";
+  if (kind === "missing") {
+    const fetch = fake.fetch;
+    fake.fetch = req => {
+      if (req.method === "GET" && req.url.endsWith(key)) fake.r2.delete(key);
+      return fetch(req);
+    };
+  }
+  if (kind === "anchor") {
+    const op_id = sha256Hex("not the checkpoint");
+    const body = cipher.encrypt(cipher.decrypt(obj.body, context), { ...context, op_id });
+    fake.r2.delete(key);
+    fake.r2.set(key.replace(context.op_id, op_id), { ...obj, body });
+  }
+  fake.requests.length = 0;
+  expect((await open().reconstruct()).withdrawnEditions.has("ed")).toBe(true);
+  expect(events).toContainEqual({ kind: "read", sequence: 3, size: expect.any(Number) });
+  expect(fake.requests.some(r => r.key === entryKey(1))).toBe(true);
+  expect(fake.requests.some(r => r.versionId)).toBe(true);
+});
+
+it("refuses a proposal after sequenced ABORT", async () => {
+  const { ledger } = fixture();
+  await ledger.abortGrant({ epoch: 1, op_id: "publish", ref_intent_id: "intent" });
+  await expect(ledger.proposeGrant(pointer)).rejects.toBeInstanceOf(PreconditionFailedError);
+});
+
+it("reports an oversized cache, ignores a broken alert and never sends the bundle", async () => {
+  const { logA, witnessB, cipher, fake } = fixture();
+  const size = 16 * 1024 * 1024 + 1;
+  const events: CacheEvent[] = [];
+  const encrypt = cipher.encrypt.bind(cipher);
+  cipher.encrypt = (text, context) => context.op_type === "CACHE" ? "x".repeat(size) : encrypt(text, context);
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, onCacheEvent(event) {
+    events.push(event);
+    throw new Error();
+  } });
+  expect((await ledger.writeBaselineCheckpoint(1, "base")).seq).toBe(2);
+  expect(events).toEqual([{ kind: "oversize", size, sequence: 2 }]);
+  expect(fake.requests.some(r => r.key.startsWith("checkpoints/"))).toBe(false);
+});
+
+it("checks all orphan references before repairing the first", async () => {
+  const { ledger, fake } = fixture();
+  await ledger.writeAtomicDecision({ op_id: "a", decision: "ABORT", ref_intent_id: "intent" });
+  await ledger.writeAtomicDecision({ op_id: "b", decision: "ABORT", ref_seq: 1 });
+  await expect(ledger.reconcilePendingDecisions(1)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(fake.r2.has(entryKey(1))).toBe(false);
+});
+
+it("refuses a changed orphan even if only the raw mutex hash changes", async () => {
+  const { logA, witnessB, cipher, fake } = fixture();
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  await ledger.proposeGrant(pointer);
+  await ledger.writeAtomicDecision({ op_id: "publish", decision: "COMMIT", ref_seq: 1 });
+  const get = ledger.getDecision.bind(ledger);
+  ledger.getDecision = async id => {
+    fake.r2.get(decisionKey(id))!.body += " ";
+    return get(id);
+  };
+  await expect(ledger.reconcilePendingDecisions(1)).rejects.toThrow(/changed/);
+  expect(fake.r2.has(entryKey(2))).toBe(false);
+});
+
+it("does not mask a witness failure behind cache fallback", async () => {
+  const { ledger, logA, witnessB, cipher } = fixture();
+  await ledger.writeBaselineCheckpoint(1, "base");
+  vi.spyOn(witnessB, "getHistory").mockRejectedValueOnce(new StorageAuthError());
+  await expect(new TwoPhaseLedger(logA, witnessB, { cipher }).reconstruct()).rejects.toBeInstanceOf(StorageAuthError);
+});
+
+it("refuses previously observed truncation if B later becomes unavailable", async () => {
+  const { ledger, open, fake, remove } = fixture();
+  await ledger.proposeGrant(pointer);
+  remove(entryKey(1));
+  const other = open();
+  await expect(other.reconstruct()).rejects.toThrow(/truncated/);
+  fake.unavailable = true;
+  await expect(other.recordRestriction(withdraw)).rejects.toThrow(/truncated/);
+});
+
+it("rejects a stale epoch before creating the decision", async () => {
+  const { ledger, fake } = fixture();
+  await ledger.proposeGrant(pointer);
+  await ledger.recordRestriction({ op_id: "bump", op_type: "EPOCH_INCREMENT", epoch: 2, payload: { new_epoch: 2 } });
+  await expect(ledger.commitGrant(commit)).rejects.toThrow(/epoch/);
+  expect(fake.r2.has(decisionKey("publish"))).toBe(false);
+});
+
+it("verifies a non-tail proposal is still present before deciding", async () => {
+  const { ledger, remove, fake } = fixture();
+  await ledger.proposeGrant(pointer);
+  await ledger.recordRestriction(withdraw);
+  remove(entryKey(1));
+  await expect(ledger.commitGrant(commit)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(fake.r2.has(decisionKey("publish"))).toBe(false);
+});
+
+it("reports a missing cache even when it disappeared before inventory", async () => {
+  const { ledger, fake, open, events } = fixture();
+  await ledger.writeBaselineCheckpoint(1, "base");
+  for (const key of fake.r2.keys()) if (key.startsWith("checkpoints/")) fake.r2.delete(key);
+  expect((await open().reconstruct()).witnessedSeq).toBe(2);
+  expect(events).toEqual([{ kind: "read", sequence: 2, size: 0 }]);
+});
+
+it("defers witness confirmation after an unavailable preflight even if B recovers immediately", async () => {
+  const { logA, witnessB, cipher, fake } = fixture();
+  vi.spyOn(witnessB, "getHistory").mockRejectedValueOnce(new StorageUnavailableError());
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  expect((await ledger.recordRestriction(withdraw)).witnessed).toBe(false);
+  expect(fake.versions).toHaveLength(0);
+  expect((await ledger.recordRestriction(withdraw)).witnessed).toBe(true);
+  expect(fake.versions).toHaveLength(1);
+});

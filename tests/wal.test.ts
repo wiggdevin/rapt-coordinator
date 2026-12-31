@@ -29,7 +29,7 @@ describe.each([
     const { logA, witnessB } = stores();
     const pendingHookCalls: string[] = [];
     const ledger = new TwoPhaseLedger(logA, witnessB, {
-      cipher: new AesGcmPayloadCipher(randomBytes(32)),
+      cipher: new AesGcmPayloadCipher(randomBytes(32), "staging"),
       primaryHook: {
         async markPendingDurable(opType) {
           pendingHookCalls.push(`pending:${opType}`);
@@ -133,7 +133,7 @@ describe.each([
 
   it("writes and hydrates from encrypted Baseline Checkpoint + post-checkpoint batches/mappings/pointers", async () => {
     const { logA, witnessB } = stores();
-    const cipher = new AesGcmPayloadCipher(randomBytes(32));
+    const cipher = new AesGcmPayloadCipher(randomBytes(32), "staging");
     const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
 
     const b1 = await ledger.proposeGrant({
