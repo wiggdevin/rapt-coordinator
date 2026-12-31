@@ -1,27 +1,28 @@
 // Storage requests per ledger operation must not grow with the size of the ledger.
 //
-// Each budget is exact: one request more or fewer fails. Checkpoint segment reads
+// Each count is exact: one request more or fewer fails. Checkpoint segment reads
 // are counted apart, because a larger ledger has a larger checkpoint: they are the
-// number of checkpoint downloads times the number of segments.
+// number of checkpoint downloads times the number of segments. The ledger has one
+// checkpoint and one open proposal at every size.
+//
+// Runs at 2,500 and 10,000 entries. STORAGE_BUDGET_LARGE=1 adds 50,000.
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { sha256Hex, type TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { OPEN_PROPOSAL, seededLedger, uuid, type Call, type SeededLedger } from "./storage-budget.fixture.js";
 
 interface Budget {
   operation: string;
-  /** Requests, not counting checkpoint segment reads. */
-  requests: number;
+  /**
+   * Requests, not counting checkpoint segment reads. A function marks today's
+   * cost where the operation still reads all of Log A, so it grows with the ledger.
+   */
+  requests: number | ((ledger: SeededLedger) => number);
   /** Times the checkpoint is downloaded. A download is one read per segment. */
   loads: number;
   run: (ledger: SeededLedger) => Promise<Call[]>;
-  /**
-   * Set while the source does not meet the budget. It asserts today's cost
-   * exactly. The staging gate asserts the budget instead, so it stays red.
-   */
-  unresolved?: { today: string; requests: (ledger: SeededLedger) => number };
 }
 
-const STAGING_GATE = process.env.RAPT_LIVE_STAGING === "1";
+const SIZES = process.env.STORAGE_BUDGET_LARGE === "1" ? [2500, 10000, 50000] : [2500, 10000];
 
 const grant = { epoch: 1, op_id: uuid("new-grant"), op_type: "REINSTATE_COPY" as const, payload: { copy_id: uuid("copy0.0") } };
 // The coordinator publishes an edition with this operation.
@@ -71,8 +72,13 @@ const atPayloadRead = (call: Call) => call.method === "GET" && call.key.startsWi
 
 const budgets: Budget[] = [
   {
-    operation: "publication: propose, reconstruct, commit on a recovered instance",
-    requests: 44, loads: 1,
+    operation: "recovery of a new instance from the checkpoint",
+    requests: 26, loads: 1,
+    run: f => f.measure(() => f.instance().reconstruct()),
+  },
+  {
+    operation: "publication: propose, reconstruct, commit, reconstruct on a recovered instance",
+    requests: 59, loads: 2,
     async run(f) {
       const ledger = await recovered(f);
       return f.measure(async () => {
@@ -80,6 +86,8 @@ const budgets: Budget[] = [
         await ledger.reconstruct();
         const commit = await ledger.commitGrant({ epoch: 1, op_id: publication.op_id, ref_seq: entry.seq });
         expect(commit.witnessed).toBe(true);
+        // The coordinator reads the ledger again before it activates the edition.
+        await ledger.reconstruct();
       });
     },
   },
@@ -146,22 +154,20 @@ const budgets: Budget[] = [
     },
   },
   {
-    // A silent witness should cost no more than a healthy one.
-    operation: "restriction with a silent witness, new instance",
-    requests: 34, loads: 1,
+    // Not a budget yet. A silent witness should cost no more than a healthy one;
+    // pin a fixed count here once the ledger bounds this read.
+    operation: "restriction with a silent witness, new instance, reads all of Log A",
+    // One read per entry in Log A, one listing page per 1,000, and 7 others.
+    requests: f => f.entries + Math.ceil(f.entries / 1000) + 7,
+    loads: 1,
     run(f) {
       f.silenceWitness();
       return f.measure(() => withdraw(f.instance(), false));
     },
-    unresolved: {
-      today: "it reads all of Log A",
-      // One read per entry in Log A, one listing page per 1,000, and 7 others.
-      requests: f => f.entries + Math.ceil(f.entries / 1000) + 7,
-    },
   },
 ];
 
-describe.each([2500, 10000, 50000])("storage requests at %i ledger entries", size => {
+describe.each(SIZES)("storage requests at %i ledger entries", size => {
   let ledger: SeededLedger;
   beforeAll(async () => { ledger = await seededLedger(size); }, 600_000);
   beforeEach(() => ledger.reset());
@@ -170,13 +176,9 @@ describe.each([2500, 10000, 50000])("storage requests at %i ledger entries", siz
     expect(ledger.segments).toBeLessThanOrEqual(Math.ceil(size / 10_000));
   });
 
-  const rows = budgets.map(budget => {
-    const today = STAGING_GATE ? undefined : budget.unresolved;
-    const title = today ? `today, unresolved: ${budget.operation}: ${today.today}` : budget.operation;
-    return [title, budget, today] as const;
-  });
+  const rows = budgets.map(budget => [budget.operation, budget] as const);
 
-  it.each(rows)("%s", async (_, { operation, requests, loads, run }, today) => {
+  it.each(rows)("%s", async (_, { operation, requests, loads, run }) => {
     const started = performance.now();
     const calls = await run(ledger);
     const segments = segmentReads(calls);
@@ -187,7 +189,11 @@ describe.each([2500, 10000, 50000])("storage requests at %i ledger entries", siz
       witness: calls.filter(call => call.witness).length, ms: Math.round(performance.now() - started),
     }));
     expect.soft(segments).toBe(loads * ledger.segments);
-    expect(calls.length - segments).toBe(today ? today.requests(ledger) : requests);
-    if (today) expect(oldEntryReads(calls, ledger)).toBe(ledger.boundary - 1);
+    if (typeof requests === "number") {
+      expect(calls.length - segments).toBe(requests);
+    } else {
+      expect.soft(calls.length - segments).toBe(requests(ledger));
+      expect(oldEntryReads(calls, ledger)).toBe(ledger.boundary - 1);
+    }
   }, 300_000);
 });

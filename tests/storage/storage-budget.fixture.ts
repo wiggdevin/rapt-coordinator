@@ -10,7 +10,7 @@ import { createStoresFromEnv } from "../../src/config/index.js";
 import type { GrantingOpType, LogAEntry } from "../../src/contract/jan-v1-contract.js";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
 import { canonicalJson, decisionKey, sha256Hex, TwoPhaseLedger, type CheckpointKeys } from "../../src/ledger/wal.js";
-import { fakeStores, runtime } from "../storage/fakes.js";
+import { fakeStores, runtime } from "./fakes.js";
 
 export interface Call {
   operation: string;
