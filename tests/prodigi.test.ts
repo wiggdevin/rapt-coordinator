@@ -446,19 +446,27 @@ describe("Prodigi REST v4", () => {
     }
   });
 
-  it("confirms unreadable cancel replies and skips POST only on exact No", async () => {
+  it.each(["actions", "cancel", "confirmation"])("retries unreadable %s without reporting a cancellation result", async step => {
+    for (const bad of [new Response(""), new Response("<html>"), new Response("x".repeat(1048577)), json(null), json({}),
+      json({ outcome: "", cancel: {} })]) {
+      const { adapter, fetchImpl } = setup();
+      if (step !== "actions") fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }));
+      if (step === "confirmation") fetchImpl.mockResolvedValueOnce(json({ outcome: "Cancelled" }));
+      fetchImpl.mockResolvedValueOnce(bad);
+      expect(await adapter.cancel(order.id).catch(error => failure(error, 0))).toEqual({ code: "uncertain_cancel", retry: true });
+      expect(fetchImpl).toHaveBeenCalledTimes(step === "actions" ? 1 : step === "cancel" ? 2 : 3);
+    }
+  });
+
+  it("skips POST only on exact No and preserves cancellation throttling", async () => {
     const { adapter, fetchImpl } = setup();
-    for (const [isAvailable, body] of [["yes", ""], ["NO", "<html>"], ["new", "x".repeat(1048577)]] as const) {
+    for (const isAvailable of ["yes", "NO", "new"]) {
       fetchImpl.mockResolvedValueOnce(json({ outcome: "ok", cancel: { isAvailable } }))
-        .mockResolvedValueOnce(new Response(body))
+        .mockResolvedValueOnce(json({ outcome: "Cancelled" }))
         .mockResolvedValueOnce(json({ outcome: "oK", order: { ...order, status: { stage: "Cancelled" } } }));
       expect(await adapter.cancel(order.id)).toEqual({ cancelled: true });
       expect(fetchImpl.mock.calls.slice(-3).map(([, init]) => init?.method)).toEqual(["GET", "POST", "GET"]);
     }
-    fetchImpl.mockResolvedValueOnce(json({ outcome: "ok", cancel: { isAvailable: "Yes" } }))
-      .mockResolvedValueOnce(new Response(""))
-      .mockResolvedValueOnce(json({ outcome: "ok", order }));
-    expect((await adapter.cancel(order.id)).cancelled).toBe(false);
     fetchImpl.mockClear().mockResolvedValueOnce(json({ outcome: "ok", cancel: { isAvailable: "Yes" } }))
       .mockResolvedValueOnce(new Response(null, { status: 429 }));
     await expect(adapter.cancel(order.id)).rejects.toMatchObject({ status: 429 });

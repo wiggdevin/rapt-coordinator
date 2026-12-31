@@ -1,6 +1,6 @@
 export type FailureCode = "validation" | "configuration" | "invalid_response" | "response_too_large"
   | "vendor_attention" | "reconcile_horizon_exceeded" | "missing_dispatcher" | "unknown_status"
-  | "callback_pending" | "artwork_expiring" | "uncertain_create"
+  | "callback_pending" | "artwork_expiring" | "uncertain_create" | "uncertain_cancel"
   | "unresolved_acceptance" | "invalid_callback" | "callback_throttled" | "order_mismatch";
 
 export class PrintFailure extends Error {
@@ -14,6 +14,10 @@ export class PrintHttpError extends Error {
   }
 }
 
+export function unreadableReply(error: unknown) {
+  return error instanceof PrintFailure && ["invalid_response", "unknown_status", "response_too_large"].includes(error.code);
+}
+
 export function failure(error: unknown, retryCount: number) {
   if (error instanceof PrintHttpError) {
     const { status, nonJson } = error;
@@ -21,7 +25,7 @@ export function failure(error: unknown, retryCount: number) {
       (status >= 500 && status < 600 && !(status === 500 && nonJson && retryCount > 0));
     return { code: status ? `http_${status}` : "timeout", retry };
   }
-  if (error instanceof PrintFailure) return { code: error.code, retry: ["uncertain_create", "callback_pending"].includes(error.code) };
+  if (error instanceof PrintFailure) return { code: error.code, retry: ["uncertain_create", "uncertain_cancel", "callback_pending"].includes(error.code) };
   return { code: "internal", retry: true };
 }
 

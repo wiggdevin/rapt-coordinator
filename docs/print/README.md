@@ -213,6 +213,9 @@ the vendor ID and flags attention. A retryable download warning sets
 `warning: "asset_download"`, alerts via `onError` and continues polling.
 A Complete order needs live shipped shipments. Detail errors require
 attention. Cancellation requires a matching GET showing Cancelled.
+Unreadable actions, cancellation or confirmation replies retry as
+`uncertain_cancel`. Each attempt rechecks availability before any new POST.
+Only record an outcome after confirmation.
 
 Use `PRODIGI_API_KEY`. `PRODIGI_BASE_URL` must be the official sandbox
 (default) or production v4.0 HTTPS endpoint and agree with any explicit

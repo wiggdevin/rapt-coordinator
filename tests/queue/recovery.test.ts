@@ -64,6 +64,21 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     expect(alerts).toEqual(["internal"]);
   }
 
+  it("rechecks actions after an unreadable cancel and records only the confirmed result", async () => {
+    await open();
+    const { work, store, fetchImpl } = setup();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+      .mockResolvedValueOnce(new Response("<html>"))
+      .mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }))
+      .mockResolvedValueOnce(json({ outcome: "Ok", order: { ...wire, status: { stage: "Cancelled" } } }));
+    await queue.enqueue(cancel);
+    await work();
+    await vi.waitFor(() => expect(store.recordCancellation).toHaveBeenCalledOnce(), wait);
+    expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: true });
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "POST", "GET", "GET"]);
+    expect(alerts).toEqual([]);
+  });
+
   it("records cancellation after loss of the rate backend", async () => {
     await open();
     const { work, store, fetchImpl } = setup();

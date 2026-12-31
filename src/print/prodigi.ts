@@ -3,7 +3,7 @@ import { z } from "zod";
 import { PrintEventSchema, type PrintJob } from "../contract/jan-v1-contract.js";
 import type { PrintFulfillmentAdapter, PrintOrderResult, PrintQuote, PrintVendorDeletionResult, Shipment } from "./adapter.js";
 import { normalize } from "./address.js";
-import { parse, PrintFailure, PrintHttpError, requestJson, type PrintRequest, type Transport } from "./http.js";
+import { parse, PrintFailure, PrintHttpError, requestJson, unreadableReply, type PrintRequest, type Transport } from "./http.js";
 
 export const PRODIGI_SKU_US_BLANK_ENVELOPE = "GLOBAL-GRE-MOH-7X5-BLA";
 const LIVE = "https://api.prodigi.com/v4.0";
@@ -252,16 +252,25 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   }
 
   async cancel(id: string, context?: PrintRequest) {
+    try {
+      return await this.cancelAndConfirm(id, context);
+    } catch (error) {
+      if (unreadableReply(error)) throw new PrintFailure("uncertain_cancel");
+      throw error;
+    }
+  }
+
+  private async cancelAndConfirm(id: string, context?: PrintRequest) {
     const path = "/orders/" + validId(id) + "/actions";
-    const actions = parse(z.object({ outcome: ok, cancel: z.object({ isAvailable: z.unknown() }) }),
+    const actions = parse(z.object({ outcome: ok, cancel: z.object({ isAvailable: z.string().regex(/\S/) }) }),
       await this.request(path, undefined, context));
     let lostReply: unknown;
     if (actions.cancel.isAvailable !== "No") {
-      try { await this.request(path + "/cancel", {}, context); }
-      catch (error) {
-        const unreadable = error instanceof PrintFailure && ["invalid_response", "response_too_large"].includes(error.code);
-        if (!unreadable && (!(error instanceof PrintHttpError) || error.status === 429)) throw error;
-        if (!unreadable) lostReply = error;
+      try {
+        parse(z.object({ outcome: z.string().trim().min(1) }), await this.request(path + "/cancel", {}, context));
+      } catch (error) {
+        if (!(error instanceof PrintHttpError) || error.status === 429) throw error;
+        lostReply = error;
       }
     }
     const current = await this.fetchOrder(id, context);
