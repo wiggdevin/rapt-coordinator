@@ -193,7 +193,7 @@ export function defineDrill06(stores: StoreFactory): void {
   }
 
   describe("Drill 6: aborted reinstatement under an advancing witness", () => {
-    it("exact sequence: 100 WITHDRAW X -> 101 PROPOSE REINSTATE X [aborted] -> 102 WITHDRAW Y [witnessed]", async () => {
+    it("exact sequence: 100 WITHDRAW X -> 101 PROPOSE REINSTATE X -> 102 WITHDRAW Y [witnessed, reinstatement undecided] -> 103 ABORT", async () => {
       const w = await publishedWorld();
       await padTo(w, 99);
 
@@ -552,7 +552,7 @@ export function defineDrill06(stores: StoreFactory): void {
       await sweep(w, { blocked: [], playable: [z1, z2] });
     });
 
-    it("an unwitnessed or orphaned copy-reinstatement COMMIT lifts nothing; an edition reinstatement never lifts a copy", async () => {
+    it("an unwitnessed copy-reinstatement COMMIT lifts nothing; an edition reinstatement never lifts a copy", async () => {
       const w = await publishedWorld();
       await withdrawCopy(w.ledger, "op-wd-z1", COPY_Z1);
       await withdrawEdition(w.ledger, "op-wd-z", Z);
@@ -623,7 +623,7 @@ export function defineDrill06(stores: StoreFactory): void {
       await sweep(w, { blocked: [{ editionId: X }], playable: [{ editionId: Y }] });
     });
 
-    it("checkpoint taken while the withdrawal is still in the UNWITNESSED tail", async () => {
+    it("a checkpoint that starts with the withdrawal unwitnessed has it witnessed before taking the snapshot", async () => {
       const w = await publishedWorld();
       const stale = await proposeReinstate(w.ledger, "op-re-x", X);
       w.witness.failNextCommits(1);
@@ -637,7 +637,7 @@ export function defineDrill06(stores: StoreFactory): void {
       await sweep(w, { blocked: [{ editionId: X }], playable: [{ editionId: Y }] });
     });
 
-    it("checkpoint taken while a stale reinstatement COMMIT is unwitnessed; the witness then covers it", async () => {
+    it("a checkpoint that starts with a stale reinstatement COMMIT unwitnessed has it witnessed before taking the snapshot", async () => {
       const w = await publishedWorld();
       await withdrawEdition(w.ledger, "op-wd-x-1", X);
       const stale = await proposeReinstate(w.ledger, "op-re-x", X);

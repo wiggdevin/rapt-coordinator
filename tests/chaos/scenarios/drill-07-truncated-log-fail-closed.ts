@@ -4,8 +4,9 @@
  * (temporarily unavailable)."
  *
  * The drill truncates Log A behind the witness by every possible depth, then walks every other
- * corruption class of Log A, the decision mutexes, the payload blobs and Witness B. Each one
- * must surface as RecoveryFailClosedError and never as a reconstructed state. It also checks
+ * corruption class of Log A, the decision mutexes, the payload blobs and Witness B. None may
+ * produce a reconstructed state or anything playable; most cases also require
+ * RecoveryFailClosedError. It also checks
  * that mutating entry points (reconcile, plain writes, coordinator publication and takeover)
  * do not turn a corrupted ledger back into one that grants access, and that the availability
  * side still holds: a Log A tail AHEAD of the witness reconstructs, restricts from it apply and
@@ -316,11 +317,12 @@ export function defineDrill07(stores: StoreFactory): void {
       }
     });
 
-    it("a write that lands short of the witness head cannot move the witness back (k >= 2)", async () => {
+    it("a write refused at truncation depth 3 lands nothing and leaves Witness B unchanged", async () => {
       const w = await buildBase();
       const host = await fork(w);
       await truncateTail(host.logA, 3);
       const logBefore = await readLog(host.logA);
+      const headBefore = await host.witness.peekHead();
       await expect(
         host.ledger.recordRestriction({
           epoch: 1,
@@ -330,7 +332,8 @@ export function defineDrill07(stores: StoreFactory): void {
         }),
       ).rejects.toThrow("Log A truncated behind Witness B");
       expect(await readLog(host.logA)).toEqual(logBefore);
-      expect((await host.witness.peekHead())?.seq).toBe(BASE_HEAD_SEQ);
+      expect(headBefore?.seq).toBe(BASE_HEAD_SEQ);
+      expect(await host.witness.peekHead()).toEqual(headBefore);
       await expectFailClosed(host.ledger);
       await expect(
         host.ledger.proposeGrant({
@@ -378,8 +381,7 @@ export function defineDrill07(stores: StoreFactory): void {
     const DENIED = { allowed: false, reason: "unavailable" };
     const ACTIVE = { allowed: true, reason: "active" };
 
-    // appendLogA() never compares the Log A tail with the Witness B head, and the witness
-    // accepts a head at the SAME seq with a DIFFERENT head_hash (only seq < head.seq is refused).
+    // Guards against a write at the lost sequence passing the witness and bringing the edition back.
     it("an ordinary write after a 1-entry truncation does not resurrect the lost withdrawal", async () => {
         const w = await truncatedWithdrawal(false);
         await writeUnrelated(w).catch(() => undefined);
@@ -389,7 +391,12 @@ export function defineDrill07(stores: StoreFactory): void {
     // The same root cause through reconcile: the orphan's COMMIT is appended at the lost seq.
     it("reconcile does not heal a truncated tail by re-driving an orphaned decision into the lost seq", async () => {
         const w = await truncatedWithdrawal(true);
+        const logBefore = await readLog(w.logA);
+        const headBefore = await w.witness.peekHead();
+        expect(logBefore.some((e) => e.seq === headBefore!.seq), "the witnessed slot is lost").toBe(false);
         await w.ledger.reconcilePendingDecisions(1).catch(() => undefined);
+        expect(await readLog(w.logA)).toEqual(logBefore);
+        expect(await w.witness.peekHead()).toEqual(headBefore);
         expect(await publicPlay(w.newLedger(), { editionId: "edition-x" })).toEqual(DENIED);
         expect(await publicPlay(w.newLedger(), { editionId: "edition-z" })).toEqual(DENIED);
       });
@@ -564,7 +571,7 @@ export function defineDrill07(stores: StoreFactory): void {
       }
     });
 
-    it("deleting a COMMIT mutex and then sealing an ABORT for the same op cannot produce a usable ledger", async () => {
+    it("deleting a COMMIT mutex and then attempting to seal an ABORT for the same op cannot produce a usable ledger", async () => {
       const w = await buildBase();
       const host = await fork(w);
       const prop = await proposalOf(host.logA, "op-pub-a");
@@ -710,15 +717,17 @@ export function defineDrill07(stores: StoreFactory): void {
       expect(resolvePlay(state, { editionId: ED.b }).allowed).toBe(false);
     });
 
-    it("orphaned-decision repair during a witness outage writes nothing and grants nothing", async () => {
+    it("orphaned-decision repair during a witness outage appends no ledger entry and grants nothing", async () => {
       const w = await buildBase();
       const host = await fork(w);
       const pending = await proposalOf(host.logA, "op-pending-c");
       await host.ledger.writeAtomicDecision({ op_id: "op-pending-c", decision: "COMMIT", ref_seq: pending.seq });
+      const logBefore = await readLog(host.logA);
       host.witness.unavailable = true;
       await expect(host.ledger.reconcilePendingDecisions(1)).rejects.toThrow(/Witness B (unavailable|unreachable)/);
       await expectFailClosed(host.ledger, /Witness B (unavailable|unreachable)/);
       host.witness.unavailable = false;
+      expect(await readLog(host.logA)).toEqual(logBefore);
 
       const state = await host.ledger.reconstruct();
       expect(state.logASeq).toBe(BASE_HEAD_SEQ);
@@ -770,21 +779,21 @@ export function defineDrill07(stores: StoreFactory): void {
       }
     });
 
-    /** Strip decision_hash from a witnessed COMMIT, rewrite its mutex, then re-link and re-witness. */
-    async function hashlessCommit(): Promise<Host> {
+    /** Strip decision_hash from a witnessed COMMIT, leave its mutex, then re-link and re-witness. */
+    async function relinkedCommit(keepHash: boolean): Promise<Host> {
       const host = await fork(await buildBase());
       const commit = (await readLog(host.logA)).find((e) => e.kind === "COMMIT" && e.op_id === "op-pub-a")!;
-      const mutex = (await host.logA.peek(decisionKey("op-pub-a")))!.body;
-      await host.logA.tamper(decisionKey("op-pub-a"), editDecision(mutex, { decided_at: "2027-02-01T00:00:00.000Z" }));
       const head = await relinkFrom(host.logA, commit.seq, (e) =>
-        e.seq === commit.seq ? { ...e, decision_hash: undefined } : e,
+        e.seq === commit.seq && !keepHash ? { ...e, decision_hash: undefined } : e,
       );
       await forceWitnessTo(host.witness, head);
       return host;
     }
 
     it("a sequenced decision without decision_hash fails closed", async () => {
-        await expectDenied((await hashlessCommit()).ledger);
+        // Control: the same re-link with the hash kept still reconstructs, so only the hash is at fault.
+        await expect((await relinkedCommit(true)).ledger.reconstruct()).resolves.toBeDefined();
+        await expectFailClosed((await relinkedCommit(false)).ledger, /Invalid Log A entry or digest/);
       });
   });
 
@@ -833,6 +842,8 @@ export function defineDrill07(stores: StoreFactory): void {
     async function takeoverAfterTruncation() {
       const w = await buildBase();
       await truncateTail(w.logA, 2);
+      const headBefore = await w.witness.peekHead();
+      const historyBefore = w.witness.history.length;
       const published = await w.coordinator.executeForwardPublication(publication(w, "op-fwd-c")).then(
         () => "published",
         (err: Error) => err.name,
@@ -857,13 +868,15 @@ export function defineDrill07(stores: StoreFactory): void {
           (r) => r.status,
           (err: Error) => err.name,
         );
-      return { w, takeover };
+      return { w, takeover, headBefore, historyBefore };
     }
 
     // The order deleted at the lost seq 12 must not become playable again.
     const DELETED_ORDER: CardScan = { editionId: ED.a, orderId: ORDER_9 };
     it("a coordinator takeover after truncation does not re-witness a forked tail", async () => {
-        const { w } = await takeoverAfterTruncation();
+        const { w, headBefore, historyBefore } = await takeoverAfterTruncation();
+        expect(await w.witness.peekHead()).toEqual(headBefore);
+        expect(w.witness.history.length).toBe(historyBefore);
         expect(await publicPlay(w.newLedger(), DELETED_ORDER)).toEqual({ allowed: false, reason: "unavailable" });
       });
   });
