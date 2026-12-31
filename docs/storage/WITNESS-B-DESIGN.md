@@ -68,22 +68,41 @@ The fake S3 budget test uses 1,000-key pages at 2,500, 10,000 and 50,000 records
 | Withdrawal during a paused audit | 9 | 9 | 9 | 9 |
 | Warm withdrawal during a B outage | 6 | 6 | 6 | 6 |
 
-Two extra segments account for the extra cold reads at 50,000. Each cold recovery, warm `reconstruct()` and `reconcilePendingDecisions()` using a checkpoint downloads all its segments, about 3.2 MB at 10,000 entries and 105 MB at 320,000 in the UUID withdrawal fixture. Cost also depends on the suffix, pending markers, open proposals and pagination. Large snapshots require memory proportional to decoded state.
+Two extra segments account for the extra cold reads at 50,000. A cold recovery, warm `reconstruct()` or `reconcilePendingDecisions()` using a checkpoint downloads all its encrypted segments. With UUID identifiers and four withdrawals per intent ABORT, that is about 3.2 MB at 10,000 entries and 105 MB at 320,000. With only distinct `WITHDRAW_COPY` entries, 10,000 entries take 3.5 MB. Cost also depends on the suffix, pending markers, open proposals and pagination. Large snapshots require memory proportional to decoded state.
 
 ### Repeated operations
 
 The identical-retry test uses 2,500 and 10,000 records at checkpoint creation. It repeats entries near genesis and in the six-record suffix, always following a later append. The fake stores report the same request counts at both sizes. In operation order RESTRICT / PROPOSE / COMMIT / ABORT, a warm writer uses 5 / 9 / 13 / 13 calls on either side. A recovered instance uses the same counts for the suffix and 7 / 11 / 15 / 15 before the checkpoint. Those two additional requests fetch and confirm the uncached witness version. A new instance adds 32 requests for initial recovery in this one-segment fixture. The point read scales with versions of the target key, independently of its distance from the head.
 
+The verified window advances only on recovery or confirmation of a newer restriction or COMMIT. If an instance only looks up or retries while another writer appends, it lists about two more pages per 1,000 new records since the window last moved, regardless of total ledger size. With suffix bodies cached, 0, 1,500 and 2,500 external appends cost 5, 7 and 9 calls for an older restriction retry or 3, 5 and 7 for a lookup. A new confirmed restriction on that instance resets the counts to 5 and 3. Reading uncached suffix bodies costs extra.
+
 ### Capacity and cadence
+
+Each segment holds up to 2 MiB before encoding and encryption. We measured encrypted segment bodies with `Checkpoints.prepare` at 10,000, 100,000 and 500,000 entries, using distinct UUID identifiers and one PROPOSE/COMMIT pair per grant. The withdrawal-only range covers the two larger samples. Sizes use decimal MB. The 64-segment estimates use the unencoded size at 500,000 entries. Longer fields and extra state reduce capacity.
 
 | Workload | Stored bytes per entry | Approximate capacity at 64 segments |
 | --- | ---: | ---: |
-| Withdrawals with UUID identifiers | 326 | 730,000 entries |
-| Grants with small payloads | 420–427 | 560,000 entries |
+| 4 withdrawals : 1 intent ABORT, UUID identifiers | ≈326 | 730,000 entries |
+| `WITHDRAW_COPY` only, UUID operation and copy IDs | 355–358 | 666,000 entries |
+| `EDITION_POINTER_SET` with approval ID | 463–466 | 512,000 entries |
+| `CREDENTIAL_MAPPED` with copy ID | 383–386 | 618,000 entries |
+| `BATCH_MINTED` with edition ID and count | 340–344 | 694,000 entries |
+| `BATCH_MINTED` also carrying key ID and manifest hash | 424–427 | 559,000 entries |
+
+The publication pointer uses a 64-character bundle hash, shell version `1.0.0`, revision and epoch 1, and a unique edition and approval per grant. Credential mappings store a 64-character `credential_hash` and `copy_id`. Both batch examples store `batch_id`, `edition_id` and `count` of 500. The larger batch adds `kid` of `k1` and a 64-character `manifest_hash`. Its measured 424–427 bytes per entry replace the earlier generic grant estimate of 420–427.
 
 Both issuance and loading warn at 32 segments and refuse more than 64. Use one issuer per namespace and **issue every 500 records** until superseded checkpoint verification no longer downloads their segments. This optimization is required before production.
 
-Each full audit, including the one required for issuance, reloads every segment of every prior checkpoint. If snapshot bytes grow proportionally with entry count, the sum of earlier snapshot sizes grows quadratically at a fixed cadence. Starting at 10,000 entries and issuing every 50 records, measured transfers at issuances 2, 5, 10 and 20 were 8.5, 18.3, 34.7 and 68.2 MB. The following estimates cover daily segment reads for issuance at 60,000 entries and 2,000 new records per day. Additional audits incur the same historical download per audit.
+Each full audit downloads every segment of every earlier checkpoint. Issuance audits once before signing, again after reconciling orphaned decisions or an unwitnessed suffix, and again if it aborts abandoned checkpoint proposals. At fixed cadence, the total bytes downloaded per audit grow quadratically as both checkpoint size and checkpoint count increase.
+
+The local fake started with 8,000 withdrawals and 2,000 intent ABORTs, all with UUID identifiers. Between issuances, the writer added 40 withdrawals and 10 intent ABORTs. Each column measures a single issuance with a warm cache and one audit. The measurements cover body bytes only.
+
+| Decimal MB per issuance | 2nd | 5th | 10th | 20th |
+| --- | ---: | ---: | ---: | ---: |
+| GET responses including listings | 5.9 | 15.7 | 32.3 | 66.9 |
+| GET responses including listings plus PUT uploads | 9.1 | 18.9 | 35.7 | 70.4 |
+
+The following daily projections count only segment downloads for issuance at 60,000 entries with 2,000 new records per day in the same mix. Independent audits add their own downloads.
 
 | Interval in records | Segment reads per day | Download per day |
 | ---: | ---: | ---: |
@@ -98,7 +117,8 @@ Longer intervals increase suffix reads. An initial cold withdrawal took 25 reque
 | Path at 10,000 entries | Measured requests and scope |
 | --- | --- |
 | Explicit audit or warm issuance | Audit 22,035. Warm issuance 56 plus one GET per earlier segment. Both inventory from genesis. |
-| Missing or invalid locator on a cold instance | 20,049 or 20,058 for full verification. An unavailable locator also permits full replay. |
+| Cold start, or any `reconstruct()` or reconciliation, with a missing or invalid locator | Cold 20,049 missing / 20,058 invalid. Recovered 20,038 for reconstruction. An unavailable locator also permits full replay. |
+| New-instance restriction with an unreadable checkpoint segment | 10,022 with one withdrawal after issuance. The restriction reads all of Log A after segment GET retries fail. |
 | Delayed older baseline, failed checkpoint or suffix verification | Full verification, with cost depending on where recovery failed. Restrictions can use a direct chain read. A segment outage stops non-restricting operations immediately. |
 | Cold restriction with B down or fence raised | 10,029 or 10,021 to verify all of Log A and record unwitnessed. A slow B can also exhaust the shared second before overlap verification and force this path, as observed on small ledgers. |
 | Witness PUT out of retries or missing a version ID | 10,034 or 10,033 for full witness history to resolve an ambiguous write or reject a missing receipt. |
@@ -106,7 +126,9 @@ Longer intervals increase suffix reads. An initial cold withdrawal took 25 reque
 | Historical retry using a legacy witness without `getRecord` | Both histories. The recovered retry fixture measured 20,035 / 20,039 / 20,043 / 20,043 for RESTRICT / PROPOSE / COMMIT / ABORT. |
 | Before the first usable checkpoint | A warm reconstruction inventories all pages, 28 requests with cached bodies. |
 
-Local development and test ledgers without `checkpoints` use full recovery and the optional encrypted cache bundle under `checkpoints/`. The bundle binds the checkpoint sequence and commit hash as associated data. It contains immutable R2 objects and verified B2 version bodies. Full inventories and digest checks still apply. Bundles above 16 MiB are skipped. Missing or invalid bundles fall back to authoritative reads. Concurrent operations on the same instance wait for cold cache verification. Invalid primed bytes discard both caches and trigger one retry. Authentication and availability failures during authoritative reads propagate immediately. `onCacheEvent({ kind, size, sequence })` reports read, write or oversize events. Zero means unknown for size or sequence.
+Publication calls `reconstruct()` before and after COMMIT. With a missing or malformed locator, the next reconstruction on a recovered instance took 20,038 calls at 10,000 withdrawals and 5,014 at 2,500. The following reconstruction used cached bodies and took 28 and 12 respectively. When idle reconciliation ran first instead, it took 20,041 and 5,017 calls. With a missing locator, reconciliation can reuse a fully audited in-memory prefix.
+
+A checkpoint covering zero entries has no overlap record and does not speed up recovery. Local development and test ledgers without `checkpoints` use full recovery and the optional encrypted cache bundle under `checkpoints/`. The bundle binds the checkpoint sequence and commit hash as associated data. It contains immutable R2 objects and verified B2 version bodies. Full inventories and digest checks still apply. Bundles above 16 MiB are skipped. Missing or invalid bundles fall back to authoritative reads. Concurrent operations on the same instance wait for cold cache verification. Invalid primed bytes discard both caches and trigger one retry. Authentication and availability failures during authoritative reads propagate immediately. `onCacheEvent({ kind, size, sequence })` reports read, write or oversize events. Zero means unknown for size or sequence.
 
 ## Integration and failures
 

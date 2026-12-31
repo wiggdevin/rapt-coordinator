@@ -1,6 +1,6 @@
 import { ConditionalRequestConflictError, StorageResponseError, UnsupportedConditionalError } from "../../src/storage/index.js";
 import { StorageAuthError, StorageUnavailableError } from "../../src/ledger/errors.js";
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
 import { Checkpoints, serialize } from "../../src/ledger/checkpoint.js";
@@ -1147,6 +1147,29 @@ it.each([
   expect((await open().ledger.recordRestriction({ ...restrict, op_id: "new" })).witnessed).toBe(true);
   expect(fake.requests.length).toBe(calls);
 });
+
+it("measures encrypted checkpoint bytes for 100,000 distinct UUID withdrawals", async () => {
+  const { ledger, logA, cipher, checkpoints, fake } = setup();
+  const snapshot = serialize(await ledger.audit());
+  const ts = runtime.now().toISOString();
+  let prev_hash = "0".repeat(64);
+  const entries = Array.from({ length: 100_000 }, (_, i) => {
+    const copy_id = randomUUID();
+    snapshot.withdrawnCopies.push(copy_id);
+    const fields = { kind: "RESTRICT" as const, op_type: restrict.op_type, op_id: randomUUID(),
+      seq: i + 1, epoch: 1, ts, prev_hash, payload: { copy_id } };
+    prev_hash = sha256Hex(canonicalJson(fields));
+    return { ...fields, entry_hash: prev_hash };
+  });
+  snapshot.checkpoint_seq = entries.length;
+  const cp = new Checkpoints(logA, cipher, checkpoints);
+  const { chunks } = await cp.prepare(snapshot, entries, randomUUID(), 1);
+  const bytes = chunks.reduce((sum, hash) =>
+    sum + Buffer.byteLength(fake.r2.get("run/checkpoint-segments/" + hash)!.body), 0);
+  expect(chunks).toHaveLength(10);
+  expect(bytes / entries.length).toBeGreaterThanOrEqual(354);
+  expect(bytes / entries.length).toBeLessThan(356);
+}, 30000);
 
 it("verifies a historical intent ABORT and uses full history only for a legacy witness", async () => {
   const { ledger, open } = setup();
