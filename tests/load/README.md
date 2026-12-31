@@ -134,7 +134,7 @@ Budgeted (customer-facing) op classes: `print_submit`, `restriction`, `grant`,
 `entitlement_check`, `publication`. Reported but not budgeted: `reconcile`, `checkpoint`,
 `sample_check`, `takeover`.
 
-The report prints the numbers of its own run. None are recorded here.
+The report prints the numbers of its own run.
 
 ## Reconciler
 

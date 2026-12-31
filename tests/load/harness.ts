@@ -106,7 +106,8 @@ export interface LoadConfig {
   /**
    * false (default): a takeover runs with Witness B healthy and faults suppressed. true: faults
    * stay on, and the run arms two: for the first publication and for the first takeover's
-   * EPOCH_INCREMENT. Only with concurrency 1 are they sure to hit those writes.
+   * EPOCH_INCREMENT. Only the controlled F4 scenario is sure to hit those writes: one worker and no
+   * racing edition withdrawal. Otherwise another operation can consume the armed faults.
    */
   takeoverWitnessFaults: boolean;
 }
@@ -1093,7 +1094,7 @@ class LoadRun {
           this.counts.reconcileDrivenAborts! += res.drivenAborts.length;
           return;
         } catch {
-          // Usually a Witness B fault, which is transient: run it again.
+          // Count the failed attempt and try again after a wait.
           this.contention.reconcileErrors! += 1;
           await this.backoff(attempt);
         }
@@ -1844,7 +1845,7 @@ class LoadRun {
         }
       }
       if (copy.state === "live" && copy.version > 1) {
-        // Live after an earlier change: an acknowledged reinstatement must have taken effect.
+        // A copy that is marked live after an earlier change must not be withdrawn.
         this.checked("acknowledgedWritesPresent");
         if (state.withdrawnCopies.has(copy.copyId)) {
           this.violation("acknowledgedWritesPresent", `${copy.copyId} still withdrawn ${where} after reinstatement`);
