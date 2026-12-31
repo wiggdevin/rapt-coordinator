@@ -1,3 +1,4 @@
+import { FakePrimaryDb } from "./chaos/support/primary.js";
 import { ShellJournal } from "../src/coordinator/dispatch.js";
 import { PlaintextTestCipher } from "./storage/plaintext.js";
 import { createStoresFromEnv } from "../src/config/index.js";
@@ -1857,6 +1858,31 @@ describe("standalone emergency rollback", () => {
     expect(f.provider.rollbackCalls).toHaveLength(5);
   });
 
+  it.each([
+    ["failed", "dpl-A", "dpl-C", true],
+    ["skipped", "dpl-A", "dpl-C", true],
+    ["failed", "dpl-C", "dpl-C", false],
+    ["skipped", "other", "dpl-C", false],
+    ["failed", null, "dpl-C", false],
+    ["failed", "dpl-A", "other", false],
+  ] as const)("recovers %s with live %s and requested target %s without a second POST", async (outcome, live, target, release) => {
+    const f = emergency();
+    f.provider.rollbackOutcome = outcome;
+    await expect(f.run()).rejects.toThrow(/rollback did not succeed/);
+    const held = await f.coord.readLease();
+    f.provider.productionDeploymentId = live;
+    const recovery = f.open().recoverOrEmergencyRollback(successor(target, f.primary));
+    if (release) {
+      await expect(recovery).resolves.toMatchObject({ status: "released_refused" });
+      expect(await f.coord.readLease()).toBeNull();
+      await expect(f.run()).rejects.toBeInstanceOf(PublicationRejectedError);
+    } else {
+      await expect(recovery).rejects.toBeInstanceOf(SettlementFreezeError);
+      expect(await f.coord.readLease()).toEqual(held);
+    }
+    expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+  });
+
   it("preserves deferred pointers after a lost offline receipt until an adapter is available", async () => {
     const f = emergency();
     f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
@@ -1891,6 +1917,83 @@ describe("standalone emergency rollback", () => {
     expect((await f.ledger.reconstruct()).consumedApprovals.size).toBe(2);
     return f;
   }
+
+  async function publishedWithPointer() {
+    const f = emergency();
+    const primary = new FakePrimaryDb();
+    const revert = primary.revertEditionPointersBeforeShellRollback.bind(primary);
+    primary.revertEditionPointersBeforeShellRollback = async epoch => {
+      await revert(epoch);
+      for (const [id, pointer] of primary.pointers) {
+        if (pointer.releaseEpoch < epoch) primary.pointers.delete(id);
+      }
+    };
+    f.params.primary = primary;
+    await f.coord.executeForwardPublication({ ...f.request(), primary });
+    Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: 1 });
+    expect(await primary.isPointerActivatedAndApprovalConsumed("approval")).toBe(true);
+    return { ...f, primary };
+  }
+
+  it.each(["expiry", "read failure", "five conflicts"])("allows one accepted rollback after reversion and %s", async reason => {
+    const f = await publishedWithPointer();
+    const auth = f.params.authorization;
+    const revert = f.primary.revertEditionPointersBeforeShellRollback;
+    vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback").mockImplementationOnce(async epoch => {
+      await revert(epoch);
+      if (reason === "expiry") f.now.setTime(Date.parse(auth.expires_at));
+      if (reason === "read failure") vi.spyOn(f.provider, "getSettlementInfo").mockRejectedValueOnce(new Error("read failure"));
+      if (reason === "five conflicts") f.provider.rollback409Count = 5;
+    });
+    await expect(f.run()).rejects.toThrow(reason === "expiry" ? /expired/ : reason === "read failure" ? /read failure/ : /409/);
+    if (reason === "five conflicts") {
+      await expect(f.open().recoverOrEmergencyRollback(successor("dpl-C", f.primary)))
+        .resolves.toMatchObject({ status: "released_refused" });
+    }
+    expect(f.provider.rollbackCalls).toHaveLength(reason === "five conflicts" ? 5 : 0);
+    expect(f.primary.consumedApprovals.has("approval")).toBe(true);
+    expect(await f.primary.isPointerActivatedAndApprovalConsumed("approval")).toBe(false);
+    expect((await f.ledger.reconstruct()).editions.get("ed")?.release_epoch).toBe(1);
+    Object.assign(auth, { lease_generation: 3, expected_epoch: 2, expires_at: new Date(f.now.getTime() + 60_000).toISOString() });
+    const send = vi.spyOn(f.provider, "rollback");
+    await expect(f.run()).resolves.toMatchObject({ status: "rolled_back", newEpoch: 3 });
+    expect(send).toHaveBeenCalledOnce();
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("accepts one new online rollback after reconciling offline pointers", async () => {
+    const f = await publishedWithPointer();
+    const auth = f.params.authorization;
+    f.primary.alive = auth.primary_available = f.params.primaryDbRecovered = false;
+    await expect(f.run()).resolves.toMatchObject({ status: "rolled_back", pointersPending: true });
+    expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+    auth.target_deployment_id = f.params.rollbackTargetDeploymentId = "dpl-A";
+    Object.assign(auth, { source_deployment_id: "dpl-C", lease_generation: 3, expected_epoch: 2 });
+    await expect(f.run()).rejects.toThrow(/reconciliation required/);
+    f.primary.alive = auth.primary_available = f.params.primaryDbRecovered = true;
+    const send = vi.spyOn(f.provider, "rollback");
+    await expect(f.run()).resolves.toMatchObject({ status: "rolled_back", newEpoch: 3 });
+    expect(f.primary.revertCalls).toEqual([2, 3]);
+    expect(await f.primary.isPointerActivatedAndApprovalConsumed("approval")).toBe(false);
+    expect(send).toHaveBeenCalledOnce();
+    expect(f.provider.rollbackCalls).toEqual(["dpl-C", "dpl-A"]);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it.each(["malformed", "denied"])("keeps deferred pointers untouched for %s authorization", async reason => {
+    const f = emergency();
+    f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
+    await f.run();
+    const marker = await f.logA.get(SHELL_LEASE_KEY);
+    const revert = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback");
+    f.params.authorization.primary_available = f.params.primaryDbRecovered = true;
+    if (reason === "malformed") f.params.authorization.signature = "";
+    else f.verify.mockResolvedValue(false);
+    await expect(f.run()).rejects.toBeInstanceOf(PublicationRejectedError);
+    expect(revert).not.toHaveBeenCalled();
+    expect(await f.logA.get(SHELL_LEASE_KEY)).toEqual(marker);
+    expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+  });
 
   it.each([true, false])("checks only the current edition online (approval present %s)", async present => {
     const f = await publishedTwice();

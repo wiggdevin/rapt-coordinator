@@ -222,7 +222,10 @@ export interface PrimaryPublicationAdapter {
   }): Promise<void>;
   /** Checks whether primary DB already reflects pointer activation + consumed approval for opId/approvalId. */
   isPointerActivatedAndApprovalConsumed(approvalId: string): Promise<boolean>;
-  /** Reverts edition pointers BEFORE rolling back the shell (rollback = pointers first, then shell). */
+  /**
+   * Revert only pointers whose release epoch is below newEpoch. This must be
+   * idempotent because a second coordinator may arrive after a newer publication.
+   */
   revertEditionPointersBeforeShellRollback(newEpoch: number): Promise<void>;
 }
 
@@ -619,9 +622,21 @@ export class SerializedShellCoordinator {
       pollIntervalMs: params.pollIntervalMs,
     });
 
-    if (lease.dispatch?.context.kind === "emergency" &&
-        (priorSettlement.outcome !== "succeeded" || intent.target_deployment_id !== params.rollbackTargetDeploymentId)) {
-      throw new SettlementFreezeError("Emergency rollback not confirmed on the requested target. Lease retained.");
+    if (lease.dispatch?.context.kind === "emergency") {
+      const { outcome, productionDeploymentId } = priorSettlement;
+      const recorded = lease.dispatch.settlement;
+      if (intent.target_deployment_id !== params.rollbackTargetDeploymentId ||
+          (recorded && (recorded.outcome !== outcome || recorded.productionDeploymentId !== productionDeploymentId)) ||
+          (outcome !== "succeeded" && productionDeploymentId !== intent.prev_deployment_id)) {
+        throw new SettlementFreezeError("Emergency rollback not confirmed on the requested target. Lease retained.");
+      }
+      if (outcome === "failed" || outcome === "skipped") {
+        const terminal = recorded ? existing : await this.journal.advance(existing, "SETTLED", {
+          settlement: { outcome, productionDeploymentId },
+        });
+        await this.journal.release(terminal);
+        return { status: "released_refused", opId: intent.op_id };
+      }
     }
 
     // Step 2: Reconcile any orphaned atomic decisions & unwitnessed COMMIT/ABORT entries first
@@ -884,20 +899,21 @@ export class SerializedShellCoordinator {
     token: string;
   }) {
     params = { ...params, activeEditionMinShellVersions: [...params.activeEditionMinShellVersions] };
-    if (params.primaryDbRecovered) {
-      await this.journal.reconcilePointers(params.primary);
-    }
     const parsed = EmergencyRollbackAuthorizationSchema.safeParse(params.authorization);
     if (!parsed.success) throw new PublicationRejectedError("Invalid emergency authorization");
     const auth = Object.freeze(parsed.data);
-    const slot = this.journal.vacancy(await this.journal.snapshot());
     if (auth.primary_available !== params.primaryDbRecovered || (params.primaryDbRecovered && !params.primary) ||
-        auth.project_id !== this.projectId || auth.lease_generation !== slot.generation + 1 ||
+        auth.project_id !== this.projectId ||
         auth.target_deployment_id !== params.rollbackTargetDeploymentId ||
         auth.target_shell_version !== params.rollbackTargetShellVersion || !validShellVersion(auth.target_shell_version) ||
         Date.parse(auth.expires_at) <= this.now().getTime() ||
         (await this.options.verifyEmergencyAuthorization?.(auth)) !== true) {
       throw new PublicationRejectedError("Missing, expired or mismatched emergency authorization");
+    }
+    if (params.primaryDbRecovered) await this.journal.reconcilePointers(params.primary);
+    const slot = this.journal.vacancy(await this.journal.snapshot());
+    if (auth.lease_generation !== slot.generation + 1) {
+      throw new PublicationRejectedError("Emergency authorization has a mismatched lease generation");
     }
     const state = await this.ledger.reconstruct();
     if (state.epoch !== auth.expected_epoch || state.logASeq !== state.witnessedSeq ||
@@ -910,8 +926,9 @@ export class SerializedShellCoordinator {
       }
     }
     if (params.primaryDbRecovered) {
-      for (const { approval_id } of state.editions.values()) {
-        if (approval_id && !await params.primary?.isPointerActivatedAndApprovalConsumed(approval_id)) {
+      // A previous rollback can remove the primary pointer while its edition remains in Log A.
+      for (const { approval_id, release_epoch } of state.editions.values()) {
+        if (release_epoch >= state.epoch && approval_id && !await params.primary?.isPointerActivatedAndApprovalConsumed(approval_id)) {
           throw new SettlementFreezeError("Primary activation unconfirmed");
         }
       }
