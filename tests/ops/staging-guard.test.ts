@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("876ee0fe61c3100812e42c9e3581759c177416b11e6e9a5816c19ce6013ea2e1");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("890ff2390c8b9e57d8866c2d7a3b021788042ed27030293f6790fce9d1c98ea9");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -99,7 +99,7 @@ it("confines shell and isolation secrets to the guarded provider step", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
   const secrets = Object.keys(storage);
-  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(33);
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(34);
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
@@ -113,7 +113,7 @@ it("confines shell and isolation secrets to the guarded provider step", () => {
   const isolation = [
     "AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKET",
     "AGENT_WITNESS_B_ACCESS_KEY_ID", "AGENT_WITNESS_B_SECRET_ACCESS_KEY", "AGENT_WITNESS_B_BUCKET",
-    "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL",
+    "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL", "PRODIGI_API_KEY",
   ];
   for (const key of isolation) {
     writeFileSync(join(cwd, "results/summary.json"), JSON.stringify({ value: "synthetic-value" }));
@@ -122,6 +122,8 @@ it("confines shell and isolation secrets to the guarded provider step", () => {
   for (const key of [...secrets, ...isolation, "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
     expect(provider).toContain(key + ": ${{ secrets." + key + " }}");
   }
+  expect(workflow.replace(provider, "")).not.toContain("PRODIGI_API_KEY");
+  expect(workflow).not.toContain("secrets.PRINT_ASSET_ALLOWED_HOSTS");
   expect(provider).toContain("node docs/ops/staging-guard.mjs scan-providers");
   expect(workflow.split("id: scan")[1]).toContain("env: *storage");
   expect(workflow.split("id: chaos")[1]!.split("id: gate")[0]).not.toMatch(/secrets\.|\*storage/);
@@ -254,15 +256,18 @@ it("pins every workflow action to exactly 40 hexadecimal digits", () => {
   }
 });
 
-it("pins the second checkout to a full commit for all only", () => {
+it("pins the same private build for CI, chaos and all", () => {
   const revision = privateRevision(workflow);
   expect(revision).toBeDefined();
+  for (const file of ["ci", "release"]) {
+    expect(privateRevision(readFileSync(`.github/workflows/${file}.yml`, "utf8"))).toBe(revision);
+  }
   for (const ref of ["main", revision!.slice(0, 7)]) {
     expect(privateRevision(workflow.replace(revision!, ref))).toBeUndefined();
   }
   const steps = workflow.split("\n      - ").filter(s => s.includes("drill libraries"));
   expect(steps).toHaveLength(2);
-  for (const step of steps) expect(step).toContain("if: inputs.suite == 'all'");
+  for (const step of steps) expect(step).toContain("if: inputs.suite == 'all' || inputs.suite == 'chaos'");
   expect(steps[0]).toContain("persist-credentials: false");
   expect(workflow.indexOf("Build drill libraries")).toBeLessThan(workflow.indexOf("live-settings.sh create"));
   expect(steps[1]).toContain("npm ci --ignore-scripts\n          npm run build");

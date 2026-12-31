@@ -7,7 +7,8 @@ import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
-import { emptyPrefix } from "./stores.js";
+import { fitsDelete } from "./worker.js";
+import { started, emptyPrefix } from "./stores.js";
 import { StorageUnavailableError } from "../../src/storage/s3.js";
 import { FakeShell } from "./fake-shell.js";
 import { Client } from "pg";
@@ -26,8 +27,10 @@ let fake: FakeS3;
 let shell: FakeShell;
 let disconnect: (() => Promise<void>) | undefined;
 const prefix = "drills/123-2/providers/";
-let fail: "storage" | "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
+let fail: "storage" | "witness" | "cancel" | "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
 let outageUntil = 0;
+const printCalls: string[] = [];
+let deletionEntry: unknown;
 let edgeFault: string | undefined;
 let bundleCalls = 0;
 let buckets: Record<string, FakeS3>;
@@ -46,6 +49,18 @@ const server = createServer(async (req, res) => {
   calls.push(call);
   const bytes = [];
   for await (const chunk of req) bytes.push(chunk);
+  if (req.method === "PUT" && bucket === "log" && url.pathname.includes("/drill-08-deletion-active-worker/log/seq-")) {
+    deletionEntry = JSON.parse(Buffer.concat(bytes).toString());
+  }
+  if (url.pathname.startsWith("/v4.0/")) {
+    const path = url.pathname;
+    printCalls.push(req.method + " " + path);
+    const order = { id: "fixture", merchantReference: "drill8-123-2" };
+    const stage = path.endsWith("orders") || fail === "cancel" ? "InProgress" : "Cancelled";
+    return res.end(JSON.stringify(path.endsWith("actions") ? { outcome: "Ok", cancel: { isAvailable: "Yes" } }
+      : path.endsWith("cancel") ? { outcome: "Cancelled" }
+      : { outcome: path.endsWith("orders") ? "Created" : "Ok", order: { ...order, status: { stage } } }));
+  }
   const reply = (status: number, body = "") => { res.writeHead(status); res.end(body); };
   if (agent && fault === "dead:" + name) return reply(403);
   if (agent && fault === "expired:" + name && calls.includes("agent:vercel:rollback")) return reply(403);
@@ -118,6 +133,7 @@ const server = createServer(async (req, res) => {
     if (Date.now() < outageUntil) return res.writeHead(503).end();
   }
   const reject = (fail === "storage" && req.method === "PUT" && /drill-01.*(forward\/log|restore)/.test(path)) ||
+    (fail === "witness" && req.method === "PUT" && witness) ||
     ((fail === "abort" || fail === "both") && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
     ((fail === "cleanup" || fail === "both") && req.method === "DELETE" && witness);
   if (disconnect && req.method === "PUT" && path.includes("drill-05")) {
@@ -135,6 +151,8 @@ const server = createServer(async (req, res) => {
 });
 
 beforeEach(async () => {
+  printCalls.length = 0;
+  deletionEntry = undefined;
   cwd = tmp();
   fake = new FakeS3();
   calls.length = 0;
@@ -158,7 +176,7 @@ afterEach(async () => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
-async function run(overrides = {}, scan = false) {
+async function run(overrides = {}, scan: boolean | "bridge" | "worker-loopback" = false) {
   const keys = generateKeyPairSync("ed25519");
   const env = {
     ...testEnv(), RAPT_LIVE_STAGING: "1", RAPT_STORE_PREFIX: "drills/123-2/",
@@ -181,7 +199,7 @@ async function run(overrides = {}, scan = false) {
   for (const key of ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY"] as const) {
     env[key] = "synthetic";
   }
-  if (scan) {
+  if (scan === true) {
     const fixture = join(build, "tests/staging/scan-fixture.js");
     writeFileSync(fixture, `
       import { guard, cleanup, requests } from "./stores.js";
@@ -197,8 +215,8 @@ async function run(overrides = {}, scan = false) {
     ], { cwd, env, timeout: 20_000 });
   }
   return promisify(execFile)(process.execPath, [
-    "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging/run.js"),
-  ], { env, cwd: edgeFault === "proof" || edgeFault === "failure" || edgeFault === "failure+delete" ? cwd : undefined, timeout: fail === "slow" ? 240_000 : 45_000 });
+    "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging", scan === "worker-loopback" ? "worker-loopback.js" : "run.js"),
+  ], { env, cwd: scan === "bridge" || edgeFault === "proof" || edgeFault === "failure" || edgeFault === "failure+delete" ? cwd : undefined, timeout: fail === "slow" ? 240_000 : 45_000 });
 }
 
 function verifyCleanup() {
@@ -233,7 +251,7 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   expect(shell.conflicts).toBe(5);
   expect(shell.served).toBe("a");
   const count = (...names: string[]) => calls.filter(call => names.includes(call.split(":")[1]!)).length;
-  expect(requests).toEqual({ postgres: 0, edge: 0, logA: count("log", "ownlog"), witnessB: count("history", "ownhistory"),
+  expect(requests).toEqual({ postgres: 0, edge: 0, print: 0, logA: count("log", "ownlog"), witnessB: count("history", "ownhistory"),
     media: count("media"), edgeStorage: count("edge"), vercel: shell.calls + count("vercel", "ownProject") });
   const denied = calls.filter(call => call.startsWith("agent:") && !call.startsWith("agent:own"));
   expect(denied).toEqual([
@@ -491,11 +509,156 @@ it.each([{ PGHOST: "remote.invalid" }, { GITHUB_ACTIONS: "true" }])("requires jo
   expect(fake.requests).toHaveLength(0);
 });
 
+it("reserves settlement and cleanup time even with two full delete attempts", () => {
+  expect(fitsDelete(started + 315_000, 1250, 1520)).toBe(true);
+  expect(fitsDelete(started + 375_000, 1499, 1599)).toBe(true);
+  expect(fitsDelete(started + 375_001, 1499, 1599)).toBe(false);
+  expect(fitsDelete(started, 1500, 0)).toBe(false);
+  expect(fitsDelete(started, 0, 1600)).toBe(false);
+});
+
 const pgPort = process.env.RAPT_TEST_PG_PORT;
+if (!pgPort) console.warn("Skipping loopback Postgres drills 03, 05 and 08 without RAPT_TEST_PG_PORT");
 if (pgPort) {
   const postgres = { PGHOST: "127.0.0.1", PGPORT: pgPort, PGDATABASE: "drills", PGUSER: "postgres" };
+  const media = "synthetic.r2.cloudflarestorage.com/media-staging-abcdef/";
+  const worker = (settings = {}) => run({ ...postgres, PRODIGI_API_KEY: "synthetic", R2_BUCKET_MEDIA: "media-staging-abcdef",
+    PRINT_ASSET_ALLOWED_HOSTS: media + "drills/123-2/orders/", GITHUB_STEP_SUMMARY: join(cwd, "summary"), ...settings }, "worker-loopback");
+  it("fences a paused submit and cancels the accepted order through pg-boss", async () => {
+    const client = new Client({ host: postgres.PGHOST, port: Number(pgPort), database: "drills", user: "postgres" });
+    await client.connect();
+    const { stdout } = await (async () => {
+      try {
+        await client.query(`CREATE TABLE drill_deletion_runs (order_id text primary key, listing jsonb)`);
+        try {
+          await client.query(`INSERT INTO drill_deletion_runs VALUES ('drill8-123-2',
+            '{"objects":1,"uploads":0,"objectPages":3,"uploadPages":3}')`);
+          return await worker();
+        } finally { await client.query("DROP TABLE drill_deletion_runs"); }
+      } finally { await client.end(); }
+    })();
+    const { checks, requests, calls } = JSON.parse(stdout);
+    expect(checks).toEqual({ worker_fenced: true, delete_restriction_witnessed: true,
+      objects_and_versions_absent: true, receipt_provisional_while_vendor_outstanding: true });
+    expect(calls).toEqual(["prepare", "begin", "delete", "cleanup"]);
+    expect(deletionEntry).toMatchObject({ op_type: "DELETE_ORDER", payload: { order_id: "drill8-123-2", generation: 2 } });
+    expect(printCalls).toEqual(["POST /v4.0/orders", "GET /v4.0/orders/fixture/actions",
+      "POST /v4.0/orders/fixture/actions/cancel", "GET /v4.0/orders/fixture"]);
+    expect(readFileSync(join(cwd, "summary"), "utf8")).toContain("limits shortened for the drill, no upload link was issued");
+    expect(requests.print).toBe(printCalls.length);
+    expect(readFileSync(join(cwd, "summary"), "utf8")).toContain("objects 1 on 3 pages, uploads 0 on 3 pages");
+    expect(requests.postgres).toBeGreaterThan(50);
+    expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 6);
+    expect(requests.witnessB).toBe(fake.requests.filter(r => r.witness).length);
+    verifyCleanup();
+  }, 30_000);
+  it("repeats a failed delete once and counts both attempts", async () => {
+    const { stdout } = await worker({ FAIL_CHILD: "once", GITHUB_STEP_SUMMARY: "", LATER_HEAD: "1" });
+    const { calls, requests } = JSON.parse(stdout);
+    expect(calls).toEqual(["prepare", "begin", "delete", "delete", "cleanup"]);
+    expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 6 + 38);
+    expect(requests.postgres).toBeGreaterThan(200);
+    expect(requests.postgres).toBeLessThan(1900);
+    verifyCleanup();
+  }, 30_000);
+  it("reuses the witnessed deletion sequence and hash after a later ledger entry", async () => {
+    const { stdout } = await worker({ LATER_HEAD: "1", GITHUB_STEP_SUMMARY: "" });
+    expect(JSON.parse(stdout).checks.delete_restriction_witnessed).toBe(true);
+    expect(fake.requests.some(r => r.method === "PUT" && /drill-08.*log\/seq-0+2.json/.test(r.key))).toBe(true);
+    verifyCleanup();
+  }, 30_000);
+  it.each(["", "drills/123-1/orders/"])("rejects a missing run scope before preparing media (%s)", async folder => {
+    await expect(worker({ PRINT_ASSET_ALLOWED_HOSTS: media + folder })).rejects.toMatchObject({ code: 1 });
+    expect(readdirSync(cwd)).not.toContain("ops");
+    expect(printCalls).toEqual([]);
+  }, 15_000);
+  it("runs media cleanup when Postgres refuses the connection before prepare", async () => {
+    await expect(worker({ PGOPTIONS: "-c invalid_drill_setting=1" })).rejects.toMatchObject({ code: 1, stdout: "" });
+    expect(readFileSync(join(cwd, "ops"), "utf8")).toBe("cleanup\n");
+    expect(printCalls).toEqual([]);
+  }, 15_000);
+  it("cleans up without submitting another order's artwork in the same run", async () => {
+    await expect(worker({ WRONG_ORDER: "1" })).rejects.toMatchObject({ code: 1, stdout: "" });
+    expect(readFileSync(join(cwd, "ops"), "utf8")).toBe("prepare\ncleanup\n");
+    expect(printCalls).toEqual([]);
+  }, 15_000);
+  it("rejects a non-sandbox endpoint before placing an order", async () => {
+    await expect(worker({ PRODIGI_BASE_URL: "https://api.prodigi.com/v4.0" })).rejects.toMatchObject({ code: 1 });
+    expect(printCalls).toEqual([]);
+  });
+  it.each(["receipt", "witness", "cancel", "prepare", "begin", "generation", "delete", "cleanup"] as const)(
+    "withholds proof and cleans up on failed %s", async failure => {
+      if (failure === "witness" || failure === "cancel") fail = failure;
+      await expect(worker(failure === "receipt" ? { FAIL_RECEIPT: "1" } : { FAIL_CHILD: failure }))
+        .rejects.toMatchObject({ code: 1, stdout: "" });
+      const ops = readFileSync(join(cwd, "ops"), "utf8").trim().split("\n");
+      expect(ops.at(-1)).toBe("cleanup");
+      if (failure === "delete") expect(ops).toEqual(["prepare", "begin", "delete", "delete", "cleanup"]);
+      for (const op of ["prepare", "begin", "cleanup"]) expect(ops.filter(x => x === op).length).toBeLessThanOrEqual(1);
+      expect(readdirSync(cwd)).not.toContain("summary");
+      if (failure === "begin" || failure === "generation") {
+        expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
+        expect(ops).not.toContain("delete");
+      }
+      if (failure === "witness") expect(ops).not.toContain("delete");
+      if (failure === "prepare") expect(printCalls).toEqual([]);
+      else expect(printCalls).toContain("POST /v4.0/orders/fixture/actions/cancel");
+      verifyCleanup();
+    }, 30_000);
+
+  it.each([true, false])("retains nine proofs and counts each delta once with private deletion child present=%s", async present => {
+    symlinkSync(resolve("docs"), join(cwd, "docs"), "dir");
+    mkdirSync(join(cwd, "rapt-private/dist/drills"), { recursive: true });
+    writeFileSync(join(cwd, "rapt-private/dist/drills/edge.js"), `
+      const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      const cards = input.cards.map(({ copy_id, edition_id, state, bundle_sha256 }) => ({
+        copy_id, edition_id, allowed: state === "allowed", detail: null, requests: 2,
+        reason: state === "allowed" ? "active" : state,
+        bundle_sha256: state === "allowed" ? bundle_sha256 : null,
+        generation: input.generation, ledger: input.ledger,
+      }));
+      console.log(JSON.stringify({ requests: 9, result: { warnings: {}, cards } }));
+    `);
+    if (present) writeFileSync(join(cwd, "rapt-private/dist/drills/deletion.js"), `
+      const fs = require("node:fs");
+      const { op, ledger, vendor, vendorOrderId, generation, orderId } = JSON.parse(fs.readFileSync(0, "utf8"));
+      if (orderId !== "drill8-123-2" || generation !== 1 || process.env.PRODIGI_API_KEY || !process.env.PGHOST) process.exit(1);
+      if (op === "delete" && (vendor !== "prodigi" || vendorOrderId !== "fixture" || ledger.seq !== 1 || !ledger.headHash)) process.exit(1);
+      fs.appendFileSync("operations", op + " ");
+      const result = op === "prepare" ? {
+        artworkUrl: "https://synthetic.r2.cloudflarestorage.com/media-staging-abcdef/drills/123-2/orders/drill8-123-2/artwork.jpg", artworkSha256: "a".repeat(64),
+        artworkExpiresAt: new Date(Date.now() + 172800000).toISOString(),
+      } : op === "begin" ? { generation: 2 } : op === "cleanup" ? {} : {
+        ticketId: "fixture", expectedCompletionDays: 30, objects_and_versions_absent: true,
+        receipt_provisional_while_vendor_outstanding: true,
+      };
+      console.log(JSON.stringify({ requests: { logA: op === "begin" ? 0 : 2, postgres: 3 }, result }));
+    `);
+    const { stdout, stderr } = await run({ ...postgres, GITHUB_ACTIONS: "true", PRODIGI_API_KEY: "synthetic",
+      EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/" }, "bridge");
+    expect(stderr).toBe(present ? "" : "Provider drill failed: drill-08-deletion-active-worker missing deletion.js\n");
+    if (present) {
+      expect(readFileSync(join(cwd, "rapt-private/operations"), "utf8")).toBe("prepare begin delete cleanup ");
+    } else expect(printCalls).toEqual([]);
+    const { requests } = JSON.parse(stdout);
+    expect(requests.logA).toBe(calls.filter(call => ["log", "ownlog"].includes(call.split(":")[1]!)).length + (present ? 6 : 0));
+    expect(requests.print).toBe(printCalls.length);
+    const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+    const result = providerEvidence(cwd, {
+      GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+      PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: readFileSync(join(cwd, "out"), "utf8").trim().slice(7),
+    }, () => {});
+    expect(result.accepted.map((name: string) => name.slice(6, 8))).toEqual(
+      ["01", "02", "03", "04", "05", "06", "07", ...(present ? ["08"] : []), "09", "10"]);
+    expect(result.issues).toEqual(present ? [] : [{ drill: "drill-08-deletion-active-worker", reason: "missing proof" }]);
+    verifyCleanup();
+  }, 45_000);
+
   it("proves withdrawal and restoration with local Postgres", async () => {
-    const { stdout } = await run(postgres);
+    const { stdout } = await run({ ...postgres, GITHUB_STEP_SUMMARY: join(cwd, "summary") });
+    const summary = readFileSync(join(cwd, "summary"), "utf8");
+    for (const provider of ["logA", "witnessB"]) expect(summary).toContain(provider + " last list Content-Length");
+    expect(summary).not.toContain("drills/");
     const { requests } = JSON.parse(stdout);
     expect(Math.max(...Object.values<number>(requests))).toBeLessThan(2000);
     verifyCleanup();
@@ -544,7 +707,10 @@ if (pgPort) {
   it("retains other proofs when the public address is missing", async () => {
     shell.delay = 1;
     const { stderr } = await run({ ...postgres, GITHUB_ACTIONS: "true", EDGE_PUBLIC_BASE_URL: "" });
-    expect(stderr.trim()).toBe("Provider drill failed: drill-10-scan-matrix-dr-restore missing EDGE_PUBLIC_BASE_URL");
+    expect(stderr.trim().split("\n")).toEqual([
+      "Provider drill failed: drill-10-scan-matrix-dr-restore missing EDGE_PUBLIC_BASE_URL",
+      "Provider drill failed: drill-08-deletion-active-worker missing PRODIGI_API_KEY",
+    ]);
     expect(readdirSync(join(cwd, "provider-proofs")).map(name => name.slice(6, 8)).sort())
       .toEqual(["01", "02", "03", "04", "05", "06", "07", "09"]);
     verifyCleanup();

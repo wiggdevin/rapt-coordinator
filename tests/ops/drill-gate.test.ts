@@ -47,10 +47,10 @@ const evidenceEnv = {
   GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: sha, PROVIDERS_OUTCOME: "success",
 };
 let digest: string;
-function fixtures() {
+function fixtures(omit?: string, fault?: string) {
   const dir = join(cwd, "provider-proofs");
   mkdirSync(dir);
-  const proofs = Object.keys(providers).sort().map(drill => {
+  const proofs = Object.keys(providers).filter(name => name !== omit).sort().map(drill => {
     const { providers: names, checks } = providers[drill]!;
     const proof = {
       drill, run_id: "123", attempt: "2", commit_sha: sha,
@@ -59,6 +59,11 @@ function fixtures() {
       checks: Object.fromEntries(checks.map(name => [name, true])),
       started_at: new Date(Date.now() - 60_000).toISOString(), ended_at: new Date().toISOString(),
     };
+    if (drill === "drill-08-deletion-active-worker") {
+      if (fault === "simulated print") proof.adapters.print = "simulated";
+      if (fault === "other provider run") proof.run_id = "456";
+      if (fault === "missing receipt") delete proof.checks.receipt_provisional_while_vendor_outstanding;
+    }
     writeFileSync(join(dir, drill + ".json"), JSON.stringify(proof));
     return proof;
   });
@@ -269,7 +274,11 @@ const pass = 'it("private message", () => expect(1).toBe(1));\n';
 function drill(file: string, body = pass.repeat(manifest[file]!.expected_passed)) {
   const name = file.slice("tests/chaos/".length, -".test.ts".length);
   writeFileSync(join(cwd, file), header + body);
-  writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name, unresolved_guarantees: 0 }));
+  const deletion = name === "drill-08-deletion-active-worker" ? {
+    run_id: "123", attempt: "2", commit_sha: sha, private_races: 7, status: "simulated_checks_passed",
+    tests: { passed: 25, failed: 0, not_run: 0 },
+  } : {};
+  writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name, unresolved_guarantees: 0, ...deletion }));
 }
 
 it.each(["plain", "setupFiles", "globalSetup", "project count", "non-root", "root config", "project config", "env",
@@ -471,7 +480,7 @@ it.each(["only expected failures", "empty expected failure", "extra expected fai
     const only = scenario === "only expected failures";
     expect(summary.known_failures.count).toBe(only ? 10 : 1);
     expect(summary.known_failures.names).toEqual(only ? Array(10).fill("outer > private message") : ["x"]);
-    expect(summary.suites.chaos.passed).toBe(only ? 0 : 340);
+    expect(summary.suites.chaos.passed).toBe(only ? 0 : 343);
     expect(stderr).toContain("marked as expected failure");
   }, 30000,
 );
@@ -507,7 +516,8 @@ it.each([
   expect(check("chaos", false).stderr).toContain("unresolved_guarantees must be numeric zero");
 }, 30000);
 
-it.each(["complete", "simulated only", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
+it.each(["complete", "missing drill 08 proof", "simulated print", "other provider run", "missing receipt",
+  "other chaos attempt", "other chaos commit", "missing race", "missing chaos proof", "simulated only", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
   "missing customer day", "obsolete metric", "expected failure in findings"])(
   "checks all three suites in one attempt — %s", async scenario => {
     for (const file of drills) drill(file);
@@ -533,10 +543,23 @@ it.each(["complete", "simulated only", "other ref", "refs/heads/x/main", "refs/h
         console.info("npm supplied both user and global configuration paths");
       }
     }
-    if (scenario !== "simulated only") fixtures();
+    const deletion = "drill-08-deletion-active-worker";
+    if (scenario !== "simulated only") fixtures(scenario === "missing drill 08 proof" ? deletion : undefined, scenario);
+    const file = join(cwd, "evidence", deletion + ".json");
+    const evidence = JSON.parse(readFileSync(file, "utf8"));
+    if (scenario === "other chaos attempt") evidence.attempt = "1";
+    if (scenario === "other chaos commit") evidence.commit_sha = "b".repeat(40);
+    if (scenario === "missing race") evidence.private_races = 6;
+    if (scenario === "missing chaos proof") rmSync(file);
+    else writeFileSync(file, JSON.stringify(evidence));
     const ref = scenario === "other ref" ? "refs/heads/other"
       : scenario.startsWith("refs/heads/") ? scenario : "refs/heads/main";
     const { summary, stderr } = check("all", scenario === "complete" || ref !== "refs/heads/main", "success", ref);
+    if (scenario === "missing drill 08 proof") {
+      expect(summary.provider_proofs.accepted).toHaveLength(9);
+      expect(summary.provider_proofs.issues).toEqual([{ drill: deletion, reason: "missing proof" }]);
+      expect(summary.deployment_gate).toBe(false);
+    }
     if (scenario === "simulated only") {
       expect(summary.provider_proofs.issues.filter((issue: { drill?: string }) => issue.drill)).toHaveLength(10);
     }
@@ -556,7 +579,7 @@ it("pins the exact pass count for every chaos and load file", () => {
     "tests/chaos/drill-05-primary-destruction-baseline.test.ts": { expected_passed: 29 },
     "tests/chaos/drill-06-aborted-reinstatement.test.ts": { expected_passed: 29 },
     "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": { expected_passed: 37 },
-    "tests/chaos/drill-08-deletion-active-worker.test.ts": { expected_passed: 22 },
+    "tests/chaos/drill-08-deletion-active-worker.test.ts": { expected_passed: 25 },
     "tests/chaos/drill-09-agent-isolation-negative.test.ts": { expected_passed: 33 },
     "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": { expected_passed: 12 },
     "tests/load/load-1k.test.ts": { expected_passed: 5 },

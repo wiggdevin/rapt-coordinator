@@ -45,7 +45,20 @@ jobs:
         run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
-      - run: npm test -- --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/release-tests.json"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: wiggdevin/rapt-private
+          ref: d119b738e7f4ec31a6df33c739e3312c1675b0b5
+          path: rapt-private
+          persist-credentials: false
+      - name: Build the deletion fence for chaos tests
+        working-directory: rapt-private
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - run: npm test -- --exclude="rapt-private/**" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/release-tests.json"
+        env:
+          PGPORT: '5432'
       - name: Require queue coverage and passing non-live tests
         run: node docs/ops/check-release-queue.mjs "$RUNNER_TEMP/release-tests.json"
       - run: npm run build

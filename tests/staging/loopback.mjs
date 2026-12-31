@@ -2,11 +2,16 @@
 // request bodies and conditional headers to the shared in-process fake S3.
 // Fail inside the actual crash writer if its parent passes unrelated settings.
 if (process.argv[2] === "writer" && Object.keys(process.env).some(key =>
-  key.startsWith("AGENT_") || key.startsWith("VERCEL_") || key.startsWith("EDGE_") || ["R2_BUCKET_MEDIA", "R2_BUCKET_EDGE"].includes(key))) {
+  key.startsWith("AGENT_") || key.startsWith("VERCEL_") || key.startsWith("EDGE_") ||
+  key.startsWith("PRINT_") || key.startsWith("PRODIGI_") || ["R2_BUCKET_MEDIA", "R2_BUCKET_EDGE"].includes(key))) {
   throw new Error("Unexpected crash writer settings");
 }
 const send = globalThis.fetch;
 globalThis.fetch = (req, init) => {
+  if (typeof req === "string") {
+    if (new URL(req).origin !== "https://api.sandbox.prodigi.com" || init.redirect !== "manual") throw new Error();
+    req = new Request(req, init);
+  }
   const url = new URL(req.url);
   const headers = new Headers();
   for (const name of ["content-type", "if-match", "if-none-match", "x-amz-meta-write-id"]) {

@@ -4,23 +4,19 @@ For the first runs of the "Staging drills" workflow. The full rules are in
 [Staging drills](../ops/STAGING-DRILLS.md). For a red step, use
 [A failed staging drill](failed-staging-drill.md).
 
-Checked on 2026-12-31 against `main` `eb7b788`. The output in section 4 comes
-from running the `chaos` and `load` steps and the gate locally.
-
-**Expect red today** from `chaos` and `all`. `live` passed once on `main`, at
-`749ef44`. That is not proof for a later commit.
-`chaos` stays red until all ten drill files are on `main` (section 4), and
-`load` passes in a local run.
-`all` needs both, plus an accepted provider proof for each of the ten drills.
+The simulated suite includes all ten drills. Drill 08 requires the pinned private
+build and disposable PostgreSQL. Only `all` can supply provider evidence.
+Earlier successful runs do not count for a later commit.
 
 ## 1. Before the first dispatch
 
 - [ ] The `staging` environment exists (Settings, Environments) and only `main`
   may deploy to it. Set this up before the first run. A required reviewer holds
   every suite, `chaos` and `load` too.
-- [ ] The variable and nine secrets under
+- [ ] The storage settings under
   [Before dispatch](../ops/STAGING-DRILLS.md#before-dispatch) are set on the
-  `staging` environment only. Identifiers are secrets, not variables.
+  `staging` environment only. Check the extra provider settings for `all`,
+  including the print sandbox and media bucket.
 - [ ] The storage keys reach staging only. Check at each provider.
 - [ ] The witness endpoint's host, region and bucket are checked by hand.
 - [ ] You noted the commit under test:
@@ -34,12 +30,12 @@ Run one at a time, from `main`, and wait for each to finish. A second queued run
 cancels the one already queued. A dispatch from another branch skips the job
 without an error.
 
-| Order | Suite | What it tells you | Today |
+| Order | Suite | What it tells you | Verification |
 | --- | --- | --- | --- |
-| 1 | `chaos` | The workflow and artifact upload work. Uses no secrets. | Red |
+| 1 | `chaos` | The workflow and artifact upload work. Uses no secrets. | Check all ten files |
 | 2 | `live` | The storage checks pass on the real staging providers. | Passed once, at `749ef44` |
 | 3 | `load` | The simulated customer day. Uses no secrets. | Passes locally |
-| 4 | `all` | The gate. Only this can count (section 3). | Red |
+| 4 | `all` | The gate. Only this can count (section 3). | Require all proofs |
 
 ```sh
 gh workflow run staging-drills.yml --ref main -f suite=chaos
@@ -53,8 +49,7 @@ before the next `live` or `all` run.
 
 ## 3. A green gate
 
-**A green run is not yet a staging drill.** `chaos` and `load` run on in-memory
-stores today. A run counts only when the gate reports provider-backed evidence.
+`chaos` and `load` use simulated providers. A run counts only when the gate reports provider-backed evidence.
 The provider step in an `all` run writes it, one proof per drill.
 
 A green gate is an `all` run on `main` with every line true:
@@ -69,7 +64,7 @@ A green gate is an `all` run on `main` with every line true:
   the others.
 - [ ] `passed` is 2 for `live`. For `chaos` and `load` it is the sum of
   `expected_passed` in [drill-manifest.json](../ops/drill-manifest.json):
-  319 and 11 on `main` today.
+  343 and 11 respectively.
 - [ ] All ten chaos files (`drill-NN-<name>.json`, not `-provider.json`) have
   `unresolved_guarantees: 0`, and `provider_proofs` has ten `accepted` and no
   `issues`.
@@ -80,16 +75,13 @@ A green gate is an `all` run on `main` with every line true:
 single suite shows `deployment_gate: false`: it helps diagnosis and is not the
 gate.
 
-## 4. The red you should expect
+## 4. Diagnosing failures
 
 Read the error lines of the gate step, "Require coverage, evidence and load
 budgets": `gh run view <run-id> --attempt <attempt> --log-failed`
 
-On `main` today:
-
-- `chaos` prints `Missing <path>` for each of the ten drill files, and
-  `chaos: no tests found (or all skipped)`. The test step itself passes.
-- `load` passes. It prints two `allowed skip` lines.
+A missing chaos file or private race is a failure. Only the two registered load
+burst tests may print `allowed skip`.
 
 A suite with failed tests also prints `test step did not succeed`,
 `<path> failed` and `unsuccessful or inconsistent report`.

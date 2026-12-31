@@ -494,3 +494,18 @@ describe("generation-fenced print worker", () => {
     await expect(fallback.lookupByVendorId("sample", "fixture")).rejects.toThrow("order_mismatch");
   });
 });
+
+it("validates vendor order IDs before cancellation, lookup or deletion dispatch", async () => {
+  const fetchImpl = vi.fn<typeof fetch>();
+  const dispatchDeletionTicket = vi.fn(async () => ({ ticketId: "ticket", expectedCompletionDays: 30 }));
+  const vendor = new ProdigiFulfillmentAdapter({ apiKey: randomUUID(), fetchImpl, deletionDispatcher: { dispatchDeletionTicket } });
+  for (const id of ["", "a.b", "x".repeat(121)]) {
+    await expect(vendor.cancel(id)).rejects.toThrow("validation");
+    await expect(vendor.lookupByVendorId(id, "fixture")).rejects.toThrow("validation");
+    await expect(vendor.requestDeletion(id)).rejects.toThrow("validation");
+  }
+  expect(fetchImpl).not.toHaveBeenCalled();
+  expect(dispatchDeletionTicket).not.toHaveBeenCalled();
+  await vendor.requestDeletion("A_1-" + "a".repeat(116));
+  expect(dispatchDeletionTicket).toHaveBeenCalledTimes(1);
+});

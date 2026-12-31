@@ -6,6 +6,6 @@
     "rootDir": "../..",
     "outDir": "../../dist/staging"
   },
-  "include": ["run.ts", "private.ts", "edge-retry.mjs"],
+  "include": ["run.ts", "private.ts", "edge-retry.mjs", "deletion-count.mjs", "worker-loopback.ts"],
   "exclude": []
 }

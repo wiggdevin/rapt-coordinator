@@ -1,22 +1,23 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { edgeChildDiagnostic, privateDrill } from "./private.js";
+import { callDeletion, edgeChildDiagnostic, privateDrill } from "./private.js";
 
 const root = process.cwd();
 let temp: string;
 beforeEach(() => {
   temp = mkdtempSync(join(tmpdir(), "private-drill-"));
   mkdirSync(join(temp, "rapt-private/dist/drills"), { recursive: true });
+  symlinkSync(join(root, "node_modules"), join(temp, "node_modules"), "dir");
   process.chdir(temp);
   vi.stubEnv("SUITE", "all");
   vi.stubEnv("RAPT_ENVIRONMENT", "staging");
   for (const key of ["RAPT_STORE_PREFIX", "CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
     "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL", "R2_BUCKET_MEDIA", "PRODIGI_API_KEY", "PRODIGI_BASE_URL",
-    "GITHUB_OUTPUT", "WITNESS_B_SECRET_ACCESS_KEY"]) vi.stubEnv(key, "synthetic");
+    "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "GITHUB_OUTPUT", "WITNESS_B_SECRET_ACCESS_KEY"]) vi.stubEnv(key, "synthetic");
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -25,17 +26,43 @@ afterEach(() => {
   rmSync(temp, { recursive: true, force: true });
 });
 
-it.each(["edge", "deletion"] as const)("isolates the %s child and counts its requests", async task => {
-  writeFileSync("rapt-private/dist/drills/" + task + ".js", `
+it("isolates the edge child and counts its requests", async () => {
+  writeFileSync("rapt-private/dist/drills/edge.js", `
     const env = process.env;
-    if (env.GITHUB_OUTPUT || env.WITNESS_B_SECRET_ACCESS_KEY || !env.R2_BUCKET_${task === "edge" ? "EDGE" : "MEDIA"}
-        || env.${task === "edge" ? "PRODIGI_API_KEY" : "EDGE_PUBLIC_BASE_URL"}) process.exit(1);
+    if (env.GITHUB_OUTPUT || env.WITNESS_B_SECRET_ACCESS_KEY || !env.R2_BUCKET_EDGE || env.PRODIGI_API_KEY) process.exit(1);
     const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
     console.log(JSON.stringify({ requests: 3, result }));
   `);
-  const counts = { print: 1, edge: 1 };
-  expect(await privateDrill(task, { run: 1 }, counts)).toEqual({ run: 1 });
-  expect(counts).toEqual(task === "edge" ? { print: 1, edge: 4 } : { print: 4, edge: 1 });
+  const counts = { edge: 1 };
+  expect(await privateDrill("edge", { run: 1 }, counts)).toEqual({ run: 1 });
+  expect(counts).toEqual({ edge: 4 });
+});
+
+it("isolates deletion, preserving per-call zero counts and operation results", async () => {
+  for (const name of ["PRINT_ASSET_ALLOWED_HOSTS", "VERCEL_TOKEN"]) {
+    vi.stubEnv(name, "synthetic");
+  }
+  writeFileSync("rapt-private/dist/drills/deletion.js", `
+    const env = process.env;
+    if (!env.PGHOST || !env.PGPORT || !env.PGDATABASE || !env.PGUSER || env.PRODIGI_BASE_URL || !env.R2_BUCKET_MEDIA || env.VERCEL_TOKEN || env.PRODIGI_API_KEY || env.PRINT_ASSET_ALLOWED_HOSTS ||
+        env.GITHUB_OUTPUT || env.WITNESS_B_SECRET_ACCESS_KEY || env.EDGE_MANIFEST_SIGNING_KEY) process.exit(1);
+    const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    setTimeout(() => console.log(JSON.stringify({ requests: { logA: 0, postgres: 2 }, result })), 40);
+  `);
+  let heartbeats = 0;
+  const timer = setInterval(() => { heartbeats++; }, 5);
+  try {
+    const input = { op: "begin" as const, orderId: "fixture", generation: 1 };
+    await expect(callDeletion(input)).resolves.toEqual({ requests: { logA: 0, postgres: 2 }, result: input });
+    expect(heartbeats).toBeGreaterThan(0);
+  } finally { clearInterval(timer); }
+  for (const op of ["prepare", "begin", "delete", "cleanup"] as const) {
+    const input = { op, orderId: "fixture", generation: 1 };
+    await expect(callDeletion(input)).resolves.toEqual({ requests: { logA: 0, postgres: 2 }, result: input });
+  }
+  await expect(callDeletion({ op: "begin", orderId: "fixture", generation: 2 })).rejects.toThrow(/^Private drill failed$/);
+  writeFileSync("rapt-private/dist/drills/deletion.js", 'console.log(JSON.stringify({ requests: 1, result: {} }))');
+  await expect(callDeletion({ op: "begin", orderId: "fixture", generation: 1 })).rejects.toThrow(/^Private drill failed$/);
 });
 
 it.each(["process.exit(1)", 'process.kill(process.pid, "SIGTERM")', 'console.log("x".repeat(70000))', 'console.log("private message")', "console.log(JSON.stringify({ requests: 0, result: {} }))"])(
@@ -123,11 +150,22 @@ it("rejects an otherwise successful child when process group cleanup fails", asy
   expect(counts).toEqual({});
 });
 
+it("keeps only attempt counts when delete exits without stdout", async () => {
+  writeFileSync("rapt-private/dist/drills/deletion.js", `
+    require("node:fs").readFileSync(0);
+    const client = new (require("pg").Client)();
+    client.query("select 1").catch(() => {});
+    fetch("data:,fixture").finally(() => process.exit(1));
+  `);
+  await expect(callDeletion({ op: "delete", orderId: "fixture", generation: 1 }))
+    .rejects.toMatchObject({ requests: { logA: 1, postgres: 1 } });
+});
+
 it("does not report other errors or deletion stderr as edge diagnostics", async () => {
   const diagnostic = "Edge drill failed: Unexpected error";
   expect(edgeChildDiagnostic(new Error(diagnostic))).toBeUndefined();
   writeFileSync("rapt-private/dist/drills/deletion.js", `console.error("${diagnostic}"); process.exitCode = 1;`);
-  const error = await privateDrill("deletion", {}, {}).catch(error => error);
+  const error = await callDeletion({ op: "cleanup", orderId: "fixture", generation: 1 }).catch(error => error);
   expect(edgeChildDiagnostic(error)).toBeUndefined();
 });
 

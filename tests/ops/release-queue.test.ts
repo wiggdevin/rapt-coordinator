@@ -16,7 +16,7 @@ it("runs release verification with disposable Postgres and both database URLs", 
 
 it("requires the release JSON report and checks it before packaging", () => {
   const lines = verify.split("\n");
-  const test = lines.indexOf('      - run: npm test -- --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/release-tests.json"');
+  const test = lines.indexOf('      - run: npm test -- --exclude="rapt-private/**" --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/release-tests.json"');
   const check = lines.indexOf('        run: node docs/ops/check-release-queue.mjs "$RUNNER_TEMP/release-tests.json"');
   expect(test).toBeGreaterThan(-1);
   expect(check).toBeGreaterThan(test);

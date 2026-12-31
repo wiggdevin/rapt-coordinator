@@ -13,7 +13,7 @@ Individual suites are diagnostic. Runs never overlap.
 | `load` | `tests/load/` | A simulated 1,000-customer run kept its invariants in memory. It does not test 1,500 orders an hour, the 5x burst, 100,000 scans, edge p95 under 200 ms, database connections, webhooks or queue drain. |
 | `all` | All three plus provider evidence | The suites passed and all ten drills met every required provider check in the same run and attempt on this commit. |
 
-Until the provider runner covers all ten drills, **`all` must fail**. A green
+Any missing provider proof keeps `deployment_gate` false. A green
 diagnostic suite cannot authorize deployment. Even a green deployment gate
 does not establish capacity for 1,500 orders an hour or 100,000 scans with
 edge p95 below 200 ms. Those targets require separate measurements.
@@ -46,6 +46,7 @@ storage deletes the private key file, even if the tests fail. The artifact
 scan removes the remaining files and screens for those values, private PEM
 markers and the Ed25519 private key format header.
 
+Both `chaos` and `all` build the same pinned private deletion fence as CI and release verification.
 The private checkout and build finish before the checkpoint key file is created.
 The pinned drill scripts still run as the same user and use the same R2 key
 pair as the runner. Filtering the child environment does not isolate files or
@@ -125,14 +126,37 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-The `all` job runs provider drills **01, 02, 03, 04, 05, 06, 07, 09 and 10** on R2 and B2.
-Drills 01, 04 and 09 also use Vercel. Drills 03, 05 and 10 use disposable Postgres.
-The gate reports one missing proof even if all nine pass. The runner
+The `all` job runs all ten provider drills on R2 and B2.
+Drills 01, 04 and 09 also use Vercel. Drills 03, 05, 08 and 10 use disposable Postgres.
+Drill 08 additionally requires the private deletion script and the print sandbox.
+The runner
 uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
 It deletes objects and B2 versions and verifies inventories in all six buckets
 before writing proof. Cleanup retries transient failures with increasing waits
 within the step budget. After cancellation or timeout check that attempt’s
 prefix in all six buckets for leftovers.
+
+### Drill 08 settings
+
+The simulated suite requires 343 passes, including 25 in drill 08. Seven of those
+exercise the pinned fence and PostgreSQL store against simulated storage and
+the coordinator ledger. A temporary database per test provides a controlled
+clock. Revision 1 records DELETING before DELETE_ORDER is witnessed. No receipt
+can be FINAL or sent before the witness. The gate checks the seven races, the
+test counts, run ID, attempt and commit against this job. Provider evidence is
+required separately.
+
+Only the provider step receives the staging sandbox secret `PRODIGI_API_KEY`.
+It reuses `R2_BUCKET_MEDIA`, Log A, Witness B and job-local Postgres.
+The coordinator derives `PRINT_ASSET_ALLOWED_HOSTS` from the account,
+media bucket and current attempt's order prefix. The private child receives
+no print credential. If the pin lacks `dist/drills/deletion.js` or a required
+drill setting is missing, the other proofs survive and `deployment_gate`
+stays false. A successful drill confirms cancellation and a provisional
+receipt while vendor deletion remains outstanding. The job summary includes
+media listing counts, the last list response length and encoding on Log A and
+Witness B, and whether the runner followed continuation markers. These
+observations use existing requests and do not force pagination.
 
 ### Drill 09 settings
 
@@ -154,8 +178,8 @@ shares the shop’s R2 account. The agent’s B2 bucket shares the shop’s B2
 endpoint and region. Allow each agent key to list, write, read and delete
 in its own bucket, including B2 versions.
 
-If any of the eight `AGENT_*` settings or `R2_BUCKET_MEDIA` is missing, the
-runner names the missing setting and omits only the drill 09 proof.
+Missing `AGENT_*` settings omit only drill 09. Missing `R2_BUCKET_MEDIA`
+omits both 08 and 09.
 Drills 09 and 10 both require `R2_BUCKET_EDGE`. Only drill 10 requires
 the `EDGE_PUBLIC_BASE_URL` secret, a plain HTTPS address without credentials,
 query or fragment. The gate retains other validated proofs and blocks
@@ -196,9 +220,9 @@ gate reads proof, the start must be within the preceding six hours and the
 end at most one minute ahead.
 
 Use exactly the required keys in each map. The `adapters` map names each
-approved adapter. The `requests` map counts every HTTP request or SQL statement
-sent to each provider, including retries and refused requests, as a positive
-integer. Every guarantee in `checks` must be boolean true. Keep targets,
+approved adapter. The `requests` map counts HTTP requests and database calls, including retries and
+refusals, as positive integers. Drill 08 counts the private script's `pg.query`
+calls, including batches, and the coordinator's SQL statements. Every guarantee in `checks` must be boolean true. Keep targets,
 paths, credentials and free text out of evidence.
 
 Emit the SHA-256 digest of the compact JSON array of proofs sorted by drill

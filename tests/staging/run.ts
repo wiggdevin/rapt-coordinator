@@ -1,19 +1,20 @@
 import assert, { AssertionError } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError } from "../../src/ledger/errors.js";
 import { failedResponse, resetResponse } from "./stores.js";
-import { cleanup, guard, removed, requests, started } from "./stores.js";
+import { cleanup, guard, removed, reportListings, requests, started } from "./stores.js";
 import { databaseDrills, guardPostgres, scan } from "./postgres.js";
 import { isolation, isolationName, isolationConfigured } from "./isolation.js";
 import { EdgeCleanupFailure } from "./edge.js";
-import { edgeChildDiagnostic } from "./private.js";
+import { deletionName, workerDrills } from "./worker.js";
+import { callDeletion, edgeChildDiagnostic } from "./private.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
-const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", media: "r2-media", edgeStorage: "r2-edge", edge: "edge-delivery" };
+const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", media: "r2-media", edgeStorage: "r2-edge", edge: "edge-delivery", print: "prodigi-sandbox" };
 let stage = "preflight";
 function report(failure: unknown) {
   const cleanupFailed = failure instanceof EdgeCleanupFailure;
@@ -36,10 +37,19 @@ async function run() {
   mkdirSync(dir);
   const proofs = [];
   try {
-    for (const [drill, execute] of Object.entries({ ...drills, ...databaseDrills, [isolationName]: isolation })) {
+    for (const [drill, execute] of Object.entries({ ...drills, ...databaseDrills, [isolationName]: isolation, ...workerDrills(callDeletion) })) {
       // Missing drill-specific settings leave a hole in the manifest. The gate
       // blocks deployment but can retain the remaining validated proofs.
       if (drill === isolationName && !isolationConfigured()) continue;
+      if (drill === deletionName) {
+        if (env.GITHUB_ACTIONS !== "true") continue;
+        const missing = ["PRODIGI_API_KEY", "R2_BUCKET_MEDIA"].filter(key => !env[key]?.trim());
+        if (!missing.length && !existsSync("rapt-private/dist/drills/deletion.js")) missing.push("deletion.js");
+        for (const key of missing) console.error("Provider drill failed: " + drill + " missing " + key);
+        if (missing.length) continue;
+        env.PRINT_ASSET_ALLOWED_HOSTS = env.CLOUDFLARE_ACCOUNT_ID + ".r2.cloudflarestorage.com/" +
+          env.R2_BUCKET_MEDIA + "/" + env.RAPT_STORE_PREFIX + "orders/";
+      }
       if (drill === scan) {
         const missing = ["R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL"].filter(key => !env[key]?.trim());
         for (const key of missing) console.error("Provider drill failed: " + drill + " missing " + key);
@@ -70,6 +80,7 @@ async function run() {
     try { await cleanup(); }
     finally { console.log(JSON.stringify({ requests, removed, duration_ms: Date.now() - started })); }
   }
+  reportListings();
   stage = "proof";
   resetResponse();
   // The gate hashes proofs in manifest order, independent of execution order.

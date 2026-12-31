@@ -122,6 +122,14 @@ function checkReport(suite, report, counts) {
       const evidence = json(join(temp, "evidence", name + ".json"));
       if (evidence.drill !== name) throw new Error();
       if (evidence.unresolved_guarantees !== 0) fail(path + " unresolved_guarantees must be numeric zero");
+      if (name === "drill-08-deletion-active-worker") {
+        const { GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_SHA } = process.env;
+        if (!/^[1-9]\d*$/.test(GITHUB_RUN_ID) || !/^[1-9]\d*$/.test(GITHUB_RUN_ATTEMPT) ||
+            evidence.run_id !== GITHUB_RUN_ID || evidence.attempt !== GITHUB_RUN_ATTEMPT ||
+            evidence.commit_sha !== GITHUB_SHA || evidence.private_races !== 7 ||
+            evidence.status !== "simulated_checks_passed" || evidence.tests?.passed !== required ||
+            evidence.tests.failed !== 0 || evidence.tests.not_run !== 0) throw new Error();
+      }
       retain(name, evidence);
     } catch {
       fail(path + " missing or invalid evidence");

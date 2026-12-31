@@ -143,7 +143,7 @@ function permittedAsset(asset: URL) {
 }
 
 function validId(id: string) {
-  if (!/^[a-zA-Z0-9_.-]+$/.test(id) || id === "." || id === "..") throw new PrintFailure("validation");
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,120}$/.test(id)) throw new PrintFailure("validation");
   return id;
 }
 
@@ -333,7 +333,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
 
   async requestDeletion(vendorOrderId: string): Promise<PrintVendorDeletionResult> {
     if (!this.config.deletionDispatcher) throw new PrintFailure("missing_dispatcher");
-    const ticket = await this.config.deletionDispatcher.dispatchDeletionTicket(vendorOrderId);
+    const ticket = await this.config.deletionDispatcher.dispatchDeletionTicket(validId(vendorOrderId));
     if (!ticket.ticketId?.trim() || !Number.isSafeInteger(ticket.expectedCompletionDays) || ticket.expectedCompletionDays <= 0)
       throw new PrintFailure("invalid_response");
     return { vendor: this.vendor, vendorOrderId, status: "outstanding",

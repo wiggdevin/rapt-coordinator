@@ -1,14 +1,9 @@
 # A failed staging drill
 
-The drill workflow, the live storage tests and the `load` suite are on `main`.
-The ten `chaos` drill files are not.
+## Evidence requirements
 
-## Known problems at the heads checked
-
-Checked with `main` `eb7b788`.
-
-- `chaos` and `all` are red: the gate says `Missing <path>` for each drill file
-  and `chaos: no tests found (or all skipped)`.
+- `chaos` needs all ten files and seven private deletion races in drill 08.
+  The run, attempt, commit and counts must match.
 - `all` runs a provider step against the real staging providers. A drill
   without an accepted proof keeps `all` red, and the gate says
   `Incomplete provider evidence. See summary.json`.
@@ -84,6 +79,10 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
    holds no live or staging settings. Actions runs them with
    `RAPT_LIVE_STAGING=1`, which names requirement tests `guarantee:`. A pass
    without it does not count.
+
+   For `chaos`, build the pinned private checkout and set `RAPT_TEST_PG_PORT`
+   to a disposable loopback PostgreSQL server as in the
+   [provider instructions](../../tests/staging/README.md#drill-08-bridge).
 
    To reproduce Actions, set `RAPT_LIVE_STAGING=1` on these two commands only:
 

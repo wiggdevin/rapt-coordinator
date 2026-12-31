@@ -6,9 +6,13 @@ import { recognisedEdgeReason } from "./edge-diagnostic.js";
 // runner environment nor raw child diagnostics may cross the process boundary.
 const storage = ["RAPT_ENVIRONMENT", "RAPT_STORE_PREFIX", "CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"];
 const scripts = {
-  deletion: { provider: "print", settings: [...storage, "R2_BUCKET_MEDIA", "PRODIGI_API_KEY", "PRODIGI_BASE_URL"] },
+  deletion: { settings: [...storage, "R2_BUCKET_MEDIA", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER"] },
   edge: { provider: "edge", settings: ["CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL"] },
 } as const;
+
+export class FailedDelete extends Error {
+  constructor(readonly requests: { logA: number; postgres: number }) { super("Private drill failed"); }
+}
 
 class EdgeChildFailure extends Error {
   constructor(readonly diagnostic: string) { super("Private drill failed"); }
@@ -34,8 +38,8 @@ function edgeFailure(stderr: string, failure: ChildFailure) {
   return new EdgeChildFailure(start ? prefix + "extra stderr before recognised reason" : line);
 }
 
-export async function privateDrill(task: keyof typeof scripts, input: object, counters: Partial<Record<"print" | "edge", number>>): Promise<unknown> {
-  const { provider, settings } = scripts[task];
+function childEnv(task: keyof typeof scripts) {
+  const { settings } = scripts[task];
   const env: NodeJS.ProcessEnv = {};
   for (const key of settings) {
     const value = process.env[key];
@@ -43,6 +47,31 @@ export async function privateDrill(task: keyof typeof scripts, input: object, co
     env[key] = value;
   }
   if (process.env.RAPT_ENVIRONMENT !== "staging" || process.env.SUITE !== "all") throw new Error("Private drill disabled");
+  return env;
+}
+
+// The worker owns both deltas. The print sandbox is contacted only by
+// the worker, so the deletion child receives no print credential.
+export async function callDeletion(input: {
+  op: "prepare" | "begin" | "delete" | "cleanup"; orderId: string; generation: number;
+}) {
+  if (input.generation !== 1) throw new Error("Private drill failed");
+  const count = z.number().int().nonnegative().safe();
+  const env = childEnv("deletion");
+  try {
+    const { stdout } = await runChild("deletion", env, JSON.stringify(input), input.op === "delete");
+    return z.object({
+      requests: z.object({ logA: count, postgres: count }).strict(), result: z.record(z.unknown()),
+    }).strict().parse(JSON.parse(stdout));
+  } catch (error) {
+    if (error instanceof FailedDelete) throw error;
+    throw new Error("Private drill failed");
+  }
+}
+
+export async function privateDrill(task: "edge", input: object, counters: { edge?: number }): Promise<unknown> {
+  const env = childEnv(task);
+  const { provider } = scripts[task];
   try {
     const { stdout, retries } = await runChild(task, env, JSON.stringify(input));
     const reply = z.object({
@@ -61,12 +90,14 @@ export async function privateDrill(task: keyof typeof scripts, input: object, co
 
 // The deadline covers the pipes as well as the direct process. A descendant
 // holding stdout open must never turn an expired call into a valid result.
-function runChild(task: keyof typeof scripts, env: NodeJS.ProcessEnv, input: string): Promise<{ stdout: string; retries: number }> {
+function runChild(task: keyof typeof scripts, env: NodeJS.ProcessEnv, input: string, deleting = false): Promise<{ stdout: string; retries: number }> {
   return new Promise((resolve, reject) => {
-    const args = task === "edge" ? ["--import", new URL("./edge-retry.mjs", import.meta.url).href] : [];
+    const preload = deleting ? "./deletion-count.mjs" : task === "edge" ? "./edge-retry.mjs" : undefined;
+    const args = preload ? ["--import", new URL(preload, import.meta.url).href] : [];
+    const counts = { logA: 0, postgres: 0 };
     const edgePipe = task === "edge" ? "pipe" : "ignore";
     const child = spawn(process.execPath, [...args, "dist/drills/" + task + ".js"], {
-      cwd: "rapt-private", env, detached: true, stdio: ["pipe", "pipe", edgePipe, edgePipe],
+      cwd: "rapt-private", env, detached: true, stdio: ["pipe", "pipe", edgePipe, deleting ? "pipe" : edgePipe],
     });
     let done = false;
     let size = 0;
@@ -81,6 +112,14 @@ function runChild(task: keyof typeof scripts, env: NodeJS.ProcessEnv, input: str
     const extra = child.stdio[3];
     extra?.on("error", () => finish("unrecognised"));
     extra?.on("data", (bytes: Buffer) => {
+      if (deleting) {
+        for (const byte of bytes) {
+          if (byte === 65) counts.logA++;
+          else if (byte === 80) counts.postgres++;
+          else return finish("unrecognised");
+        }
+        return;
+      }
       retries += bytes.length;
       if (bytes.some(byte => byte !== 82)) finish("unrecognised");
       else if (retries > 4) finish("too many 429 retries");
@@ -100,6 +139,7 @@ function runChild(task: keyof typeof scripts, env: NodeJS.ProcessEnv, input: str
       child.stderr?.destroy();
       extra?.destroy();
       if (!failure) resolve({ stdout: Buffer.concat(chunks).toString("utf8"), retries });
+      else if (deleting && failure === "exit" && child.exitCode === 1 && size === 0) reject(new FailedDelete(counts));
       else reject(task === "edge" ? edgeFailure(stderr, failure) : new Error("Private drill failed"));
     }
     child.on("error", () => finish("unrecognised"));
