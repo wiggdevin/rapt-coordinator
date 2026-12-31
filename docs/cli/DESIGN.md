@@ -669,7 +669,7 @@ Rules for it:
 src/cli/bin.ts        the executable
 src/cli/index.ts      the library entry
 src/cli/*.ts          settings, budget, guards, walk, report, commands
-tests/cli/*.test.ts   in-memory fakes, and a loopback server for the executable
+tests/cli/*.test.ts   in-memory fakes, and loopback servers where a real socket or process matters
 ```
 
 Tests run each command through the real storage adapters over a fake `fetch`, on
@@ -678,7 +678,8 @@ against an HTTP server on the loopback address. They assert only `GET` requests 
 objects and versions; put markers in identifiers, deployment fields, timestamps,
 settings, arguments and provider responses and require that none reaches the
 output; run the executable itself; and cover each way a `COMMIT` can exist, every
-budget limit and another ledger behind a wrong setting.
+budget limit and another ledger behind a wrong setting. One file uses a real
+socket to check that a request that hangs is given up on time.
 
 ## Needed from outside `src/cli`
 
