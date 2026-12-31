@@ -29,13 +29,13 @@ pull request.** None of the four had merged when checked.
 
 ## How you notice
 
-No alert shows this yet, so act on any of these.
+Act on any one of these.
 
 | You see | It means |
 | --- | --- |
 | `scanForOrphans` (PR 9) or `sweepMediaOrphans` (PR 5) lists a deleted order in `cleaned` (confirm after merge) | Media was found for it and removed. Open an incident even if the receipt reads `FINAL`. |
 | `scanForOrphans` lists it in `failed` | The scan could not finish that order. Treat the media as still there. |
-| A `deletion_receipt.reopen` audit row (confirm after merge: PR 4) | A copy was registered after `FINAL`, maybe by a worker. The receipt should read `PROVISIONAL`. |
+| A `deletion_receipt.reopen` audit row (confirm after merge: PR 4) | A copy was registered on an issued receipt, maybe by a worker. Check the row's `receipt_was` and the receipt's revisions. If the receipt was ever `FINAL`, stay on this page: it should now read `PROVISIONAL`. If it never was, use [a deletion that cannot finish](deletion-cannot-finish.md). |
 | On `main`: `Orphaned internal objects/versions/multiparts found for X; refusing FINAL receipt`, and the receipt already says `FINAL` | Files are in our storage now. |
 | A vendor, a team member or the customer says a copy still exists | Someone may hold a copy. |
 
@@ -79,7 +79,7 @@ confirmation frozen. See
 
    | Where it is | What to do |
    | --- | --- |
-   | Our storage, under any key | Escalate. No protected operation removes it today, and a console is not the way to change production. Once PR 9 has merged and something runs it, its orphan scan removes what is under the order's `orders/`, `staging/` or `tmp/` prefix. |
+   | Our storage, under any key | Escalate. No protected operation removes it today, and a console is not the way to change production. Once PR 9 has merged, ask the Lead to have its orphan scan run (confirm after merge), then check that this copy is gone. |
    | AI vendor | Ask in writing and keep the written confirmation. |
    | Print vendor | Have a person ask and keep the written proof ([vendor cleanup](deletion-cannot-finish.md#vendor-cleanup)). Do not wait for the software to do it. Automatic expiry is not proof. |
    | A downloaded print file, on any device | Delete every copy. Record who did it, when, and on which device. |
@@ -87,11 +87,11 @@ confirmation frozen. See
 
    With PR 4, get proof dated after the copy is
    [registered](#superseding-the-receipt). Do not hold up the deletion for that:
-   ask or check again afterwards.
+   ask or check again afterwards. Record every date exactly as it was given.
 4. **Find the cause.** Until it is known, other receipts may be wrong too.
-   - In our storage: give the Lead the copy's creation time and any recovery
-     action run for this order. Check the order's upload, job and deletion times
-     against the limits in `docs/deletion/fence.md` (PR 9).
+   - In our storage: give the Lead the copy's creation time and any step taken
+     by hand to unblock this order's deletion. Check the order's upload, job and
+     deletion times against the limits in `docs/deletion/fence.md` (PR 9).
    - Outside: find which confirmation did not cover this copy, why the copy was
      never registered, or why its line said `not_applicable`.
 
@@ -149,8 +149,9 @@ the owner decides.
 
 - Reopening the order. A repurchase gets a new order ID.
 - Editing or deleting a receipt, a revision or an audit row by hand.
-- Calling `confirmExternalDeletion` while the receipt says `FINAL`.
-- Running `finalizeSweepAndIssueReceipt` to clean up.
+- Running `confirmExternalDeletion` or `finalizeSweepAndIssueReceipt` by hand
+  for this order, for any reason, including to clean up or to issue the
+  corrected `FINAL`.
 - Taking an empty second scan, or a receipt that still reads `FINAL`, as proof
   that nothing is wrong.
 - Counting a confirmation given before the copy was found, or marking a line
@@ -170,7 +171,7 @@ The incident stays open until all of this is true:
 - A `PROVISIONAL` revision and then a corrected `FINAL` follow the old `FINAL`,
   which is unchanged in the history.
 - The owner's decision about the customer is recorded.
-- Later orphan scans stay empty. Nothing schedules them yet.
+- Later orphan scans stay empty. Ask the Lead to have them run.
 
 Until both revisions are written, the incident stays open. Tell the owner.
 

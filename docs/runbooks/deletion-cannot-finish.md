@@ -93,7 +93,7 @@ These are also requirements on that operation:
 - Every run of `finalizeSweepAndIssueReceipt` must pass the true state of all
   three outside copies. It **overwrites** an existing receipt with what it is
   given.
-- **Orphans:** if the receipt already says `FINAL`, do not confirm again:
+- **Orphans:** if the receipt says `FINAL`, or ever did, do not confirm again:
   escalate at once and follow
   [a copy found after a `FINAL` receipt](copy-found-after-final.md). Otherwise
   call `deleteAllUnderPrefix` on `finalPrefixFor(orderId)` and
