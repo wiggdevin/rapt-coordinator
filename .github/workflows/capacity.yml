@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   orders:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     services:
@@ -53,6 +54,7 @@ jobs:
           exit "$status"
 
   edge:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: staging
@@ -70,9 +72,11 @@ jobs:
           package-manager-cache: false
       - id: measure
         env:
-          EDGE_BASE_URL: ${{ vars.EDGE_BASE_URL }}
+          RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}
+          EDGE_BASE_URL: ${{ secrets.EDGE_BASE_URL }}
           MANIFEST_PATH: ${{ inputs.manifest_path }}
         run: |
+          test "$RAPT_ENVIRONMENT" = staging
           status=0
           node tests/staging/capacity/edge.mjs "$RUNNER_TEMP/edge.json" "$MANIFEST_PATH" || status=$?
           echo "report=$(cat "$RUNNER_TEMP/edge.json")" >> "$GITHUB_OUTPUT"
