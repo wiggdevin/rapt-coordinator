@@ -253,29 +253,7 @@ describe("Prodigi REST v4", () => {
     }
   });
 
-  it("leaves the callback claim available after failed or mismatched reads", async () => {
-    const webhookSecret = randomUUID(), fetchImpl = vi.fn<typeof fetch>(), claimCallback = vi.fn(async () => true);
-    const adapter = new ProdigiFulfillmentAdapter({ apiKey: randomUUID(), webhookSecret, fetchImpl, claimCallback,
-      callbackBinding: async () => ({ generation: 1, vendorOrderId: order.id }) });
-    const token = createHmac("sha256", webhookSecret).update(JSON.stringify(["prodigi", order.merchantReference, 1])).digest("hex");
-    const verify = () => adapter.verifyWebhook(JSON.stringify({ data: { order } }), token);
-    fetchImpl.mockResolvedValueOnce(json({ outcome: "EntityNotFound" }, 404))
-      .mockResolvedValueOnce(json({}, 503));
-    await expect(verify()).rejects.toThrow("order_mismatch");
-    await expect(verify()).rejects.toMatchObject({ status: 503 });
-    for (const patch of [{ id: "other" }, { merchantReference: "other" }]) {
-      fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", order: { ...order, ...patch } }));
-      await expect(verify()).rejects.toThrow("order_mismatch");
-    }
-    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", order: { ...order, lastUpdated: null } }));
-    await expect(verify()).rejects.toThrow("invalid_response");
-    expect(claimCallback).not.toHaveBeenCalled();
-    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", order }));
-    await expect(verify()).resolves.toMatchObject({ vendor_order_id: order.id });
-    expect(claimCallback).toHaveBeenCalledExactlyOnceWith(order.id);
-  });
-
-  it("binds callbacks to generation and stored ID, rotates secrets, throttles replays and preserves split shipments", async () => {
+  it("binds callbacks to generation and stored ID, rotates secrets, gates reads and preserves split shipments", async () => {
     const old = randomUUID();
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(json({ outcome: "Created", order }));
     const config = { apiKey: randomUUID(), callbackBaseUrl: "https://example.invalid/callback", fetchImpl };
@@ -303,7 +281,7 @@ describe("Prodigi REST v4", () => {
     expect(claimCallback).toHaveBeenCalledExactlyOnceWith(order.id);
     await expect(adapter.verifyWebhook(body, token)).rejects.toThrow(/callback_throttled/);
     expect(claimCallback).toHaveBeenCalledTimes(2);
-    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect((await adapter.lookupByVendorId(order.id, job.client_order_id))?.shipments).toEqual(event.shipments);
   });
 

@@ -316,7 +316,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     if (!binding || !matches.some(Boolean)) throw new PrintFailure("invalid_callback");
     if (binding.vendorOrderId === null) throw new PrintFailure("callback_pending");
     if (binding.vendorOrderId !== id) throw new PrintFailure("invalid_callback");
-    if (!this.config.claimCallback) throw new PrintFailure("callback_throttled");
+    if (!await this.config.claimCallback?.(id)) throw new PrintFailure("callback_throttled");
     const order = await this.fetchOrder(id);
     if (!order) throw new PrintFailure("order_mismatch");
     const { status, shipments, attention, warning } = result(order, ref);
@@ -333,7 +333,6 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     const fields = [event, shipments, attention, ...(warning ? [warning] : [])];
     const event_id = createHash("sha256").update(JSON.stringify(fields)).digest("hex");
     const verified = parse(PrintEventSchema, { ...event, event_id });
-    if (!await this.config.claimCallback(id)) throw new PrintFailure("callback_throttled");
     return { ...verified, shipments, attention, warning };
   }
 

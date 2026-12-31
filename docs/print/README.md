@@ -294,10 +294,9 @@ The HMAC binds vendor, client reference and generation. Resolve
 or null. Before submission, make the generation available with
 `vendorOrderId: null` so a valid early callback can authenticate and retry.
 Return null for unknown references, which always fail as `invalid_callback`.
-Reject binding mismatches before any vendor read. Missing bindings or gates
-fail closed. The adapter fetches the order and validates the event before
-calling `claimCallback(id)`. The database gate allows one verified callback
-per order per 30 seconds across replicas. Budget for reads on replays.
+Reject binding mismatches before any vendor read. Inject
+`claimCallback(id)` using the database gate above (one read per order
+per 30 seconds across replicas). Missing bindings or gates fail closed.
 Return a retryable response for `callback_pending` (binding not saved yet)
 and `callback_throttled`. An invalid token is `invalid_callback`. Deduplicate
 event_id and compare occurred_at atomically before updating state.
