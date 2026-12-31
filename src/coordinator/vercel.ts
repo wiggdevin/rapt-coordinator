@@ -120,18 +120,29 @@ export class HttpVercelApiClient implements VercelApiClient {
   }
 }
 
+/** Strict at publication only. Older active editions can carry nonstandard minimums. */
+function validShellVersion(version: string): boolean {
+  const match = /^([0-9]+[.][0-9]+[.][0-9]+)(?:-([0-9A-Za-z.-]+))?(?:[+]([0-9A-Za-z.-]+))?$/.exec(version);
+  if (!match) return false;
+  const [, core, pre, build] = match;
+  const validNumber = (id: string) => !/^0[0-9]+$/.test(id);
+  return core!.split(".").every(validNumber) &&
+    (pre === undefined || pre.split(".").every(id => id.length > 0 && validNumber(id))) &&
+    (build === undefined || build.split(".").every(Boolean));
+}
+
 function precedenceParts(version: string) {
   const [value = ""] = version.split("+", 1);
   const dash = value.indexOf("-");
   const core = dash < 0 ? value : value.slice(0, dash);
-  if (!/^(0|[1-9]\d*)(\.(0|[1-9]\d*))*$/.test(core)) {
-    throw new IncompatibleShellError("Invalid numeric shell version core");
-  }
-  return { core: core.split("."), pre: dash < 0 ? "" : value.slice(dash + 1) };
+  const parts = core.split(".").map(part => /^[0-9]+/.exec(part.trimStart())?.[0] ?? "0");
+  return { core: parts, pre: dash < 0 ? undefined : value.slice(dash + 1) };
 }
 
-// SemVer numeric identifiers have no leading zeroes and can exceed Number.MAX_SAFE_INTEGER.
+// Compare exact decimal values even for legacy zero-padded numbers.
 function compareDigits(a: string, b: string): number {
+  a = a.replace(/^0+(?=\d)/, "");
+  b = b.replace(/^0+(?=\d)/, "");
   if (a.length !== b.length) return a.length - b.length;
   return a === b ? 0 : a < b ? -1 : 1;
 }
@@ -144,9 +155,8 @@ export function compareSemver(a: string, b: string): number {
     const diff = compareDigits(pa[i] ?? "0", pb[i] ?? "0");
     if (diff !== 0) return diff;
   }
-  if (!aPre && !bPre) return 0;
-  if (!aPre && bPre) return 1;
-  if (aPre && !bPre) return -1;
+  if (aPre === undefined) return bPre === undefined ? 0 : 1;
+  if (bPre === undefined) return -1;
   const ap = aPre.split(".");
   const bp = bPre.split(".");
   for (let i = 0; i < Math.max(ap.length, bp.length); i++) {
@@ -266,9 +276,7 @@ export class SerializedShellCoordinator {
             productionDeploymentId: info.productionDeploymentId,
           };
         }
-        // A rejected promotion is safe to release only if production stayed on the baseline.
-        if ((req.jobStatus === "failed" || req.jobStatus === "skipped") &&
-            (params.intent.action !== "PROMOTE" || info.productionDeploymentId === params.intent.prev_deployment_id)) {
+        if (req.jobStatus === "failed" || req.jobStatus === "skipped") {
           return {
             settled: true,
             outcome: req.jobStatus,
@@ -339,6 +347,9 @@ export class SerializedShellCoordinator {
     pollIntervalMs?: number;
     retryBackoffMs?: number;
   }): Promise<{ status: "LIVE_VERIFIED"; ledgerSeq: number; productionDeploymentId: string }> {
+    if (!validShellVersion(params.minShellVersion)) {
+      throw new PublicationRejectedError("Invalid minShellVersion " + JSON.stringify(params.minShellVersion));
+    }
     const approval = ApprovalEnvelopeSchema.parse(params.approval);
     if (approval.approver_id === approval.proposer_id) {
       throw new PublicationRejectedError("Self-approval forbidden (approver_id === proposer_id)");
@@ -388,6 +399,9 @@ export class SerializedShellCoordinator {
       pollIntervalMs: params.pollIntervalMs,
     });
     if (settled.outcome !== "succeeded" || settled.productionDeploymentId !== approval.deployment_id) {
+      if (settled.productionDeploymentId !== intent.prev_deployment_id) {
+        throw new SettlementFreezeError("Rejected promotion left an unexpected live deployment. Lease retained.");
+      }
       await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
       throw new PublicationRejectedError(`Vercel promote terminated with outcome=${settled.outcome}`);
     }

@@ -102,12 +102,11 @@ class FakeVercelApiClient implements VercelApiClient {
 }
 
 describe("compareSemver", () => {
-  it("rejects invalid core components before comparing digit lengths", () => {
-    expect(() => compareSemver("unknown", "2.0.0")).toThrow(IncompatibleShellError);
-    expect(() => compareSemver("01.0.0", "2.0.0")).toThrow(IncompatibleShellError);
-  });
-
   it.each([
+    ["1.0.0-2", "1.0.0-10"], ["1.0.0-1", "1.0.0--"],
+    ["1.01.0", "1.2.0"], ["1.0.01", "1.0.2"], ["1.2", "1.2.1"],
+    ["1.2.3-01", "1.2.3-2"], ["1.0.0-010", "1.0.0-99"],
+    ["1.2.3-", "1.2.3"], ["1.2.3-+b", "1.2.3"], ["1.2.0", "1.2.3."],
     ["1.0.0-rc-1", "1.0.0-rc-2"],
     ["1.0.0-rc-1", "1.0.0"],
     ["1.0.0+build.1", "1.0.1"],
@@ -119,6 +118,13 @@ describe("compareSemver", () => {
     expect(compareSemver(earlier, later)).toBeLessThan(0);
     expect(compareSemver(later, earlier)).toBeGreaterThan(0);
   });
+
+  it.each([["1.2", "1.2.0"], ["1", "1.0.0"], ["1.2.3-1", "1.2.3-01"]])(
+    "compares legacy equivalents %s and %s both ways", (a, b) => {
+      expect(compareSemver(a, b)).toBe(0);
+      expect(compareSemver(b, a)).toBe(0);
+    },
+  );
 
   it.each([
     ["1.0.0+build.1", "1.0.0+build.2"],
@@ -559,9 +565,9 @@ function publication() {
     async isPointerActivatedAndApprovalConsumed() { return consumed; },
     async revertEditionPointersBeforeShellRollback() {},
   };
-  const forward = () => coord.executeForwardPublication({
+  const forward = (minShellVersion = "1.0.0") => coord.executeForwardPublication({
     holderId: "owner", tokenId: "tok-old", token: "tok-old", opId: "forward", intentId: "intent",
-    minShellVersion: "1.0.0", publicationRev: 1, pollIntervalMs: 0, retryBackoffMs: 0, primary,
+    minShellVersion, publicationRev: 1, pollIntervalMs: 0, retryBackoffMs: 0, primary,
     approval: {
       approval_id: "approval", edition_id: "ed", release_epoch: 1, git_sha: "abc1234", deployment_id: "dpl-B",
       env_config_digest: sha256Hex("env"), bundle_sha256: sha256Hex("bundle"), release_rev: 1, rights_rev: 1,
@@ -654,14 +660,86 @@ describe.each(["failed", "skipped"] as const)("%s promotion", outcome => {
   });
 
   it.each(["dpl-B", "dpl-C", null])("freezes and retains the lease when production is %s", async live => {
-    const { forward, coord, recover, consumed } = promoteWithLiveTarget(live);
+    const { forward, coord, provider, consumed } = promoteWithLiveTarget(live);
     await expect(forward()).rejects.toBeInstanceOf(SettlementFreezeError);
     const held = await coord.readLease();
     expect(held?.lease.intent.intent_id).toBe("intent");
     expect(consumed()).toBe(false);
-    await expect(recover()).rejects.toBeInstanceOf(SettlementFreezeError);
-    expect(await coord.readLease()).toEqual(held);
+    expect(provider.rollbackCalls).toEqual([]);
   });
+});
+
+const legacyMinimums = [
+  "v1.0.0", "01.0.0", "1.x", "unknown", ">=1.0.0", "", "1.2.3.", "１.０.０", " 1.0.0", "1.0.0 ",
+];
+
+it.each([...legacyMinimums, "1", "1.2", "1.0.0-01", "1.0.0-", "1.0.0-+b", "1.0.0-a..b", "1.0.0+b..c"])(
+  "refuses malformed publication minimum %j before taking a lease", async minimum => {
+    const { forward, provider, fake } = publication();
+    const promote = vi.spyOn(provider, "promote");
+    await expect(forward(minimum)).rejects.toThrow("Invalid minShellVersion " + JSON.stringify(minimum));
+    expect(fake.r2.has(SHELL_LEASE_KEY)).toBe(false);
+    expect(promote).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["1.0.0--", "1.0.0-rc-1.0+01", "1.0.0-01a+build.5"])("allows valid publication minimum %s", async minimum => {
+  expect((await publication().forward(minimum)).status).toBe("LIVE_VERIFIED");
+});
+
+async function heldMutation(action: "PROMOTE" | "ROLLBACK") {
+  const f = publication();
+  const intent = {
+    intent_id: "held", op_id: "held-op", publication_rev: 1, expected_epoch: 1, action,
+    prev_deployment_id: "dpl-A", target_deployment_id: "dpl-B",
+    prev_last_alias_request: f.provider.lastAliasRequest, started_at: new Date().toISOString(),
+  };
+  await f.coord.acquireLease({ holderId: "publisher", tokenId: "release", intent });
+  await f.provider.promote("fixture", "dpl-B", "tok-old");
+  f.provider.lastAliasRequest!.type = action === "PROMOTE" ? "promote" : "rollback";
+  return { ...f, intent };
+}
+
+describe.each(["failed", "skipped"] as const)("%s terminal job", outcome => {
+  it.each(["dpl-A", "dpl-B", "dpl-C", null])("allows operator rollback with live target %s", async live => {
+    const { provider, recover, coord } = await heldMutation("PROMOTE");
+    provider.lastAliasRequest!.jobStatus = outcome;
+    provider.productionDeploymentId = live;
+    // A missing production read still permits a POST. Its job reports the actual source.
+    if (live === null) {
+      const rollback = provider.rollback.bind(provider);
+      provider.rollback = async (...args) => {
+        provider.productionDeploymentId = "dpl-B";
+        return rollback(...args);
+      };
+    }
+    await expect(recover()).resolves.toMatchObject({ status: "rolled_back", productionDeploymentId: "dpl-A" });
+    expect(provider.rollbackCalls).toEqual(["dpl-A"]);
+    expect(await coord.readLease()).toBeNull();
+  });
+
+  it.each(["dpl-C", null])("settles a held rollback on the first poll with live target %s", async live => {
+    const { provider, coord, intent } = await heldMutation("ROLLBACK");
+    provider.lastAliasRequest!.jobStatus = outcome;
+    provider.productionDeploymentId = live;
+    const read = vi.spyOn(provider, "getSettlementInfo");
+    await expect(coord.waitForPositiveSettlement({ intent, token: "tok-new", maxPolls: 1 }))
+      .resolves.toMatchObject({ settled: true, outcome, productionDeploymentId: live });
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+});
+
+it.each([
+  ...legacyMinimums.map(min => [min === "1.2.3." ? "1.2.3" : "1.2.0", min] as const),
+  ["v2.0.0", "v1.0.0"], ["01.2.0", "1.0.0"], ["1.2.x", "1.2.0"],
+] as const)("recovers target %j with legacy active minimum %j", async (target, minimum) => {
+  const { coord, provider } = await heldMutation("PROMOTE");
+  await expect(coord.recoverOrEmergencyRollback({
+    newHolderId: "operator", newTokenId: "replacement", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
+    rollbackTargetShellVersion: target, primaryDbRecovered: false, activeEditionMinShellVersions: [minimum],
+    pollIntervalMs: 0, retryBackoffMs: 0,
+  })).resolves.toMatchObject({ status: "rolled_back" });
+  expect(provider.rollbackCalls).toEqual(["dpl-A"]);
 });
 
 it("recovers a witnessed pointer withdrawn between PROPOSE and COMMIT after a primary crash", async () => {
