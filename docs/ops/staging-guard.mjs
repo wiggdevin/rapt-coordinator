@@ -9,8 +9,14 @@ const storage = [
   "WITNESS_B_ENDPOINT", "WITNESS_B_BUCKET", "WITNESS_B_REGION",
 ];
 const vercel = ["VERCEL_TOKEN", "VERCEL_PROJECT_ID", "VERCEL_PRODUCTION_PROJECT_ID"];
+const isolation = [
+  "AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKET",
+  "AGENT_WITNESS_B_ACCESS_KEY_ID", "AGENT_WITNESS_B_SECRET_ACCESS_KEY", "AGENT_WITNESS_B_BUCKET",
+  "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID",
+];
 const settings = [
-  ...storage, ...vercel, "VERCEL_TEAM_ID", "EDGE_MANIFEST_SIGNING_KEY", "R2_BUCKET_EDGE", "R2_BUCKET_MEDIA",
+  ...isolation,
+  ...storage, ...vercel, "VERCEL_TEAM_ID", "EDGE_MANIFEST_SIGNING_KEY", "EDGE_PUBLIC_BASE_URL", "R2_BUCKET_EDGE", "R2_BUCKET_MEDIA",
   "PRODIGI_API_KEY", "DATABASE_URL", "DATABASE_DIRECT_URL", "PRINT_CALLBACK_TOKEN_SECRET", "PRINT_CALLBACK_BASE_URL",
 ];
 
@@ -35,7 +41,7 @@ function preflight() {
     if (!value && !required.has(key)) continue;
     if (!value) reject(key);
     else if (value.length < 8) reject(key + " too short to scan for");
-    else if (key === "WITNESS_B_BUCKET" || key.startsWith("R2_BUCKET_")) {
+    else if (key.endsWith("_BUCKET") || key.startsWith("R2_BUCKET_")) {
       if (!/-staging-[0-9a-f]{6,}$/.test(env[key])) reject(key);
     }
   }
@@ -74,7 +80,7 @@ function variants(value) {
   return forms;
 }
 
-function scan() {
+function scan(mode = "results") {
   const patterns = settings.filter(key => env[key]?.trim()).map(key => [key, variants(env[key].trim())]);
   // The private file is gone. Screen for the PEM markers and the common
   // Ed25519 PKCS#8 header (the first 12 bytes precede all key material).
@@ -89,15 +95,7 @@ function scan() {
       }
     }
   }
-  const dir = join(env.RUNNER_TEMP, "results");
-  if (!lstatSync(dir).isDirectory()) process.exit(1);
-  const files = readdirSync(dir);
-  if (!files.includes("summary.json")) process.exit(1);
-  for (const file of files) {
-    const path = join(dir, file);
-    if (!/^(summary|load-metrics|drill-\d\d-[\w-]+)\.json$/.test(file) || !lstatSync(path).isFile()) process.exit(1);
-    const body = readFileSync(path, "utf8");
-    check(file);
+  function checkJson(body) {
     check(body);
     JSON.parse(body, (key, value) => {
       check(key);
@@ -105,11 +103,45 @@ function scan() {
       return value;
     });
   }
+  if (mode === "screen") return checkJson(readFileSync(0, "utf8"));
+  const dir = join(env.RUNNER_TEMP, mode);
+  if (!lstatSync(dir).isDirectory()) process.exit(1);
+  const files = readdirSync(dir);
+  if (mode === "results" && !files.includes("summary.json")) process.exit(1);
+  for (const file of files) {
+    const path = join(dir, file);
+    if (!/^(summary|load-metrics|drill-\d\d-[\w-]+)\.json$/.test(file) || !lstatSync(path).isFile()) process.exit(1);
+    const body = readFileSync(path, "utf8");
+    check(file);
+    checkJson(body);
+  }
 }
 
 try {
   switch (process.argv[2]) {
     case "preflight": preflight(); break;
+    case "screen": scan("screen"); break;
+    case "scan-providers": scan(env.SUITE === "all" ? "provider-proofs" : "results"); break;
+    case "preflight-providers":
+      if (env.EDGE_PUBLIC_BASE_URL?.trim()) {
+        const base = URL.canParse(env.EDGE_PUBLIC_BASE_URL) && new URL(env.EDGE_PUBLIC_BASE_URL);
+        if (!base || base.protocol !== "https:" || base.username || base.password || /[?#\s]/.test(env.EDGE_PUBLIC_BASE_URL)) {
+          reject("EDGE_PUBLIC_BASE_URL");
+        }
+      }
+      for (const name of [...vercel, "VERCEL_TEAM_ID"]) if (!env[name]?.trim()) reject(name);
+      if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PROJECT_ID)) reject("VERCEL_PROJECT_ID");
+      if (!/^prj_[A-Za-z0-9]+$/.test(env.VERCEL_PRODUCTION_PROJECT_ID)) reject("VERCEL_PRODUCTION_PROJECT_ID");
+      for (const key of [...isolation, "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE", ...vercel, "VERCEL_TEAM_ID"]) {
+        if (env[key]?.trim() && /\s/.test(env[key])) reject(key);
+      }
+      for (const key of isolation) if (env[key] && env[key] === env[key.slice(6)]) reject(key);
+      const buckets = [env.R2_BUCKET_WAL, env.R2_BUCKET_MEDIA, env.R2_BUCKET_EDGE, env.AGENT_R2_BUCKET].filter(Boolean);
+      if (new Set(buckets).size !== buckets.length) reject("R2 buckets");
+      if (env.AGENT_VERCEL_PROJECT_ID?.trim() && (!/^prj_[A-Za-z0-9]+$/.test(env.AGENT_VERCEL_PROJECT_ID) ||
+          env.AGENT_VERCEL_PROJECT_ID === env.VERCEL_PRODUCTION_PROJECT_ID)) reject("AGENT_VERCEL_PROJECT_ID");
+      preflight();
+      break;
     case "scan": scan(); break;
     default: process.exit(1);
   }
