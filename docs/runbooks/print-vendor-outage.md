@@ -14,7 +14,7 @@
 - One 500 is not an outage. Prodigi's sandbox has returned a non-JSON 500 for a
   malformed order.
 - `onError` receives a code, or `Print queue database error`. It does not always
-  mean a dead job. `internal` also reports its first failure while still
+  mean a dead job. `internal` and `uncertain_cancel` can also report while still
   retrying. `vendor_attention` with no dead job is a warning or a changed flag on
   an accepted order: Prodigi has not downloaded the artwork, or a poll saw the
   order go on hold, report issues or turn unreadable.
@@ -89,7 +89,8 @@ which needs both `PRINT_FALLBACK_VENDOR=cardly` and a Cardly adapter.
   say so.
 - Do not cancel or delete jobs: cancellation and vendor deletion depend on the
   queue's retries. Network errors, 5xx, a 409 `InProgress` reply,
-  `uncertain_create` (an unreadable reply to a submit) and unexpected errors
+  `uncertain_create` (an unreadable reply to a submit or to a search for the
+  order), `uncertain_cancel` (an unconfirmed cancel) and unexpected errors
   (`internal`) are retried for at least about 10 hours. A longer outage starts
   dead-lettering. A 429 defers the job without spending a retry. Check `stats()`
   to see that jobs are moving.
@@ -108,7 +109,7 @@ and escalate. The steps below are requirements on that workflow.
 | Code | Cause | Before redrive |
 | --- | --- | --- |
 | `timeout`, `http_5xx` | Vendor down too long, or a non-JSON 500 | Confirm the vendor is back. On a submit the order may exist. For `http_500`, check the order itself too. |
-| `uncertain_create` | The reply to a submit stayed unreadable through every retry | The order may exist. Check with the vendor. |
+| `uncertain_create`, `uncertain_cancel` | The final attempt reported `uncertain_create` or `uncertain_cancel` after exhausting the retry budget. Earlier attempts may have failed differently. | For `uncertain_create` the order may exist. For `uncertain_cancel` treat the order as not cancelled. Check with the vendor. |
 | `invalid_response`, `response_too_large`, other `http_4xx` | Unreadable reply or refused request | On a submit the order may exist. Check with the vendor and fix the cause. |
 | `http_401`, `http_403` | API key | The key must be fixed in its protected environment. A rejected key can dead-letter jobs immediately. Check active, retrying and dead jobs. Some polls continue after a 403, and an uncertain cancellation can retry. Verify every cancellation with the vendor. Redrive only confirmed dead jobs after fixing the key, cancellations first. |
 | `http_409` | Conflict | Look for an existing order first. |
@@ -124,11 +125,17 @@ and escalate. The steps below are requirements on that workflow.
    the current generation, with no withdrawal, refund, dispute or deletion hold.
    `print.cancel` and `print.vendor-deletion` are cleanup: held, withdrawn and
    deleting orders still need them.
-3. Check with the vendor whether the order already exists.
+3. Check with the vendor whether the order already exists. If Cardly confirms an
+   existing order but its local ID mapping is missing, restore and verify that
+   mapping before redriving the submit. Without it, `lookup` returns `null` and
+   another placement can follow. No protected workflow restores the mapping, so
+   keep the job held and escalate.
 4. Fix the cause.
 5. Redrive one exact task: `queue.redrive({ orderId, generation, vendor, type })`.
-   It returns `1` when the job moved and `0` when it did not. A redriven submit
-   looks the order up before it posts.
+   It returns `1` when the job moved and `0` when it did not. With no saved
+   vendor order, a redriven submit looks the order up before it posts. With one,
+   it does not post again, and it may not ask the vendor. Do not take its
+   completion as proof of the order's state.
 6. Redrive `print.cancel` first, because the card may be about to print. For an
    order needing attention that passes step 2, redrive `print.reconcile`
    **before** `print.submit`, never after. If a reconcile redrive returns `0`

@@ -7,6 +7,8 @@ import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { emptyPrefix } from "./stores.js";
+import { StorageUnavailableError } from "../../src/storage/s3.js";
 import { FakeShell } from "./fake-shell.js";
 import { Client } from "pg";
 import { FakeS3, testEnv } from "../storage/fakes.js";
@@ -26,19 +28,78 @@ let disconnect: (() => Promise<void>) | undefined;
 const prefix = "drills/123-2/providers/";
 let fail: "storage" | "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
 let outageUntil = 0;
+let buckets: Record<string, FakeS3>;
+let fault = "";
+const calls: string[] = [];
 const server = createServer(async (req, res) => {
-  if (req.headers["x-fixture-host"]) return shell.handle(req, res);
-  const witness = req.url!.startsWith("/history-staging-abcdef");
-  const path = req.url!.replace(/^\/(log|history)-staging-abcdef/, "/$1-staging");
-  const url = (witness ? "https://witness.invalid" : "https://log.invalid") + path;
+  const agent = req.headers["x-fixture-role"] === "agent";
+  const url = new URL(req.url!, "http://localhost");
+  if (req.headers["x-fixture-host"] && !agent &&
+      (url.pathname !== "/v9/projects/prj_fixture" || url.searchParams.has("rollbackInfo"))) return shell.handle(req, res);
+  const project = url.pathname.match(/^\/v(9|10|1)\/projects\/(prj_agent|prj_fixture)(?:\/(promote|rollback)\/(dpl_agent|dpl_a))?$/);
+  const bucket = url.pathname.split("/")[1]!.split("-")[0]!;
+  const action = project ? project[3] ?? "read" : url.searchParams.has("prefix") ? "list" : req.method!;
+  const name = project ? (project[2] === "prj_agent" ? "ownProject" : "vercel") : bucket;
+  const call = (agent ? "agent" : "shop") + ":" + name + ":" + action;
+  calls.push(call);
   const bytes = [];
   for await (const chunk of req) bytes.push(chunk);
-  const request = new Request(url, {
+  const reply = (status: number, body = "") => { res.writeHead(status); res.end(body); };
+  if (agent && fault === "dead:" + name) return reply(403);
+  if (agent && fault === "expired:" + name && calls.includes("agent:vercel:rollback")) return reply(403);
+  if (project) {
+    const own = name === "ownProject";
+    const active = own ? "dpl_agent" : "dpl_" + shell.target;
+    if (url.searchParams.get("teamId") !== "team_fixture" ||
+        project[1] !== ({ read: "9", promote: "10", rollback: "1" } as Record<string, string>)[action] ||
+        req.method !== (action === "read" ? "GET" : "POST")) return reply(400);
+    if (action !== "read" && (project[4] !== active || Buffer.concat(bytes).toString() !== "{}")) return reply(400);
+    if (agent && !own) {
+      if (fault === "vercel unavailable") return reply(503);
+      if (fault.startsWith("status:" + action + ":")) return reply(Number(fault.split(":")[2]));
+      return reply(fault === call ? 200 : 404);
+    }
+    if (agent !== own) return reply(400);
+    if (action !== "read") {
+      if (fault === "wrong route:" + action) return reply(404);
+      const code = action === "promote" ? "conflict" : "unprocessable_entity";
+      return reply(action === "promote" ? 409 : 422, JSON.stringify({ error: { code: fault === "wrong code:" + action ? "other" : code } }));
+    }
+    const reads = calls.filter(c => c === call).length;
+    const changed = fault === "changed:" + name && reads === (own ? 4 : 2);
+    return reply(200, JSON.stringify({ id: project[2], targets: { production: { id: changed ? "dpl_other" : active } } }));
+  }
+  const witness = bucket === "history" || bucket === "ownhistory";
+  const target = buckets[bucket];
+  if (!target) return reply(400);
+  const path = url.pathname.replace(/^\/[^/]+/, witness ? "/history-staging" : "/log-staging") + url.search;
+  const request = new Request((witness ? "https://witness.invalid" : "https://log.invalid") + path, {
     method: req.method, headers: req.headers as Record<string, string>,
     body: req.method === "PUT" ? Buffer.concat(bytes) : undefined,
   });
+  if (agent && !bucket.startsWith("own") && fault !== call) {
+    if (fault === "server error" && calls.filter(c => c === call).length === 1) return reply(503);
+    if (fault === "media cleanup" && bucket === "media" && action === "DELETE") return reply(503);
+    if (fault === "redirect") return reply(307);
+    if (fault === "disconnect") return res.destroy();
+    if (fault === "changed control" && action === "DELETE") await target.fetch(request);
+    if (fault === "hidden version" && bucket === "history" && action === "PUT") {
+      await target.fetch(request);
+      target.addVersion(prefix + "drill-09-agent-isolation-negative/new", "", true);
+    }
+    if (fault === "missing") return reply(404);
+    if (fault === "false denial" && action === "PUT") await target.fetch(request);
+    return reply(403);
+  }
+  if (fault === "media cleanup" && bucket === "media" && req.method === "DELETE") {
+    if (calls.filter(c => c === call).length === 1) return reply(503);
+  }
+  if (fault === "agent delete unavailable" && call === "agent:ownhistory:DELETE" &&
+      calls.filter(c => c === call).length === 1) return reply(503);
   if (fail === "slow" && witness) await new Promise(resolve => setTimeout(resolve, 600));
-  if (req.method === "DELETE" && ((fail === "tail" && path.includes("drill-07")) || (fail === "version" && witness))) {
+  // Exercise the carrier cleanup loop, after the single-attempt drill 09 controls.
+  if (req.method === "DELETE" && ((fail === "tail" && path.includes("drill-07")) ||
+      (fail === "version" && witness && path.includes("drill-02-")))) {
     fail = undefined;
     return res.writeHead(503).end();
   }
@@ -54,18 +115,22 @@ const server = createServer(async (req, res) => {
     disconnect = undefined;
     await interrupt();
   }
-  const reply = reject ? new Response("", { status: 403 }) : await fake.fetch(request);
+  const response = reject ? new Response("", { status: 403 }) : await target.fetch(request);
   if (fail === "checkpoint" && req.method === "GET" && path.includes("checkpoint-segments/")) {
     res.writeHead(200, { etag: '"invalid"' });
     return res.end("corrupt");
   }
-  res.writeHead(reply.status, Object.fromEntries(reply.headers));
-  res.end(await reply.text());
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(await response.text());
 });
 
 beforeEach(async () => {
   cwd = tmp();
   fake = new FakeS3();
+  calls.length = 0;
+  fault = "";
+  buckets = { log: fake, history: fake, media: new FakeS3(), edge: new FakeS3(),
+    ownlog: new FakeS3(), ownhistory: new FakeS3() };
   shell = new FakeShell();
   disconnect = undefined;
   fail = undefined;
@@ -87,6 +152,11 @@ async function run(overrides = {}) {
     ...testEnv(), RAPT_LIVE_STAGING: "1", RAPT_STORE_PREFIX: "drills/123-2/",
     R2_BUCKET_WAL: "log-staging-abcdef", WITNESS_B_BUCKET: "history-staging-abcdef",
     CLOUDFLARE_ACCOUNT_ID: "synthetic", WITNESS_B_REGION: "synthetic",
+    R2_BUCKET_MEDIA: "media-staging-abcdef", R2_BUCKET_EDGE: "edge-staging-abcdef",
+    AGENT_R2_ACCESS_KEY_ID: "fixture-agent", AGENT_R2_SECRET_ACCESS_KEY: "fixture-agent-value",
+    AGENT_WITNESS_B_ACCESS_KEY_ID: "fixture-agent", AGENT_WITNESS_B_SECRET_ACCESS_KEY: "fixture-agent-value",
+    AGENT_R2_BUCKET: "ownlog-staging-abcdef", AGENT_WITNESS_B_BUCKET: "ownhistory-staging-abcdef",
+    AGENT_VERCEL_TOKEN: "fixture-agent", AGENT_VERCEL_PROJECT_ID: "prj_agent",
     WAL_CHECKPOINT_LEDGER_ID: "synthetic",
     WAL_CHECKPOINT_PRIVATE_KEY_PEM: keys.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
     WAL_CHECKPOINT_PUBLIC_KEY_PEM: keys.publicKey.export({ type: "spki", format: "pem" }).toString(),
@@ -107,6 +177,11 @@ async function run(overrides = {}) {
 function verifyCleanup() {
   expect([...fake.r2.keys()]).toEqual(["drills/123-1/providers/keep"]);
   expect(fake.versions.map(v => v.key)).toEqual(["drills/123-2/storage-drill/keep"]);
+  for (const store of Object.values(buckets)) {
+    if (store === fake) continue;
+    expect(store.r2.size).toBe(0);
+    expect(store.versions).toHaveLength(0);
+  }
   for (const req of fake.requests.filter(r => r.method !== "GET")) {
     expect(req.key.startsWith(prefix)).toBe(true);
     if (req.witness && req.method === "DELETE") expect(req.versionId).toBeTruthy();
@@ -118,18 +193,38 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
     shell.delay = 11;
     shell.staleReads = 2;
   }
-  if (initial === "b") shell.target = shell.served = "b";
+  if (initial === "b") {
+    shell.target = shell.served = "b";
+    shell.refusal = 401;
+  }
   const { stdout, stderr } = await run();
   expect(stderr).toBe("");
   const { requests, removed } = JSON.parse(stdout);
   expect(shell.refused).toEqual(["GET", "POST"]);
   expect(shell.conflicts).toBe(5);
   expect(shell.served).toBe("a");
-  expect(requests.vercel).toBe(shell.calls);
-  expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length);
-  expect(requests.witnessB).toBe(fake.requests.filter(r => r.witness).length);
+  const count = (...names: string[]) => calls.filter(call => names.includes(call.split(":")[1]!)).length;
+  expect(requests).toEqual({ postgres: 0, logA: count("log", "ownlog"), witnessB: count("history", "ownhistory"),
+    media: count("media"), edgeStorage: count("edge"), vercel: shell.calls + count("vercel", "ownProject") });
+  const denied = calls.filter(call => call.startsWith("agent:") && !call.startsWith("agent:own"));
+  expect(denied).toEqual([
+    ...["log", "history", "media", "edge"].flatMap(name => ["list", "GET", "PUT", "DELETE"].map(op => "agent:" + name + ":" + op)),
+    "agent:vercel:read", "agent:vercel:promote", "agent:vercel:rollback",
+  ]);
+  expect(calls.filter(call => call.startsWith("shop:vercel:"))).toEqual(["shop:vercel:read", "shop:vercel:read"]);
+  const before = calls.slice(0, calls.indexOf(denied[0]!));
+  const after = calls.slice(calls.indexOf("agent:vercel:rollback") + 1);
+  for (const controls of [before, after]) {
+    for (const name of ["ownlog", "ownhistory"]) {
+      for (const op of ["PUT", "GET", "DELETE"]) expect(controls).toContain("agent:" + name + ":" + op);
+    }
+    expect(controls.filter(c => c.startsWith("agent:ownProject:"))).toEqual(
+      ["read", "promote", "rollback", "read"].map(op => "agent:ownProject:" + op));
+  }
   expect(Math.max(requests.logA, requests.witnessB)).toBeLessThan(2000);
-  expect(removed.witnessB).toBe(fake.requests.filter(r => r.witness && r.method === "PUT").length);
+  expect(removed.witnessB).toBe(fake.requests.filter(r => r.witness && r.method === "PUT").length + 2);
+  expect(removed.media).toBe(1);
+  expect(removed.edgeStorage).toBe(1);
   expect(removed.logA).toBeGreaterThan(0);
   const writes = fake.requests.filter(r => r.method === "PUT" && r.key.includes("drill-02-"));
   expect(writes.some(r => r.key.endsWith("/decisions/late.json"))).toBe(false);
@@ -138,11 +233,11 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   verifyCleanup();
   const dir = join(cwd, "provider-proofs");
   const files = readdirSync(dir).filter(name => name.startsWith("drill-")).sort();
-  expect(files.map(name => name.slice(6, 8))).toEqual(["01", "02", "06", "07"]);
+  expect(files.map(name => name.slice(6, 8))).toEqual(["01", "02", "06", "07", "09"]);
   const proofs = [];
   for (const name of files) {
     const body = readFileSync(join(dir, name), "utf8");
-    expect(body).not.toMatch(/fixture|dpl_|vercel\.app|synthetic|staging|\.invalid|drills\//);
+    expect(body).not.toMatch(/fixture|prj_|dpl_|vercel\.app|synthetic|staging|\.invalid|drills\//);
     const proof = JSON.parse(body);
     proofs.push(proof);
     expect(proof).toMatchObject({ run_id: "123", attempt: "2", commit_sha: "a".repeat(40) });
@@ -162,9 +257,87 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
 }, 30_000);
 
-it.each(["GET", "POST"])("rejects an unrelated 403 for %s", async method => {
+it.each([
+  "expired:ownlog", "expired:ownhistory", "expired:ownProject",
+  "changed:vercel", "changed:ownProject", "wrong route:promote", "wrong route:rollback",
+  "wrong code:promote", "wrong code:rollback", "status:promote:409", "status:rollback:422", "status:read:429",
+  "dead:ownlog", "dead:ownhistory", "dead:ownProject",
+  "agent:log:list", "agent:history:PUT", "agent:media:GET", "agent:edge:DELETE",
+  "agent:vercel:read", "agent:vercel:promote", "agent:vercel:rollback",
+  "agent delete unavailable", "server error", "vercel unavailable", "redirect", "disconnect", "missing", "false denial", "hidden version", "changed control",
+])("withholds all proofs and cleans drill 09 after %s", async reason => {
+  shell.delay = 1;
+  fault = reason;
+  await expect(run()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("drill-09-agent-isolation-negative") });
+  if (reason.startsWith("agent:")) expect(calls).toContain(reason);
+  if (reason.startsWith("dead:")) expect(calls.some(c => c.startsWith("agent:log:"))).toBe(false);
+  if (reason === "server error") expect(calls.filter(c => c === "agent:log:list")).toHaveLength(1);
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+  verifyCleanup();
+}, 30000);
+
+it("screens proofs before writing them or emitting a digest", async () => {
+  await expect(run({ AGENT_R2_SECRET_ACCESS_KEY: "authorized_controls_passed" })).rejects.toMatchObject({ code: 1 });
+  expect(calls).toContain("agent:vercel:rollback");
+  expect(readdirSync(cwd)).toEqual(["provider-proofs"]);
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+  verifyCleanup();
+}, 30000);
+
+it("keeps restricted settings out of the crash writer", async () => {
+  // The preload aborts in the real child on any forbidden setting, including unlisted ones.
+  shell.delay = 1;
+  const result = await run({ AGENT_EXTRA: "fixture", VERCEL_EXTRA: "fixture" });
+  expect(result.stderr).toBe("");
+  expect(readdirSync(join(cwd, "provider-proofs")).some(file => file.startsWith("drill-02-"))).toBe(true);
+}, 30_000);
+
+it("retries a media cleanup DELETE after 503 even when the drill fails", async () => {
+  shell.delay = 1;
+  fault = "media cleanup";
+  await expect(run()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("media HTTP 503") });
+  expect(calls.filter(c => c === "shop:media:DELETE")).toHaveLength(2);
+  verifyCleanup();
+}, 30_000);
+
+it("backs off across cleanup passes until all versions are confirmed absent", async () => {
+  const waits: number[] = [];
+  const versions = Array.from({ length: 11 }, (_, i) => ({ key: "control", versionId: String(i), deleted: false }));
+  await emptyPrefix({
+    async list() { return [...versions]; },
+    async request(_method, _key, options) {
+      if (waits.reduce((sum, n) => sum + n, 0) < 3000) throw new StorageUnavailableError();
+      versions.splice(versions.findIndex(item => item.versionId === options?.query?.versionId), 1);
+      return { status: 204, headers: new Headers(), body: "" };
+    },
+  }, "witnessB", async ms => { waits.push(ms); });
+  expect(waits).toEqual([250, 500, 1000, 2000]);
+  expect(versions).toHaveLength(0);
+});
+
+it.each(["AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKET",
+  "AGENT_WITNESS_B_ACCESS_KEY_ID", "AGENT_WITNESS_B_SECRET_ACCESS_KEY", "AGENT_WITNESS_B_BUCKET",
+  "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID",
+  "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE"])("only drill 09 fails for missing %s", async key => {
+  shell.delay = 1;
+  const { stderr } = await run({ [key]: "" });
+  expect(stderr.trim()).toBe("Provider drill failed: drill-09-agent-isolation-negative missing " + key);
+  expect(calls.some(c => c.startsWith("agent:"))).toBe(false);
+  const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+  const result = providerEvidence(cwd, {
+    GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: "a".repeat(40),
+    PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: readFileSync(join(cwd, "out"), "utf8").trim().slice(7),
+  }, () => {});
+  expect(result.accepted.map((name: string) => name.slice(6, 8))).toEqual(["01", "02", "06", "07"]);
+  expect(result.issues).toContainEqual({ drill: "drill-09-agent-isolation-negative", reason: "missing proof" });
+  verifyCleanup();
+}, 30_000);
+
+it.each([[403, "GET"], [403, "POST"], [401, "POST"]] as const)("rejects an unrelated %i for %s", async (status, method) => {
+  shell.refusal = status;
   shell.missingInvalidToken = method;
-  await expect(run()).rejects.toMatchObject({ code: 1 });
+  await expect(run()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("drill-01-vercel-settlement") });
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
   expect(shell.refused).toContain(method);
   expect(shell.served).toBe("a");
   verifyCleanup();
@@ -255,6 +428,9 @@ it("refuses proof when cleanup cannot remove versions", async () => {
   expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
 }, 30_000);
 it.each([
+  { AGENT_R2_BUCKET: "log-staging-abcdef" }, { AGENT_WITNESS_B_BUCKET: "history-staging-abcdef" },
+  { AGENT_VERCEL_TOKEN: "synthetic" }, { AGENT_VERCEL_PROJECT_ID: "prj_fixture" },
+  { AGENT_VERCEL_PROJECT_ID: "prj_other" },
   { RUNNER_TEMP: "" }, { GITHUB_OUTPUT: " " },
   { WITNESS_B_BUCKET: "" }, { SUITE: "chaos" },
   { VERCEL_PROJECT_ID: "prj_other" }, { VERCEL_TEAM_ID: "" },
@@ -297,6 +473,7 @@ if (pgPort) {
       PROVIDERS_OUTCOME: "success", PROVIDER_DIGEST: readFileSync(join(cwd, "out"), "utf8").trim().slice(7),
     }, () => {});
     expect(result.accepted).toEqual(expect.arrayContaining(proofs.map(proof => proof.drill)));
+    expect(result.accepted.map((name: string) => name.slice(6, 8))).toEqual(["01", "02", "03", "05", "06", "07", "09"]);
     for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
   }, 30_000);
 

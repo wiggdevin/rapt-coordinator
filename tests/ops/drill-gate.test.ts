@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -41,7 +41,7 @@ async function report(suite: string, staging: string | null = "1", options: stri
 const providers: Record<string, {providers: string[]; checks: string[]}> =
   JSON.parse(readFileSync("docs/ops/provider-manifest.json", "utf8"));
 const adapters: Record<string, string> = {
-  logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", print: "prodigi-sandbox", edge: "edge-delivery",
+  logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", print: "prodigi-sandbox", edge: "edge-delivery", media: "r2-media", edgeStorage: "r2-edge",
 };
 const evidenceEnv = {
   GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", GITHUB_SHA: sha, PROVIDERS_OUTCOME: "success",
@@ -101,8 +101,8 @@ it("requires provider coverage for the ten exact chaos drills", () => {
       "checks": ["worker_fenced", "delete_restriction_witnessed", "objects_and_versions_absent", "receipt_provisional_while_vendor_outstanding"]
     },
     "drill-09-agent-isolation-negative": {
-      "providers": ["logA", "witnessB", "vercel", "print", "edge"],
-      "checks": ["agent_denied_log_a", "agent_denied_witness_b", "agent_denied_vercel", "agent_denied_print", "agent_denied_edge", "authorized_controls_passed", "evidence_redacted"]
+      "providers": ["logA", "witnessB", "vercel", "media", "edgeStorage"],
+      "checks": ["agent_denied_log_a", "agent_denied_witness_b", "agent_denied_vercel", "agent_denied_media", "agent_denied_edge", "authorized_controls_passed", "evidence_redacted"]
     },
     "drill-10-scan-matrix-dr-restore": {
       "providers": ["logA", "witnessB", "postgres", "edge"],
@@ -173,6 +173,22 @@ it.each([
   expect(result.accepted).toEqual([]);
   expect(retain).not.toHaveBeenCalled();
   expect(JSON.stringify([result, retain.mock.calls])).not.toContain("private message");
+});
+
+it.each([
+  [8, "print", "r2-media"], [9, "media", "prodigi-sandbox"],
+  [9, "edgeStorage", "edge-delivery"], [10, "edge", "r2-edge"],
+] as const)("rejects a substituted adapter for drill %i %s even with a matching digest", async (number, key, adapter) => {
+  const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+  const { dir } = fixtures();
+  const proofs = readdirSync(dir).sort().map(file => JSON.parse(readFileSync(join(dir, file), "utf8")));
+  const proof = proofs[number - 1]!;
+  proof.adapters[key] = adapter;
+  writeFileSync(join(dir, proof.drill + ".json"), JSON.stringify(proof));
+  const hash = createHash("sha256").update(JSON.stringify(proofs)).digest("hex");
+  const result = providerEvidence(cwd, { ...evidenceEnv, PROVIDER_DIGEST: hash }, vi.fn());
+  expect(result.issues).toEqual([{ drill: proof.drill, reason: key + " adapter" }]);
+  expect(result.accepted).toEqual([]);
 });
 
 it("reports a blocking issue and excludes a proof when retention throws", async () => {
