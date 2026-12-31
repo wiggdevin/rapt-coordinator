@@ -73,7 +73,7 @@ describe("output", () => {
     const settings = [
       env.RAPT_OPS_R2_ACCESS_KEY_ID, env.RAPT_OPS_R2_SECRET_ACCESS_KEY, env.RAPT_OPS_WITNESS_B_ACCESS_KEY_ID,
       env.RAPT_OPS_WITNESS_B_SECRET_ACCESS_KEY, env.R2_BUCKET_WAL, env.WITNESS_B_BUCKET,
-      w.env.WAL_AES_GCM_KEY_HEX, "witness.invalid", "r2.cloudflarestorage", "59321", "local-log",
+      w.env.WAL_AES_GCM_KEY_HEX, "witness.invalid", "r2.cloudflarestorage", "127.0.0.1", ":59321", "local-log",
     ] as string[];
     const written = w.writes();
     const reports = [];

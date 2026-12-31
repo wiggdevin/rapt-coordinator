@@ -29,6 +29,21 @@ export class ReadBudgetError extends StorageResponseError {
   }
 }
 
+/** Settles as `work` does, or throws as soon as the signal aborts, whether or not `work` ever settles. */
+async function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  let drop!: () => void;
+  const dropped = new Promise<never>((_, reject) => {
+    drop = () => reject(signal.reason);
+  });
+  if (signal.aborted) drop();
+  else signal.addEventListener("abort", drop);
+  try {
+    return await Promise.race([work, dropped]);
+  } finally {
+    signal.removeEventListener("abort", drop);
+  }
+}
+
 export function budgeted(runtime: StorageRuntime, limits: Limits) {
   const inner = runtime.fetch ?? fetch;
   const pause = runtime.sleep ?? ((ms: number) => delay(ms));
@@ -44,13 +59,14 @@ export function budgeted(runtime: StorageRuntime, limits: Limits) {
   const waiting: Array<() => void> = [];
   /** Ends one response body that is still being read. */
   const open = new Set<() => void>();
+  /**
+   * Node stops passing an abort on once the Request that carries it has been
+   * collected, so both Requests of an attempt are held until it is done with.
+   */
+  const held = new Set<Request[]>();
 
   // Cuts off whatever is in flight or waiting: at the deadline, and when the run is over.
   const cut = new AbortController();
-  const over = new Promise<never>((_, reject) => {
-    cut.signal.addEventListener("abort", () => reject(new ReadBudgetError()), { once: true });
-  });
-  over.catch(() => {});
   const abort = () => {
     cut.abort();
     for (const wake of waiting.splice(0)) wake();
@@ -89,19 +105,22 @@ export function budgeted(runtime: StorageRuntime, limits: Limits) {
   }
 
   /** Counts a response body and keeps its request in flight until it has all been read. */
-  function read(body: ReadableStream<Uint8Array>, release: () => void) {
+  function read(body: ReadableStream<Uint8Array>, signal: AbortSignal, done: () => void) {
     const reader = body.getReader();
     const end = () => {
       open.delete(end);
-      release();
+      done();
       void reader.cancel().catch(() => {});
     };
     open.add(end);
     return new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
-          const { done, value } = await Promise.race([reader.read(), over]);
+          const chunk = await unlessAborted(reader.read(), signal);
           if (late()) stop("time");
+          // A cancelled reader says it is done: a body cut short is not a whole one.
+          signal.throwIfAborted();
+          const { done, value } = chunk;
           if (done) {
             end();
             controller.close();
@@ -121,29 +140,40 @@ export function budgeted(runtime: StorageRuntime, limits: Limits) {
 
   async function send(request: Request): Promise<Response> {
     const release = await slot();
+    let attempt: Request[] | undefined;
+    const done = () => {
+      if (attempt) held.delete(attempt);
+      release();
+    };
     try {
       check();
       if (++requests > limits.requests) stop("requests");
       const query = new URL(request.url).searchParams;
       if ((query.has("list-type") || query.has("versions")) && ++pages > limits.pages) stop("pages");
-      const sent = inner(new Request(request, { signal: AbortSignal.any([request.signal, cut.signal]) }));
+      const signal = AbortSignal.any([request.signal, cut.signal]);
+      const copy = new Request(request, { signal });
+      held.add(attempt = [request, copy]);
+      const sent = inner(copy);
       let response: Response;
       try {
-        response = await Promise.race([sent, over]);
+        response = await unlessAborted(sent, signal);
       } catch (error) {
         // A fetch that ignores the signal may still answer: its body is dropped.
         sent.then((answer) => answer.body?.cancel()).catch(() => {});
         if (late()) stop("time");
         throw error;
       }
-      if (late()) stop("time");
+      if (late()) {
+        void response.body?.cancel().catch(() => {});
+        stop("time");
+      }
       if (!response.body) {
-        release();
+        done();
         return response;
       }
-      return new Response(read(response.body, release), { status: response.status, headers: response.headers });
+      return new Response(read(response.body, signal, done), { status: response.status, headers: response.headers });
     } catch (error) {
-      release();
+      done();
       throw error;
     }
   }
@@ -152,7 +182,9 @@ export function budgeted(runtime: StorageRuntime, limits: Limits) {
   async function sleep(ms: number) {
     check();
     if (now() - started + ms > limits.milliseconds) stop("time");
-    await Promise.race([pause(ms), over]);
+    await unlessAborted(pause(ms), cut.signal).catch((error: unknown) => {
+      if (!cut.signal.aborted) throw error;
+    });
     check();
   }
 

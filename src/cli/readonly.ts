@@ -19,6 +19,8 @@ function refuse(): never {
 /** Sends only GET. `plainHttp` serves a local S3-compatible store: the signature does not cover the scheme. */
 export function guardTransport(runtime: StorageRuntime = {}, plainHttp = false) {
   const inner = runtime.fetch ?? fetch;
+  // Node drops an abort once the Request carrying it is collected: a copy lives as long as its original.
+  const copies = new WeakMap<Request, Request>();
   let refused = 0;
   const guarded: StorageRuntime = {
     ...runtime,
@@ -31,7 +33,9 @@ export function guardTransport(runtime: StorageRuntime = {}, plainHttp = false) 
       if (!plainHttp) return inner(request);
       const url = new URL(request.url);
       url.protocol = "http:";
-      return inner(new Request(url, { headers: request.headers, redirect: "error", signal: request.signal }));
+      const copy = new Request(url, { headers: request.headers, redirect: "error", signal: request.signal });
+      copies.set(request, copy);
+      return inner(copy);
     },
   };
   return { runtime: guarded, refused: () => refused };
