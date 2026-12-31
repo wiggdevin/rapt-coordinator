@@ -1,0 +1,292 @@
+{
+ "captured_utc": "2026-12-30",
+ "captured_by": "Lead, Mac Studio, staging/sandbox credentials only",
+ "note": "Scrubbed: status codes, error codes and field shapes only. No ids, keys, request ids or customer data.",
+ "vercel_listing": "omitted (project names)",
+ "vercel_without_rollbackInfo": {
+  "status": 200,
+  "has_lastAliasRequest_key": true,
+  "lastAliasRequest": null,
+  "has_lastRollbackTarget": true
+ },
+ "vercel_with_rollbackInfo": {
+  "status": 200,
+  "has_lastAliasRequest_key": true,
+  "lastAliasRequest": null,
+  "lastRollbackTarget": null,
+  "targets.production keys": [
+   "alias",
+   "aliasAssigned",
+   "aliasError",
+   "automaticAliases",
+   "buildingAt",
+   "builds",
+   "createdAt",
+   "createdIn",
+   "creator",
+   "deploymentHostname",
+   "forced",
+   "id",
+   "meta",
+   "name",
+   "oidcTokenClaims",
+   "plan",
+   "previewCommentsEnabled",
+   "private",
+   "readyAt",
+   "readyState",
+   "readySubstate",
+   "target",
+   "teamId",
+   "type",
+   "url",
+   "userId",
+   "withCache"
+  ],
+  "targets.production.id_present": true,
+  "targets.production.readyState": "READY",
+  "targets.production.readySubstate": "PROMOTED",
+  "targets.production.target": "production",
+  "top_level_keys_added_by_rollbackInfo": []
+ },
+ "vercel_invalid_token": {
+  "status": 403,
+  "error.code": "forbidden",
+  "error.invalidToken": true
+ },
+ "prodigi_product": {
+  "status": 200,
+  "shape": {
+   "outcome": "Ok",
+   "product": {
+    "sku": "GLOBAL-GRE-MOH-7X5-BLA",
+    "description": "<string>",
+    "productDimensions": {
+     "width": "<float>",
+     "height": "<float>",
+     "units": "<string>"
+    },
+    "attributes": {
+     "finish": [
+      "<string>"
+     ],
+     "paperType": [
+      "<string>"
+     ],
+     "style": [
+      "<string>"
+     ],
+     "substrateWeight": [
+      "<string>"
+     ]
+    },
+    "printAreas": {
+     "default": {
+      "required": true
+     }
+    },
+    "variants": [
+     {
+      "attributes": {
+       "finish": "<string>",
+       "paperType": "<string>",
+       "style": "<string>",
+       "substrateWeight": "<string>"
+      },
+      "shipsTo": [
+       "<string>",
+       "\u2026\u00d7235"
+      ],
+      "printAreaSizes": {
+       "default": {
+        "horizontalResolution": "<int>",
+        "verticalResolution": "<int>"
+       }
+      },
+      "pagePricing": null
+     }
+    ]
+   }
+  }
+ },
+ "prodigi_orders_list": {
+  "status": 200,
+  "outcome": "Ok",
+  "count": 0,
+  "first_order_shape": null
+ },
+ "prodigi_quote": {
+  "status": 200,
+  "shape": {
+   "outcome": "CreatedWithIssues",
+   "issues": [
+    {
+     "objectId": null,
+     "errorCode": "destinationCountryCode.UsSalesTaxWarning",
+     "description": "<string>"
+    }
+   ],
+   "quotes": [
+    {
+     "shipmentMethod": "<string>",
+     "costSummary": {
+      "items": {
+       "amount": "2.25",
+       "currency": "USD"
+      },
+      "shipping": {
+       "amount": "5.00",
+       "currency": "USD"
+      },
+      "branding": {
+       "amount": "0.00",
+       "currency": "USD"
+      },
+      "totalCost": {
+       "amount": "7.25",
+       "currency": "USD"
+      },
+      "totalTax": {
+       "amount": "0.00",
+       "currency": "USD"
+      }
+     },
+     "shipments": [
+      {
+       "carrier": {
+        "name": "<string>",
+        "service": "<string>"
+       },
+       "fulfillmentLocation": {
+        "countryCode": "<string>",
+        "labCode": "<string>"
+       },
+       "cost": {
+        "amount": "5.00",
+        "currency": "USD"
+       },
+       "items": [
+        "<string>"
+       ],
+       "brandingItems": [],
+       "tax": {
+        "amount": "0.00",
+        "currency": "USD"
+       }
+      }
+     ],
+     "items": [
+      {
+       "id": "<string>",
+       "sku": "GLOBAL-GRE-MOH-7X5-BLA",
+       "copies": 1,
+       "unitCost": {
+        "amount": "2.25",
+        "currency": "USD"
+       },
+       "attributes": {},
+       "assets": [
+        {
+         "printArea": "default"
+        }
+       ],
+       "taxUnitCost": {
+        "amount": "0.00",
+        "currency": "USD"
+       },
+       "proCosts": {},
+       "additionalCosts": [
+        {
+         "appliedTo": "<string>",
+         "unitCost": "{\u2026}",
+         "taxUnitCost": "{\u2026}",
+         "baseCount": "<int>",
+         "chargeableCount": "<int>"
+        }
+       ]
+      }
+     ],
+     "branding": null
+    }
+   ]
+  }
+ },
+ "prodigi_order_validation_error": {
+  "status": 500,
+  "shape": {
+   "_non_json_body_bytes": "<int>"
+  }
+ },
+ "prodigi_order_not_found": {
+  "status": 404,
+  "shape": {
+   "outcome": "EntityNotFound"
+  }
+ },
+ "stripe_account": {
+  "status": 200,
+  "livemode_key": false,
+  "charges_enabled": true,
+  "country": "US",
+  "default_currency": "usd"
+ },
+ "stripe_webhook_endpoints": {
+  "status": 200,
+  "count": 1,
+  "enabled_events_union": [
+   "charge.dispute.funds_reinstated",
+   "charge.dispute.funds_withdrawn",
+   "charge.refunded",
+   "checkout.session.async_payment_failed",
+   "checkout.session.async_payment_succeeded",
+   "checkout.session.completed",
+   "checkout.session.expired",
+   "customer.subscription.created",
+   "customer.subscription.deleted",
+   "customer.subscription.updated",
+   "invoice.paid",
+   "invoice.payment_failed"
+  ],
+  "api_versions": [
+   "None"
+  ]
+ },
+ "stripe_recent_events": {
+  "checkout.session.completed": {
+   "status": 200,
+   "found": false,
+   "envelope_shape": null,
+   "data.object keys": null
+  },
+  "charge.refunded": {
+   "status": 200,
+   "found": false,
+   "envelope_shape": null,
+   "data.object keys": null
+  },
+  "charge.dispute.created": {
+   "status": 200,
+   "found": false,
+   "envelope_shape": null,
+   "data.object keys": null
+  },
+  "payment_intent.succeeded": {
+   "status": 200,
+   "found": false,
+   "envelope_shape": null,
+   "data.object keys": null
+  },
+  "charge.dispute.closed": {
+   "status": 200,
+   "found": false,
+   "envelope_shape": null,
+   "data.object keys": null
+  },
+  "refund.created": {
+   "status": 200,
+   "found": false,
+   "envelope_shape": null,
+   "data.object keys": null
+  }
+ }
+}
