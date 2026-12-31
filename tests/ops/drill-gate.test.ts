@@ -405,13 +405,13 @@ it.each(["allow-listed burst", "over budget", "test step failed", "missing metri
   "extra load file", "duplicate skip", "negative metric", "extra metric"])(
   "gates real load results — %s", async scenario => {
     if (scenario !== "missing findings") {
-      const findings = scenario === "short findings" ? 3 : scenario === "extra findings" ? 5 : 4;
+      const findings = scenario === "short findings" ? 5 : scenario === "extra findings" ? 7 : 6;
       writeFileSync(join(cwd, "tests/load/findings.test.ts"), header + pass.repeat(findings));
     }
     if (scenario === "extra load file") writeFileSync(join(cwd, "tests/load/extra.test.ts"), header + pass);
     const body = scenario === "no assertions" ? 'it("private message", () => {});' : pass;
     const burst = scenario === "unexpected skip" ? "5001" : "5000";
-    const day = scenario === "short customer day" ? 2 : scenario === "extra customer day" ? 4 : 3;
+    const day = scenario === "short customer day" ? 4 : scenario === "extra customer day" ? 6 : 5;
     writeFileSync(join(cwd, "tests/load/load-1k.test.ts"), header + body + pass.repeat(day - 1) + `
       describe.skip("load: burst (LOAD_BURST=1)", () => {
         it("${burst} customers keep every invariant", () => {});
@@ -428,8 +428,8 @@ it.each(["allow-listed burst", "over budget", "test step failed", "missing metri
     expect(status).toBe(scenario === "no assertions" ? 1 : 0);
     const failed = status !== 0 || scenario === "test step failed";
     const { stderr: output } = check("load", scenario === "allow-listed burst", failed ? "failure" : "success");
-    if (scenario.endsWith("findings") && scenario !== "missing findings") expect(output).toContain("expected 4 passes");
-    if (scenario.endsWith("customer day")) expect(output).toContain("expected 3 passes");
+    if (scenario.endsWith("findings") && scenario !== "missing findings") expect(output).toContain("expected 6 passes");
+    if (scenario.endsWith("customer day")) expect(output).toContain("expected 5 passes");
     if (scenario === "over budget") expect(output).toContain("grant_p95_ms");
     if (scenario === "no assertions") expect(output).toContain("load-1k.test.ts test #1 failed");
   }, 15000,
@@ -496,9 +496,9 @@ it.each(["complete", "simulated only", "other ref", "refs/heads/x/main", "refs/h
   "checks all three suites in one attempt — %s", async scenario => {
     for (const file of drills) drill(file);
     writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
-    if (scenario !== "missing customer day") writeFileSync(join(cwd, "tests/load/load-1k.test.ts"), header + pass.repeat(3));
+    if (scenario !== "missing customer day") writeFileSync(join(cwd, "tests/load/load-1k.test.ts"), header + pass.repeat(5));
     const finding = scenario === "expected failure in findings" ? 'it.fails("x", () => expect(1).toBe(2));' : pass;
-    writeFileSync(join(cwd, "tests/load/findings.test.ts"), header + pass.repeat(3) + finding);
+    writeFileSync(join(cwd, "tests/load/findings.test.ts"), header + pass.repeat(5) + finding);
     const { minimum, maximum } = JSON.parse(readFileSync("docs/ops/load-thresholds.json", "utf8"));
     if (scenario === "obsolete metric") {
       minimum.peak_orders_per_hour = minimum.synthetic_orders_per_hour;
@@ -543,8 +543,8 @@ it("pins the exact pass count for every chaos and load file", () => {
     "tests/chaos/drill-08-deletion-active-worker.test.ts": { expected_passed: 22 },
     "tests/chaos/drill-09-agent-isolation-negative.test.ts": { expected_passed: 36 },
     "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": { expected_passed: 11 },
-    "tests/load/load-1k.test.ts": { expected_passed: 3 },
-    "tests/load/findings.test.ts": { expected_passed: 4 },
+    "tests/load/load-1k.test.ts": { expected_passed: 5 },
+    "tests/load/findings.test.ts": { expected_passed: 6 },
   });
 });
 
