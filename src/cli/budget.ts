@@ -8,10 +8,7 @@ export interface Limits {
   pages: number;
   /** Response bytes. */
   bytes: number;
-  /**
-   * Requests in flight, each until its response body has been read. A wait for a place runs against the
-   * storage client's timeout for the attempt, so callers keep to about this many at once.
-   */
+  /** Requests in flight, each until its response body has been read. */
   concurrent: number;
   /** One deadline for the whole run, from when the stores are built to the end of the last response. */
   milliseconds: number;
@@ -20,6 +17,9 @@ export interface Limits {
 export const LIMITS: Limits = {
   requests: 100_000, pages: 2_000, bytes: 512 * 1024 * 1024, concurrent: 16, milliseconds: 15 * 60_000,
 };
+
+/** One attempt, from when it is sent to the end of its body. The storage client's own default. */
+const ATTEMPT_MS = 15_000;
 
 /** How long close() waits for what was cut off, so that one that never ends cannot keep a run from reporting. */
 const CLOSE_GRACE_MS = 10_000;
@@ -81,6 +81,8 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
     const ended: Promise<void> = work.then(ignore, ignore).then(() => void unfinished.delete(ended));
     unfinished.add(ended);
   }
+  /** No timer can be set for longer than this. */
+  const whole = Math.min(limits.milliseconds, 2 ** 31 - 1);
   const abort = () => {
     cut.abort();
     for (const wake of waiting.splice(0)) wake();
@@ -88,7 +90,7 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
   const timer = setTimeout(() => {
     expired = true;
     abort();
-  }, Math.min(limits.milliseconds, 2 ** 31 - 1));
+  }, whole);
 
   const late = () => expired || now() - started > limits.milliseconds;
   const stop = (reason: Spent): never => {
@@ -156,7 +158,9 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
   async function send(request: Request): Promise<Response> {
     const release = await slot();
     let attempt: Request[] | undefined;
+    let patience: ReturnType<typeof setTimeout> | undefined;
     const done = () => {
+      clearTimeout(patience);
       if (attempt) held.delete(attempt);
       release();
     };
@@ -172,7 +176,12 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
       if (++requests > limits.requests) stop("requests");
       const query = new URL(request.url).searchParams;
       if ((query.has("list-type") || query.has("versions")) && ++pages > limits.pages) stop("pages");
-      const signal = AbortSignal.any([request.signal, cut.signal]);
+      // The attempt's own time runs from here. The client's ran from when the request was signed, a wait
+      // for a place included, so the runtime handed to it gives that one the whole run instead.
+      const own = new AbortController();
+      patience = setTimeout(() => own.abort(new DOMException("The attempt timed out", "TimeoutError")),
+        runtime.timeoutMs ?? ATTEMPT_MS);
+      const signal = AbortSignal.any([request.signal, cut.signal, own.signal]);
       const copy = new Request(request, { signal });
       held.add(attempt = [request, copy]);
       const sent = inner(copy);
@@ -221,7 +230,7 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
   }
 
   return {
-    runtime: { ...runtime, fetch: send, sleep } satisfies StorageRuntime,
+    runtime: { ...runtime, fetch: send, sleep, timeoutMs: whole } satisfies StorageRuntime,
     sleep,
     /** Also true when the deadline passed after the last request. */
     spent: (): Spent | null => spent ?? (late() ? "time" : null),

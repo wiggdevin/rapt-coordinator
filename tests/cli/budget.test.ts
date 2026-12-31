@@ -128,6 +128,26 @@ describe("the limits", () => {
     await Promise.all([waiting, late]);
   });
 
+  it("times an attempt from when it is sent, not from when it began to wait for a place", async () => {
+    let sent = 0;
+    const answer: Fetch = (request) => new Promise((resolve, reject) => {
+      sent++;
+      const ready = setTimeout(() => resolve(new Response("{}", { headers: { etag: '"1"' } })), 100);
+      request.signal.addEventListener("abort", () => {
+        clearTimeout(ready);
+        reject(request.signal.reason);
+      });
+    });
+    const reads = budget(answer, { concurrent: 1 }, { timeoutMs: 400 });
+    const store = new R2ObjectStore({
+      endpoint: "https://example.invalid", region: "test", bucket: "bucket",
+      accessKeyId: "fixture", secretAccessKey: "fixture",
+    }, reads.runtime);
+    await Promise.all([1, 2, 3, 4, 5, 6].map((n) => store.get(`key-${n}`)));
+    expect(sent).toBe(6);
+    await reads.close();
+  });
+
   it("is passed on by the storage client as a budget stop", async () => {
     const reads = budget(async () => new Response("busy", { status: 503 }), { requests: 2 }, { sleep: async () => {} });
     const store = new R2ObjectStore({
