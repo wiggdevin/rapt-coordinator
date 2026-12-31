@@ -7,7 +7,7 @@ Written against Target Architecture v2.7 and checked on 2026-12-31:
 
 | Source | State | Checked at |
 | --- | --- | --- |
-| `main`, with everything merged through PR 37 (emergency shell rollback), including PR 46 (provider drills) | Merged | `TO-BE-FILLED` |
+| `main`, with everything merged through PR 37 (emergency shell rollback), including PR 46 (provider drills) | Merged | `1034993` |
 | PR 7, simulated drills | Open | `776f002` |
 | PR 11 (code), read-only operator CLI. Its design, PR 10, is on `main` | Open | `7350212` |
 

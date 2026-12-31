@@ -4,7 +4,7 @@ For the first runs of the "Staging drills" workflow. The full rules are in
 [Staging drills](../ops/STAGING-DRILLS.md). For a red step, use
 [A failed staging drill](failed-staging-drill.md).
 
-Checked on 2026-12-31 against `main` `TO-BE-FILLED`. The output in section 4
+Checked on 2026-12-31 against `main` `7eca99e`. The output in section 4
 matches the gate log of an `all` run on `main` at `7eca99e`.
 
 **Expect red today** from `chaos` and `all`. `live` passed on `main` at

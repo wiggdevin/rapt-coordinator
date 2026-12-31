@@ -5,7 +5,7 @@ The ten `chaos` drill files are not.
 
 ## Known problems at the heads checked
 
-Checked with `main` `TO-BE-FILLED`.
+Checked with `main` `7eca99e`.
 
 - `chaos` and `all` are red: the gate says `Missing <path>` for each drill file
   and `chaos: no tests found (or all skipped)`.
