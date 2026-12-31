@@ -88,6 +88,12 @@ once. Do not copy a replacement to your machine.
 | An order stays `DELETING`, a receipt stays `PROVISIONAL` | [A deletion that cannot finish](deletion-cannot-finish.md) |
 | Failing webhooks, a paid order not marked, a refunded or disputed card still playing | [Webhook backlog](webhook-backlog.md) |
 | A storage key is leaked, expiring or rejected | [Storage credential rotation](storage-credential-rotation.md) |
+| A secret was printed into a log, commit, chat or screen | [A secret was printed into a log](leaked-secret.md) |
+| `Payload authentication failed`, or the payload key leaked, is lost or is due | [Ledger payload key](payload-key-rotation.md) |
+| Once #9 lands: a checkpoint signing key question, or `Full audit required after ...` after a settings change | [Checkpoint signing key](checkpoint-key-rotation.md) |
+| An edge manifest key or the edge R2 token (`rapt-private` #5) | [Edge manifest keys](edge-manifest-key-rotation.md) |
+| A Stripe API key or webhook secret (`rapt-private` #6) | [Payment keys](payment-key-rotation.md) |
+| A Resend API key or webhook secret (`rapt-private` #5) | [Mail keys](mail-key-rotation.md) |
 | A red "Staging drills" run | [A failed staging drill](failed-staging-drill.md) |
 
 ## Inspecting the ledger
