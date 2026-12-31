@@ -154,7 +154,9 @@ no print credential. If the pin lacks `dist/drills/deletion.js` or a required
 drill setting is missing, the other proofs survive and `deployment_gate`
 stays false. A successful drill confirms cancellation and a provisional
 receipt while vendor deletion remains outstanding. The job summary includes
-media listing counts, the last list response length and encoding on Log A and
+media listing counts for uploads and objects. For each order prefix the child
+lists open multipart uploads before objects. Accept its stdout only on exit 0.
+The summary also includes the last list response length and encoding on Log A and
 Witness B, and whether the runner followed continuation markers. These
 observations use existing requests and do not force pagination.
 
@@ -251,7 +253,9 @@ The first has a witnessed edition requiring 2.0.0 and must refuse a without
 contacting Vercel or leaving a lease behind.
 The second requires 1.0.0 and must witness the rollback epoch.
 It checks the public response and attempts to restore the original deployment.
-After a failure the runner waits ten seconds before rechecking the alias.
+After a failure the runner waits up to ten seconds before rechecking the alias.
+The wait ends by second 340 of the provider step to leave time for direct
+restoration before second 360. After second 340 the runner skips the wait.
 A delayed request could still arrive later. Verify the live alias after any
 failure or interruption.
 Rollback settlement belongs to drill 04. Only the simulated suite covers
@@ -283,7 +287,7 @@ neither condition can be triggered reliably on the real provider.
 | 07 | `grant_blocked` | A fresh writer honored the Log A fence and wrote no grant. |
 | 08 | `worker_fenced` | In the drill's disposable generation table, Postgres blocked a stale completion by the active worker. |
 | 08 | `delete_restriction_witnessed` | Witness B confirmed the deletion restriction in Log A. |
-| 08 | `objects_and_versions_absent` | Fresh R2 listings found no remaining targeted object, version or multipart upload under the staging and final prefixes. |
+| 08 | `objects_and_versions_absent` | Fresh R2 listings found no remaining targeted object, version or multipart upload under the staging, final and temporary prefixes. |
 | 08 | `receipt_provisional_while_vendor_outstanding` | The Postgres receipt stayed `PROVISIONAL` while the print vendor's deletion was outstanding. Vendor confirmation is not part of this drill. |
 | 09 | `agent_denied_log_a` | R2 denied the restricted agent access to Log A. |
 | 09 | `agent_denied_witness_b` | B2 denied the restricted agent access to Witness B. |

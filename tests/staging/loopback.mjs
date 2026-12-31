@@ -31,7 +31,7 @@ globalThis.fetch = (req, init) => {
   }).then(response => {
     if (response.headers.has("x-fixture-timeout")) {
       const now = Date.now;
-      const offset = response.headers.get("x-fixture-timeout") === "181" ? 181_000 : 360_000;
+      const offset = Number(response.headers.get("x-fixture-timeout")) * 1000;
       Date.now = () => now() + offset;
     }
     return response;

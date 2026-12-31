@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("890ff2390c8b9e57d8866c2d7a3b021788042ed27030293f6790fce9d1c98ea9");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("a2246e192d5bfb291f9174abef7b5fae21ffe7e7c51547cd1578b4242551d99f");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());

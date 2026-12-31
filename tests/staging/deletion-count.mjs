@@ -1,4 +1,4 @@
-// A failed delete has no stdout. Keep its request counts across a retry
+// Only a delete that exits 1 with empty stdout can be retried. Keep its request counts across a retry
 // without forwarding any request, response or connection settings.
 import { writeSync } from "node:fs";
 import { createRequire } from "node:module";

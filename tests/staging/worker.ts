@@ -178,8 +178,8 @@ async function worker(callDeletion: CallDeletion) {
         if (env.GITHUB_STEP_SUMMARY) {
           const { rows } = await db.query("SELECT listing FROM drill_deletion_runs WHERE order_id=$1", [orderId]);
           const data = listing.parse(rows[0]?.listing);
-          appendFileSync(env.GITHUB_STEP_SUMMARY, `Media listing counts, objects ${data.objects} on ${data.objectPages} pages, ` +
-            `uploads ${data.uploads} on ${data.uploadPages} pages.\n\n`);
+          appendFileSync(env.GITHUB_STEP_SUMMARY, `Media listing counts, uploads ${data.uploads} on ${data.uploadPages} pages, ` +
+            `objects ${data.objects} on ${data.objectPages} pages.\n\n`);
         }
         assert(Date.now() < deadline && requests.postgres < 1900);
         return { worker_fenced: true, delete_restriction_witnessed: true, ...privateChecks };

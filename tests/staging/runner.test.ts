@@ -93,6 +93,7 @@ const server = createServer(async (req, res) => {
     if (req.method === "DELETE" && (edgeFault === "delete" || edgeFault === "failure+delete")) return reply(403);
     if (req.method === "GET" && url.pathname.includes("/bundles/")) {
       bundleCalls++;
+      if (edgeFault === "expired") res.setHeader("x-fixture-timeout", "481");
       if (edgeFault === "bytes") return reply(200, "wrong");
       if (edgeFault === "limited" || (edgeFault === "retry" && bundleCalls === 1)) return reply(429);
     }
@@ -118,6 +119,9 @@ const server = createServer(async (req, res) => {
   }
   if (fault === "media cleanup" && bucket === "media" && req.method === "DELETE") {
     if (calls.filter(c => c === call).length === 1) return reply(503);
+  }
+  if (fault === "expired clear" && call === "agent:ownlog:list" && calls.filter(c => c === call).length === 3) {
+    res.setHeader("x-fixture-timeout", "481");
   }
   if (fault === "agent delete unavailable" && call === "agent:ownhistory:DELETE" &&
       calls.filter(c => c === call).length === 1) return reply(503);
@@ -208,6 +212,9 @@ async function run(overrides = {}, scan: boolean | "bridge" | "worker-loopback" 
       try {
         const result = await publishRestoredCards();
         console.log(JSON.stringify({ result, requests, failedResponse }));
+      } catch (error) {
+        console.error(failedResponse);
+        throw error;
       } finally { await cleanup(); }
     `);
     return promisify(execFile)(process.execPath, [
@@ -374,6 +381,14 @@ it("retries a media cleanup DELETE after 503 even when the drill fails", async (
   verifyCleanup();
 }, 30_000);
 
+it("skips the drill 09 cleanup list after second 480", async () => {
+  shell.delay = 1;
+  fault = "expired clear";
+  await expect(run()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("drill-09-agent-isolation-negative") });
+  expect(calls.filter(c => c === "agent:ownlog:list")).toHaveLength(3);
+  verifyCleanup();
+}, 30_000);
+
 it("omits unexpected Content-Length values from the summary", async () => {
   const file = join(cwd, "summary");
   vi.stubEnv("GITHUB_STEP_SUMMARY", file);
@@ -393,6 +408,18 @@ it("stops a prefix clear at its own deadline and cancels the listing", async () 
   await expect(emptyPrefix({ list, request: vi.fn() }, "edge", Date.now() + 50)).rejects.toThrow();
   expect(list).toHaveBeenCalledTimes(1);
   expect(list.mock.calls[0]![3].aborted).toBe(true);
+});
+
+it("passes the cleanup deadline to a pending DELETE", async () => {
+  const request = vi.fn(async (_method, _key, options) => {
+    expect(options.signal).toBeInstanceOf(AbortSignal);
+    await once(options.signal, "abort");
+    throw new StorageUnavailableError();
+  });
+  const list = async () => [{ key: "control", deleted: false }];
+  await expect(emptyPrefix({ list, request }, "edge", Date.now() + 100)).rejects.toThrow(StorageUnavailableError);
+  expect(request).toHaveBeenCalledOnce();
+  expect(request.mock.calls[0]![2].signal.aborted).toBe(true);
 });
 
 it("backs off across cleanup passes until all versions are confirmed absent", async () => {
@@ -565,7 +592,7 @@ if (pgPort) {
         await client.query(`CREATE TABLE drill_deletion_runs (order_id text primary key, listing jsonb)`);
         try {
           await client.query(`INSERT INTO drill_deletion_runs VALUES ('drill8-123-2',
-            '{"objects":1,"uploads":0,"objectPages":3,"uploadPages":3}')`);
+            '{"uploads":1,"objects":2,"uploadPages":3,"objectPages":4}')`);
           return await worker();
         } finally { await client.query("DROP TABLE drill_deletion_runs"); }
       } finally { await client.end(); }
@@ -579,7 +606,7 @@ if (pgPort) {
       "POST /v4.0/orders/fixture/actions/cancel", "GET /v4.0/orders/fixture"]);
     expect(readFileSync(join(cwd, "summary"), "utf8")).toContain("limits shortened for the drill, no upload link was issued");
     expect(requests.print).toBe(printCalls.length);
-    expect(readFileSync(join(cwd, "summary"), "utf8")).toContain("objects 1 on 3 pages, uploads 0 on 3 pages");
+    expect(readFileSync(join(cwd, "summary"), "utf8")).toContain("uploads 1 on 3 pages, objects 2 on 4 pages");
     expect(requests.postgres).toBeGreaterThan(50);
     expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 6);
     expect(requests.witnessB).toBe(fake.requests.filter(r => r.witness).length);
@@ -681,7 +708,7 @@ if (pgPort) {
         ticketId: "fixture", expectedCompletionDays: 30, objects_and_versions_absent: true,
         receipt_provisional_while_vendor_outstanding: true,
       };
-      console.log(JSON.stringify({ requests: { logA: op === "begin" ? 0 : 2, postgres: 3 }, result }));
+      console.log(JSON.stringify({ requests: { logA: op === "begin" ? 0 : 2, postgres: op === "cleanup" ? 0 : 3 }, result }));
     `);
     const { stdout, stderr } = await run({ ...postgres, GITHUB_ACTIONS: "true", PRODIGI_API_KEY: "synthetic",
       EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/" }, "bridge");
@@ -765,13 +792,13 @@ if (pgPort) {
     verifyCleanup();
   }, 30_000);
 
-  it.each(["ok", "retry", "limited", "proof", "undercount", "under-retry", "checkpoint", "occupied", "failure", "failure+delete", "warnings", "unavailable", "hash", "ledger", "generation", "bytes", "delete"])(
+  it.each(["ok", "retry", "limited", "expired", "proof", "undercount", "under-retry", "checkpoint", "occupied", "failure", "failure+delete", "warnings", "unavailable", "hash", "ledger", "generation", "bytes", "delete"])(
     "verifies the restored edge matrix and cleans only this attempt (%s)", async fault => {
       edgeFault = fault;
       const edge = buckets.edge!;
       edge.r2.set("drills/123-1/providers/drill-10/keep", { body: "", etag: '"keep"' });
       const childFailure = fault === "failure" || fault === "failure+delete";
-      const deleteFailure = fault === "delete" || fault === "failure+delete";
+      const deleteFailure = fault === "expired" || fault === "delete" || fault === "failure+delete";
       const fullRunner = fault === "proof" || childFailure;
       if (fullRunner) symlinkSync(resolve("docs"), join(cwd, "docs"), "dir");
       const current = prefix + "drill-10/";
@@ -836,7 +863,14 @@ if (pgPort) {
         await expect(child).rejects.toMatchObject({ code: 1 });
       }
       if (fault === "checkpoint") expect(readdirSync(join(cwd, "rapt-private"))).not.toContain("called");
-      if (fault === "limited") expect(bundleCalls).toBe(2);
+      if (fault === "limited") {
+        expect(bundleCalls).toBe(2);
+        await expect(child).rejects.toMatchObject({ stderr: expect.stringContaining("edge HTTP 429") });
+      }
+      if (fault === "expired") {
+        expect(bundleCalls).toBe(1);
+        expect(calls.filter(c => c === "shop:edge:list")).toHaveLength(1);
+      }
       if (deleteFailure) expect(edge.r2.has(current + "bundles/before")).toBe(true);
       else expect([...edge.r2.keys()]).toEqual(["drills/123-1/providers/drill-10/keep"]);
       expect(fake.requests.some(r => r.key.includes("drill-10-") && r.key.includes("checkpoint-segments/"))).toBe(true);

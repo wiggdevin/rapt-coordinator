@@ -155,6 +155,7 @@ it("keeps only attempt counts when delete exits without stdout", async () => {
     require("node:fs").readFileSync(0);
     const client = new (require("pg").Client)();
     client.query("select 1").catch(() => {});
+    console.error("Deletion drill failed: Out of time");
     fetch("data:,fixture").finally(() => process.exit(1));
   `);
   await expect(callDeletion({ op: "delete", orderId: "fixture", generation: 1 }))
@@ -168,6 +169,18 @@ it.each(["process.exit(2)", 'console.log("partial"); process.exitCode = 1'])(
     await expect(result).rejects.toThrow(/^Private drill failed$/);
     await expect(result).rejects.not.toBeInstanceOf(FailedDelete);
   });
+
+it.each(["prepare", "begin", "delete", "cleanup"] as const)("discards complete %s output on exit 1", async op => {
+  writeFileSync("rapt-private/dist/drills/deletion.js", `
+    require("node:fs").readFileSync(0);
+    console.log(JSON.stringify({ requests: { logA: 1, postgres: 2 }, result: {} }));
+    console.error("Deletion drill failed: Unexpected error");
+    process.exitCode = 1;
+  `);
+  const result = callDeletion({ op, orderId: "fixture", generation: 1 });
+  await expect(result).rejects.toThrow(/^Private drill failed$/);
+  await expect(result).rejects.not.toBeInstanceOf(FailedDelete);
+});
 
 it("does not report other errors or deletion stderr as edge diagnostics", async () => {
   const diagnostic = "Edge drill failed: Unexpected error";

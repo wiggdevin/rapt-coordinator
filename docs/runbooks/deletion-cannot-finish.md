@@ -18,14 +18,14 @@ copy is outstanding. Otherwise the receipt stays `PROVISIONAL`.
 ## How you notice
 
 You see an error, a receipt that stays `PROVISIONAL`, or an order that stays
-`DELETING` with no receipt. Do not wait for an alert.
+`DELETING`. Do not wait for an alert.
 
 | Error | Cause |
 | --- | --- |
 | A store error from `initiateDeletion`, order `DELETING` with `durableDeleteRecorded: false` | `DELETE_ORDER` is not confirmed. It may or may not be in the ledger. |
 | `delete_order_not_durable` or `first_sweep_missing` | The ledger acknowledgement or first sweep is missing. |
 | `external_copies_not_closed` | The caller has not closed the inventory of external copies. |
-| `promotions_in_flight` or `PromotionReleaseError` | A promotion may still be writing, or its release was not confirmed. |
+| `promotions_in_flight` or `PromotionReleaseError` | A promotion may still be writing, or its release was not confirmed. Escalate `PromotionReleaseError` for a worker retry. Never release the promotion by hand. |
 | `horizon_not_passed` | Wait until `retryAtMs` in epoch milliseconds. |
 | `media_remains` | The sweep left objects, versions or multipart uploads. |
 | `horizon_moved`, `older_than_a_finding`, `ticket_already_used` or `clock_behind_receipt` | The store refused the sweep result. Check the latest horizon, findings, ticket and clock before retrying. |
@@ -175,8 +175,9 @@ and keep the full history for incident checks.
 - The order is `DELETED` and the receipt is `FINAL` with `finalizedAt`.
 - Every outside copy is `confirmed` or `not_applicable`, with proof on file.
   Keep that proof yourself.
-- `listPrefix`, `listVersions` and `listMultipartUploads` are empty for the
-  `orders/`, `staging/` and `tmp/` prefixes, and no temporary copy remains.
+- For each bucket, `listMedia` returns no entries under this order’s `orders/`,
+  `staging/` and `tmp/` prefixes. Check open multipart uploads first, then
+  objects or versions. Verify that no temporary copy remains.
 - Vendor cancellation and deletion have a known outcome for every generation
   ever queued, and every refusal is escalated.
 - Recurring orphan scans keep covering **all three** prefixes. One later check
