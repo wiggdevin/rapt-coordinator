@@ -4,7 +4,7 @@
  * stopping at the first, and needs no payload key.
  */
 import {
-  DecisionMutexSchema, LogAEntrySchema, RestrictingOpTypeSchema,
+  DecisionMutexSchema, LogAEntrySchema, RestrictingOpTypeSchema, WitnessHeadSchema,
   type DecisionMutex, type LogAEntry, type WitnessHead,
 } from "../contract/jan-v1-contract.js";
 import { mapReads } from "../ledger/parallel.js";
@@ -16,6 +16,9 @@ import { Collector } from "./report.js";
 
 /** A write is a decision, then the log, then the witness. This is long enough for one to finish. */
 export const SETTLE_MS = 5000;
+
+/** How far past what was counted a sequence number from a key or a decision object is still believed. */
+export const SEQ_SLACK = 1000;
 
 export interface LedgerStores {
   logA: ConditionalObjectStore;
@@ -30,17 +33,50 @@ export function notReplayed(stores: LedgerStores) {
 }
 
 /** Findings that are work left half done, not a ledger that reconstruct() would refuse. */
-export const NOT_DAMAGE: ReadonlySet<string> = new Set(["unwitnessed", "orphaned_decision"]);
+export const NOT_DAMAGE: ReadonlySet<string> = new Set(["unwitnessed", "orphaned_decision", "commit_pending"]);
+
+/**
+ * What a look saw that is only ever added: entries, decision objects and witness
+ * records. A later look has to see each one again. The key says what it was; the
+ * code and the sequence are what is reported when it is gone or different.
+ */
+export type Facts = Map<string, { code: string; seq?: number }>;
+
+export interface Seen {
+  facts?: Facts;
+  /** Operations a COMMIT was seen for, as a decision object or a log entry. */
+  commits?: Set<string>;
+}
+
+export function witnessFacts(witness: WitnessHead[] | null, facts: Facts = new Map()) {
+  for (const { seq, epoch, head_hash, updated_at } of witness ?? []) {
+    facts.set(JSON.stringify(["witness", seq, epoch, head_hash, updated_at]), { code: "witness_record_changed", seq });
+  }
+  return facts;
+}
+
+/** One finding for each kind of thing that was seen before and is not now, at the first place. */
+export function reportLost(before: Facts = new Map(), after: Facts = new Map(), out: Collector) {
+  const lost = new Map<string, number | undefined>();
+  for (const [key, { code, seq }] of before) {
+    if (after.has(key)) continue;
+    const first = lost.get(code);
+    lost.set(code, first === undefined ? seq : Math.min(first, seq ?? first));
+  }
+  for (const [code, seq] of lost) out.finding(code, seq);
+  return lost.size > 0;
+}
 
 /**
  * A write can land during a run, and two listings are not one snapshot. When the
  * second look differs from the first, checks once more. A second look that read
- * everything replaces the first, except that a read that failed and damage that
- * was seen still stand: only work in progress can go away. One that did not read
- * everything cannot take back what the first one found, and the lists of the first
- * are then out of date. If the records still move, the result is not to be relied on.
+ * everything replaces the first, except that a read that failed, damage that was
+ * seen and anything seen then and gone now still stand: only work in progress can
+ * go away. One that did not read everything cannot take back what the first one
+ * found, and the lists of the first are then out of date. A COMMIT that either
+ * look saw is kept. If the records still move, the result is not to be relied on.
  */
-export async function steady<T extends { changed: boolean }>(
+export async function steady<T extends { changed: boolean } & Seen>(
   stores: LedgerStores, out: Collector, check: (attempt: Collector) => Promise<T>,
 ): Promise<T> {
   const first = new Collector();
@@ -56,18 +92,21 @@ export async function steady<T extends { changed: boolean }>(
     } catch (error) {
       record(second, error);
     }
+    const commits = new Set([...result.commits ?? [], ...again?.commits ?? []]);
     if (again && !second.unknowns.length) {
       if (again.changed) second.unknown("changed_during_check");
+      const lost = reportLost(result.facts, again.facts, second);
       // A failed witness read is not turned into a pass by a later one that worked.
       if (first.unknowns.length || first.findings.some(({ code }) => !NOT_DAMAGE.has(code))) {
         second.add(first, (code) => !NOT_DAMAGE.has(code));
       }
       kept = second;
-      return again;
+      // With something gone, no list of the second look is the whole story.
+      return { ...again, commits, ...(lost && { complete: false, unwitnessedKnown: false }) };
     }
     second.unknown("changed_during_check");
     first.add(second);
-    return { ...result, complete: false, unwitnessedKnown: false };
+    return { ...result, commits, complete: false, unwitnessedKnown: false };
   } finally {
     // Also when the check stops early: what it found stands.
     out.merge(kept);
@@ -101,6 +140,12 @@ export interface Walk {
   unwitnessedKnown: boolean;
   /** True when a second look differed from the first. */
   changed: boolean;
+  /** False for a range, which looks for no orphaned decision. */
+  full: boolean;
+  /** The highest sequence number that is believed, and so printed. */
+  ceiling: number;
+  facts: Facts;
+  commits: Set<string>;
   /** Whether the witness holds this sequence. Null when that could not be read. */
   witnessed(seq: number): boolean | null;
 }
@@ -120,23 +165,33 @@ export function matchesWitness(entry: LogAEntry, head: WitnessHead) {
     entry.entry_hash === head.head_hash && entry.ts === head.updated_at;
 }
 
-/** Lists Log A. Returns the sequences in order and the number of keys that are not entries. */
-export async function listLog(logA: ConditionalObjectStore) {
-  const sequences: number[] = [];
+/**
+ * Lists Log A. Returns the sequences in order and the number of keys that are not
+ * entries. A number far past both the count of entries and the witness was chosen,
+ * not counted up to: its key is stray, and the number is not printed.
+ */
+export async function listLog(logA: ConditionalObjectStore, witnessed = 0) {
+  const numbers: number[] = [];
   let stray = 0;
   for (const key of await logA.list("log/seq-")) {
     const seq = Number(LOG_KEY.exec(key)?.[1]);
-    if (seq >= 1) sequences.push(seq);
+    if (seq >= 1) numbers.push(seq);
     else stray++;
   }
-  sequences.sort((a, b) => a - b);
-  return { sequences, stray, length: sequences.at(-1) ?? 0 };
+  const ceiling = Math.max(numbers.length, witnessed) + SEQ_SLACK;
+  const sequences = numbers.filter((seq) => seq <= ceiling).sort((a, b) => a - b);
+  stray += numbers.length - sequences.length;
+  return { sequences, stray, length: sequences.at(-1) ?? 0, ceiling };
 }
 
 export async function readWitness(witnessB: WitnessStore, out: Collector): Promise<WitnessHead[] | null> {
   try {
     if (!witnessB.getHistory) throw new Error("Witness store has no history");
-    return await witnessB.getHistory();
+    const history = await witnessB.getHistory();
+    // The stores built here check this. One a caller built might not.
+    if (history.every((head, i) => WitnessHeadSchema.safeParse(head).success && head.seq === i + 1)) return history;
+    out.finding("witness_invalid_record");
+    return null;
   } catch (error) {
     if (isEncodingError(error)) out.finding("witness_invalid_record");
     else record(out, error);
@@ -213,7 +268,7 @@ async function readDecisions(reads: Reads, logA: ConditionalObjectStore, out: Co
     else invalid++;
   });
   if (invalid) out.finding("decision_invalid", undefined, invalid);
-  return decisions;
+  return { decisions, invalid };
 }
 
 export function reportGaps(sequences: number[], low: number, high: number, out: Collector) {
@@ -239,8 +294,9 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
   // longer than the listing is a real loss. Then decisions, then the log, so a
   // decision seen here was written before the log was listed.
   const witness = await readWitness(witnessB, out);
-  const decisions = full ? await readDecisions(reads, logA, out) : new Map<string, Decision>();
-  const { sequences, stray, length } = await listLog(logA);
+  const { decisions, invalid } = full ? await readDecisions(reads, logA, out)
+    : { decisions: new Map<string, Decision>(), invalid: 0 };
+  const { sequences, stray, length, ceiling } = await listLog(logA, witness?.length ?? 0);
   if (stray) out.finding("log_stray_object", undefined, stray);
 
   const low = range.from ?? 1;
@@ -261,11 +317,13 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
       if (entry) entries.set(seq, entry);
     });
   };
-  await load(sequences.filter((seq) => seq >= first && seq <= high));
+  // Entry 1 is read for every range: it shows that this is a ledger's own beginning.
+  await load(sequences.filter((seq) => (seq >= first && seq <= high) || (seq === 1 && low <= high)));
   const checked = sequences.filter((seq) => seq >= low && seq <= high)
     .flatMap((seq) => entries.get(seq) ?? []);
 
-  for (const entry of checked) {
+  const start = low > 1 ? entries.get(1) : undefined;
+  for (const entry of start ? [start, ...checked] : checked) {
     const previous = entries.get(entry.seq - 1);
     if (entry.seq === 1 ? entry.prev_hash !== GENESIS_HASH : previous && entry.prev_hash !== previous.entry_hash) {
       out.finding("log_chain_break", entry.seq);
@@ -276,6 +334,8 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
   }
 
   let changed = false;
+  /** True when something listed earlier in this look was gone later. */
+  let lost = false;
   const unwitnessed: LogAEntry[] = [];
   // Undefined: not needed. Null: the witness could not be read a second time.
   let later: WitnessHead[] | null | undefined;
@@ -284,7 +344,8 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
     await sleep(SETTLE_MS);
     later = await readWitness(witnessB, out);
     if (later) {
-      changed = later.length !== witness.length;
+      lost = reportLost(witnessFacts(witness), witnessFacts(later), out);
+      changed = lost || later.length !== witness.length;
       for (const entry of checked) {
         if (entry.seq <= witness.length) continue;
         const head = later[entry.seq - 1];
@@ -357,8 +418,14 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
     if (candidates.length) {
       // Its entry may be about to be appended. Give the writer time and list again.
       await sleep(SETTLE_MS);
-      const again = await listLog(logA);
-      if (again.length > length) changed = true;
+      const again = await listLog(logA, witness?.length ?? 0);
+      const still = new Set(again.sequences);
+      const gone = sequences.find((seq) => !still.has(seq));
+      if (gone !== undefined) {
+        out.finding("log_entry_changed", gone);
+        lost = true;
+      }
+      if (lost || again.length > length) changed = true;
       for (const seq of again.sequences.filter((s) => s > length)) {
         const entry = await readEntry(reads, seq, out);
         if (entry && isDecision(entry)) candidates = candidates.filter((c) => c.record.op_id !== entry.op_id);
@@ -368,16 +435,18 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
     for (const candidate of reads.missed ? [] : candidates) {
       const { ref_seq: seq, op_id } = candidate.record;
       const proposal = seq ? entries.get(seq) : undefined;
-      if (seq && seq > end) out.finding("decision_beyond_log", seq);
+      // A number from an object is printed only when this ledger could have reached it.
+      const at = seq !== undefined && seq <= ceiling ? seq : undefined;
+      if (seq && seq > end) out.finding("decision_beyond_log", at);
       else if (proposal && (proposal.kind !== "PROPOSE" || proposal.op_id !== op_id)) {
-        out.finding("decision_bad_proposal", seq);
+        out.finding("decision_bad_proposal", at);
       // With an entry lost or unusable, this may be its decision. That entry is already reported.
-      } else if (intact) out.finding("orphaned_decision", seq);
+      } else if (intact) out.finding("orphaned_decision", at);
       else continue;
       // Reconcile refuses a COMMIT whose proposal the witness does not hold.
       const held = later === undefined ? witness : later;
       if (candidate.record.decision === "COMMIT" && proposal && held && seq! > held.length) {
-        out.finding("decision_unwitnessed_proposal", seq);
+        out.finding("decision_unwitnessed_proposal", at);
       }
       orphans.push(candidate);
     }
@@ -399,10 +468,23 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
   if (!witness || later === null) out.unchecked.add("entries against the witness");
   if (reads.missed) out.unchecked.add("objects that could not be read, and what depends on them");
   else if (full && !intact) out.unchecked.add("orphaned decisions and open proposals, with entries lost or unusable");
+  else if (invalid) out.unchecked.add("orphaned decisions and open proposals, with a decision object unusable");
 
-  const complete = !reads.missed && (!full || intact);
+  const facts = witnessFacts(later ?? null, witnessFacts(witness));
+  const commits = new Set<string>();
+  for (const { seq, entry_hash, kind, op_id } of entries.values()) {
+    facts.set(JSON.stringify(["entry", seq, entry_hash]), { code: "log_entry_changed", seq });
+    if (kind === "COMMIT") commits.add(op_id);
+  }
+  for (const { record: { op_id, decision, ref_seq }, hash } of decisions.values()) {
+    facts.set(JSON.stringify(["decision", op_id, hash]),
+      { code: "decision_changed", ...(ref_seq !== undefined && ref_seq <= ceiling && { seq: ref_seq }) });
+    if (decision === "COMMIT") commits.add(op_id);
+  }
+
+  const complete = !reads.missed && !invalid && !lost && (!full || intact);
   return {
-    entries, length, witness, decisions, orphans, unwitnessed,
+    entries, length, witness, decisions, orphans, unwitnessed, full, ceiling, facts, commits,
     complete,
     changed,
     unwitnessedKnown: complete && witness !== null && later !== null,
@@ -412,4 +494,10 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
       return later ? Boolean(later[seq - 1]) : null;
     },
   };
+}
+
+/** COMMITs this look shows as still on their way: a decision with no entry, or an entry not witnessed. */
+export function waitingCommits({ orphans, unwitnessed }: Pick<Walk, "orphans" | "unwitnessed">) {
+  return orphans.filter(({ record: { decision } }) => decision === "COMMIT").length +
+    unwitnessed.filter(({ kind }) => kind === "COMMIT").length;
 }

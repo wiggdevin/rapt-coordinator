@@ -190,7 +190,7 @@ describe("the live target", () => {
     w.set(SHELL, lease());
     const report = await call(w, "freeze explain", workflow(w, { RAPT_OPS_LEDGER_ANCHOR: "" }));
     expect(unknownCodes(report)).toContain("target_unverified");
-    expect(report.data.verdict).toBeNull();
+    expect(report.data.verdict).toBe("check_failed");
     expect(report.data.next).toBeUndefined();
     const head = await call(w, "ledger head", workflow(w, { RAPT_OPS_LEDGER_ANCHOR: undefined }));
     expect(unknownCodes(head)).toEqual(["target_unverified"]);

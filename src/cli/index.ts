@@ -1,7 +1,7 @@
 /**
  * The read-only operator CLI, as a library. `run` takes its target from the
  * environment and is the way to reach a store. `inspect` takes stores the caller
- * has built, such as the in-memory fakes.
+ * has built, such as the in-memory fakes, and is for tests.
  */
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,13 +10,14 @@ import { AesGcmPayloadCipher, type PayloadCipher } from "../ledger/cipher.js";
 import { entryKey } from "../ledger/protocol.js";
 import type { ConditionalObjectStore, WitnessStore } from "../ledger/wal.js";
 import type { StorageRuntime } from "../storage/index.js";
-import type { Limits, Spent } from "./budget.js";
+import { SPENT, type Limits, type Spent } from "./budget.js";
 import { isEncodingError, record } from "./classify.js";
-import { freezeExplain, leaseShow } from "./lease.js";
+import { freezeExplain, leaseShow, noVerdict } from "./lease.js";
 import { checkpoint, head, pending, proposals, verify, type Context, type Options } from "./ledger.js";
 import { readOnlyObjects, readOnlyWitness } from "./readonly.js";
 import { Collector, type Report } from "./report.js";
 import { environmentName, parseAnchor, readTarget, UsageError, type Anchor, type Env } from "./settings.js";
+import { SHAPES } from "./shapes.js";
 import { judgeEntry } from "./walk.js";
 
 export type { Options, Report, Env, StorageRuntime, Limits, Anchor };
@@ -24,6 +25,9 @@ export type { Issue, Rows, Status } from "./report.js";
 export { LIMITS } from "./budget.js";
 
 type OptionName = keyof Options;
+
+/** A command may return the step that draws its conclusion, run once nothing is left to read. */
+type Execute = (context: Context, options: Options, out: Collector) => Promise<void | (() => void)>;
 
 const COMMANDS = {
   "ledger head": { execute: head, options: ["expect"] },
@@ -33,7 +37,7 @@ const COMMANDS = {
   "ledger checkpoint": { execute: checkpoint, options: [] },
   "lease show": { execute: leaseShow, options: [] },
   "freeze explain": { execute: freezeExplain, options: ["expect", "replay"] },
-} satisfies Record<string, { execute: typeof head; options: OptionName[] }>;
+} satisfies Record<string, { execute: Execute; options: OptionName[] }>;
 
 export type CommandName = keyof typeof COMMANDS;
 
@@ -58,6 +62,8 @@ export interface Stores {
   refused?: () => number;
   /** Which part of the read budget ran out, if any. */
   exhausted?: () => Spent | null;
+  /** Cuts off anything still being read, so that nothing runs past the report. */
+  close?: () => void;
   /** A head recorded earlier that the log must still hold. Null: one is required and none is configured. */
   anchor?: Anchor | null;
 }
@@ -96,7 +102,7 @@ async function checkTarget(context: Context, anchor: Anchor | null, out: Collect
   if (entry?.entry_hash === anchor.hash) return true;
   out.finding("target_anchor_mismatch");
   out.say("The log does not hold the recorded head. It may be another ledger, or it may have been rewritten.");
-  out.say("Nothing else was read. Check the target settings, then witness-fork-or-gap.md.");
+  out.say("The command did not run. Check the target settings, then witness-fork-or-gap.md.");
   out.unchecked.add("everything else");
   return false;
 }
@@ -121,10 +127,25 @@ async function checkFence(context: Context, out: Collector) {
   out.say("See witness-fork-or-gap.md. This tool does not run the audit.");
 }
 
-export async function inspect(
-  name: CommandName, stores: Stores, options: Options = {}, environment: string | null = null,
+const ENVIRONMENTS: ReadonlySet<unknown> = new Set(["staging", "production", "local", null]);
+
+/** Options from a caller that does not type-check are held to the same forms as arguments. */
+function usable(options: Options) {
+  const whole = (value: unknown) => value === undefined || (Number.isSafeInteger(value) && (value as number) >= 1);
+  const { from, to, expect, replay } = options;
+  return whole(from) && whole(to) && (replay === undefined || typeof replay === "boolean") &&
+    (expect === undefined || (whole(expect.seq) && typeof expect.hash === "string" &&
+      parseAnchor(`${expect.seq}:${expect.hash}`) !== null));
+}
+
+async function examine(
+  name: CommandName, stores: Stores, options: Options, environment: string | null,
 ): Promise<Report> {
   const out = new Collector();
+  if (!Object.hasOwn(COMMANDS, name) || !ENVIRONMENTS.has(environment) || !usable(options)) {
+    out.say("Invalid command, environment or options");
+    return out.report(null, null, "usage");
+  }
   const live = environment === "staging" || environment === "production";
   if (live && options.replay) {
     out.say("--replay runs only against a local store: live replay is off");
@@ -141,10 +162,11 @@ export async function inspect(
     sleep: stores.sleep ?? ((ms) => delay(ms)),
     replayAvailable: !live,
   };
+  let conclude: (() => void) | void = undefined;
   try {
     if (stores.anchor === undefined || await checkTarget(context, stores.anchor, out)) {
       await checkFence(context, out);
-      await COMMANDS[name].execute(context, options, out);
+      conclude = await COMMANDS[name].execute(context, options, out);
     }
   } catch (error) {
     record(out, error);
@@ -153,8 +175,32 @@ export async function inspect(
   // A write was attempted. That is a bug: the run is not ok, even if the refusal was caught on the way.
   if (writes || stores.refused?.()) out.unknown("write_refused");
   const spent = stores.exhausted?.();
-  if (spent) out.unknown(`read_budget_${spent}`);
+  if (spent) out.unknown(`read_budget_${SPENT.includes(spent) ? spent : "limit"}`);
+  stores.close?.();
+  try {
+    conclude?.();
+  } catch (error) {
+    record(out, error);
+  }
+  if (name === "freeze explain" && out.data.verdict === undefined) noVerdict(out);
+  if (!SHAPES[name].safeParse(out.data).success) out.withhold();
   return out.report(name, environment);
+}
+
+/**
+ * Runs one command against stores the caller built: for tests. A production run
+ * takes its target from the environment, through `run`, which holds it to the
+ * workflow's settings.
+ */
+export async function inspect(
+  name: CommandName, stores: Stores, options: Options = {}, environment: string | null = null,
+): Promise<Report> {
+  if (environment === "production") {
+    const out = new Collector();
+    out.say("inspect() with stores built by the caller is for tests: production runs go through run()");
+    return out.report(null, null, "usage");
+  }
+  return examine(name, stores, options, environment);
 }
 
 function integer(value: string) {
@@ -168,8 +214,10 @@ function parse(argv: string[]) {
   try {
     parsed = parseArgs({
       args: argv, allowPositionals: true, strict: true,
+      // All of them are collected, so that one given twice is seen rather than quietly replaced.
       options: {
-        from: { type: "string" }, to: { type: "string" }, expect: { type: "string" }, replay: { type: "boolean" },
+        from: { type: "string", multiple: true }, to: { type: "string", multiple: true },
+        expect: { type: "string", multiple: true }, replay: { type: "boolean", multiple: true },
       },
     });
   } catch {
@@ -183,7 +231,13 @@ function parse(argv: string[]) {
   if (Object.keys(parsed.values).some((option) => !allowed.includes(option))) {
     throw new UsageError(`That option does not apply to ${command}`);
   }
-  const { from, to, expect, replay } = parsed.values;
+  if (Object.values(parsed.values).some((given) => (given as unknown[]).length > 1)) {
+    throw new UsageError("An option was given twice");
+  }
+  const [from] = parsed.values.from ?? [];
+  const [to] = parsed.values.to ?? [];
+  const [expect] = parsed.values.expect ?? [];
+  const [replay] = parsed.values.replay ?? [];
   const options: Options = {};
   if (from !== undefined) options.from = integer(from);
   if (to !== undefined) options.to = integer(to);
@@ -206,7 +260,7 @@ export async function run(argv: string[], env: Env, runtime?: StorageRuntime, li
     const { command, options } = parse(argv);
     // Fresh stores for every run: nothing read before is reused.
     const target = readTarget(env, { replay: options.replay === true }, runtime, limits);
-    return await inspect(command, { ...target, now: runtime?.now, sleep: runtime?.sleep }, options, environment);
+    return await examine(command, { ...target, now: runtime?.now }, options, environment);
   } catch (error) {
     const out = new Collector();
     if (error instanceof UsageError) {

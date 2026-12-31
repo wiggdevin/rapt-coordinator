@@ -222,7 +222,9 @@ describe("a write in progress", () => {
     });
     const report = await w.run("ledger checkpoint", {}, { logA });
     expect(writing).toBeDefined();
-    expect(report).toMatchObject({ status: "ok", data: { bundles: { total: 0 } } });
+    // Nothing is called lost. The bundle that appeared meanwhile is a change, so it is no pass either.
+    expect(report).toMatchObject({ status: "unknown", findings: { total: 0 }, data: { bundles: { total: 0 } } });
+    expect(unknownCodes(report)).toEqual(["changed_during_check"]);
   });
 });
 
@@ -284,7 +286,7 @@ describe("freeze explain keeps the lock facts", () => {
       },
     });
     const report = await w.run("freeze explain", { expect: expect_ }, { logA });
-    expect(report).toMatchObject({ exit_code: 1, data: { verdict: null, shell_lease: { state: "held" } } });
+    expect(report).toMatchObject({ exit_code: 1, data: { verdict: "check_failed", shell_lease: { state: "held" } } });
     expect(unknownCodes(report)).toContain("expect_unchecked");
   });
 
@@ -297,7 +299,7 @@ describe("freeze explain keeps the lock facts", () => {
       },
     });
     const report = await w.run("freeze explain", {}, { logA });
-    expect(report).toMatchObject({ exit_code: 1, data: { verdict: null, shell_lease: { state: "held" } } });
+    expect(report).toMatchObject({ exit_code: 1, data: { verdict: "check_failed", shell_lease: { state: "held" } } });
     w.fake.r2.delete(entryKey(3));
     reads = 0;
     const damaged = await w.run("freeze explain", {}, { logA });
@@ -308,7 +310,7 @@ describe("freeze explain keeps the lock facts", () => {
     const w = await healthy();
     w.set(SHELL, lease({}, { op_id: "publish\\9" }));
     const report = await w.run("freeze explain");
-    expect(report).toMatchObject({ exit_code: 1, data: { verdict: null, shell_lease: { state: "held" } } });
+    expect(report).toMatchObject({ exit_code: 1, data: { verdict: "check_failed", shell_lease: { state: "held" } } });
   });
 
   it("and says what to do before a write", async () => {
@@ -489,7 +491,7 @@ describe("lost or unread entries", () => {
     const logA = hooked(w, { get: unavailable(entryKey(2)) });
     const report = await w.run("freeze explain", {}, { logA });
     expect(report.data).toMatchObject({
-      verdict: null, ledger_epoch: null, operation: { decision_object: "COMMIT", commit_recorded: true, checked: false },
+      verdict: "check_failed", ledger_epoch: null, operation: { decision_object: "COMMIT", commit_recorded: true, checked: false },
     });
     expect(report.summary.join("\n")).toContain("Do not roll back or release the lease.");
   });
@@ -499,7 +501,7 @@ describe("lost or unread entries", () => {
     w.set(SHELL, lease());
     const logA = hooked(w, { get: unavailable(entryKey(2)) });
     const report = await w.run("freeze explain", {}, { logA });
-    expect(report.data).toMatchObject({ verdict: null, operation: null, ledger_epoch: null });
+    expect(report.data).toMatchObject({ verdict: "check_failed", operation: null, ledger_epoch: null });
   });
 });
 
@@ -513,13 +515,13 @@ describe("no verdict", () => {
   it("when the reconcile lock was not read", async () => {
     const w = await healthy();
     const report = await w.run("freeze explain", {}, { logA: hooked(w, { get: unavailable(RECONCILE) }) });
-    expect(report).toMatchObject({ exit_code: 2, data: { verdict: null, reconcile_lock: { state: "unread" } } });
+    expect(report).toMatchObject({ exit_code: 2, data: { verdict: "check_failed", reconcile_lock: { state: "unread" } } });
   });
 
   it("when --replay could not run", async () => {
     const w = await held();
     const report = await w.run("freeze explain", { replay: true }, { cipher: undefined });
-    expect(report.data).toMatchObject({ verdict: null, replay: null });
+    expect(report.data).toMatchObject({ verdict: "check_failed", replay: null });
   });
 
   it("and the write warning stays when --expect was not checked", async () => {
@@ -630,6 +632,6 @@ describe("a write that lands during --replay", () => {
     };
     const report = await w.run("ledger verify", { replay: true }, { witnessB: busy });
     expect(report).toMatchObject({ status: "ok", findings: { total: 0 } });
-    expect(report.summary).toContain("replay: passed on a second try");
+    expect(report.summary).toContain("replay: passed on a second try, over the whole ledger");
   });
 });

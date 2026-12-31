@@ -6,7 +6,7 @@ import { releasedGeneration } from "../ledger/lease.js";
 import type { ConditionalObjectStore } from "../ledger/wal.js";
 import { isEncodingError, record } from "./classify.js";
 import type { Collector } from "./report.js";
-import { timestamp } from "./safe.js";
+import { bounded, timestamp } from "./safe.js";
 
 export const RECONCILE_LOCK_KEY = "locks/wal-reconcile.json";
 
@@ -16,11 +16,12 @@ export type ShellLock =
   | { state: "held"; lease: ExternalShellLease; body: string }
   | { state: "malformed"; body: string };
 
+/** `body` is compared between two reads and never printed. */
 export type ReconcileLock =
-  | { state: "absent" | "unread" }
-  | { state: "released"; generation: number }
-  | { state: "held"; generation: number; expiresAt: string }
-  | { state: "malformed" };
+  | { state: "absent" | "unread"; body: null }
+  | { state: "released"; generation: number; body: string }
+  | { state: "held"; generation: number; expiresAt: string; body: string }
+  | { state: "malformed"; body: string };
 
 export interface Locks {
   shell: ShellLock;
@@ -62,16 +63,19 @@ export async function readShellLock(logA: ConditionalObjectStore, out: Collector
 
 async function readReconcileLock(logA: ConditionalObjectStore, out: Collector): Promise<ReconcileLock> {
   const stored = await readLock(logA, RECONCILE_LOCK_KEY, out);
-  if (stored === "unread") return { state: "unread" };
-  if (stored === "garbled") return { state: "malformed" };
-  if (!stored) return { state: "absent" };
+  if (stored === "unread") return { state: "unread", body: null };
+  if (stored === "garbled") return { state: "malformed", body: "" };
+  if (!stored) return { state: "absent", body: null };
+  const { body } = stored;
   try {
-    const generation = releasedGeneration(stored.body);
-    if (generation !== null) return { state: "released", generation };
-    const held = heldReconcileLock.parse(JSON.parse(stored.body));
-    return { state: "held", generation: held.generation, expiresAt: held.expires_at };
+    const released = releasedGeneration(body);
+    const held = released === null ? heldReconcileLock.parse(JSON.parse(body)) : null;
+    // acquireReconcileLock refuses a lock that has no next generation.
+    if ((released ?? held!.generation) === Number.MAX_SAFE_INTEGER) return { state: "malformed", body };
+    return held ? { state: "held", generation: held.generation, expiresAt: held.expires_at, body }
+      : { state: "released", generation: released!, body };
   } catch {
-    return { state: "malformed" };
+    return { state: "malformed", body };
   }
 }
 
@@ -80,18 +84,20 @@ export async function readLocks(logA: ConditionalObjectStore, out: Collector): P
 }
 
 function describeShell(lock: ShellLock, now: Date) {
-  if (lock.state === "released") return { state: lock.state, generation: lock.generation };
+  if (lock.state === "released") return { state: lock.state, generation: bounded(lock.generation) };
   if (lock.state !== "held") return { state: lock.state };
   const { lease_generation, acquired_at, expires_at, intent } = lock.lease;
+  const acquired = timestamp(acquired_at);
   return {
     state: lock.state,
-    generation: lease_generation,
-    acquired_at: timestamp(acquired_at),
-    age_seconds: Math.floor((now.getTime() - Date.parse(acquired_at)) / 1000),
+    generation: bounded(lease_generation),
+    acquired_at: acquired,
+    // Never worked out from a time that is not itself printed.
+    age_seconds: acquired === null ? null : Math.floor((now.getTime() - Date.parse(acquired)) / 1000),
     expires_at: timestamp(expires_at),
     action: intent.action,
     takeover: intent.op_id.startsWith("rb-op-"),
-    expected_epoch: intent.expected_epoch,
+    expected_epoch: bounded(intent.expected_epoch),
     started_at: timestamp(intent.started_at),
     previous_request_exists: Boolean(intent.prev_last_alias_request),
   };
@@ -102,7 +108,8 @@ export function reportLocks({ shell, reconcile }: Locks, now: Date, out: Collect
   if (shell.state === "held") {
     out.finding("shell_lease_held");
     const { intent, acquired_at, lease_generation } = shell.lease;
-    out.say(`shell lease: held since ${timestamp(acquired_at)} (${intent.action}, generation ${lease_generation}).`);
+    out.say(`shell lease: held since ${timestamp(acquired_at) ?? "a time that cannot be read"} ` +
+      `(${intent.action}, generation ${bounded(lease_generation) ?? "out of range"}).`);
     out.say("Its expiry is not enforced. Waiting does not free it.");
   } else {
     if (shell.state === "malformed") out.finding("shell_lease_malformed");
@@ -110,14 +117,16 @@ export function reportLocks({ shell, reconcile }: Locks, now: Date, out: Collect
   }
 
   if (reconcile.state !== "held") {
-    out.data.reconcile_lock = reconcile;
+    out.data.reconcile_lock = reconcile.state === "released"
+      ? { state: reconcile.state, generation: bounded(reconcile.generation) } : { state: reconcile.state };
     if (reconcile.state === "malformed") out.finding("reconcile_lock_malformed");
     out.say(`reconcile lock: ${reconcile.state}`);
     return;
   }
   const expired = Date.parse(reconcile.expiresAt) <= now.getTime();
   out.data.reconcile_lock = {
-    state: reconcile.state, generation: reconcile.generation, expires_at: timestamp(reconcile.expiresAt), expired,
+    state: reconcile.state, generation: bounded(reconcile.generation), expires_at: timestamp(reconcile.expiresAt),
+    expired,
   };
   if (!expired) out.finding("reconcile_lock_held");
   out.say(`reconcile lock: held, ${expired ? "expired, so the next reconcile takes it over" : "not expired"}`);

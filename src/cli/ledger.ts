@@ -6,10 +6,10 @@ import { TwoPhaseLedger } from "../ledger/wal.js";
 import { classify, record } from "./classify.js";
 import { Reads } from "./reads.js";
 import { Collector, rows } from "./report.js";
-import { timestamp } from "./safe.js";
+import { bounded, timestamp } from "./safe.js";
 import {
   bySequence, isDecision, judgeEntry, listLog, matchesWitness, notReplayed, readEntry, readWitness, reportGaps,
-  SETTLE_MS, steady, walkLedger, type LedgerStores, type Walk,
+  reportLost, SETTLE_MS, steady, waitingCommits, walkLedger, witnessFacts, type LedgerStores, type Walk,
 } from "./walk.js";
 
 export interface Context extends LedgerStores {
@@ -33,14 +33,17 @@ export interface Options {
  * Check 1 of "Before you reconcile": the log still holds a head recorded
  * earlier. True when it was shown to. Nothing supplied is printed back.
  */
-export async function checkExpect(ctx: Context, { seq, hash }: Expectation, witnessed: number | null, out: Collector) {
+export async function checkExpect(
+  ctx: Context, { seq, hash }: Expectation, witness: WitnessHead[] | null, out: Collector,
+) {
   const stored = await new Reads(ctx.logA, out).get(entryKey(seq));
   if (stored === undefined) out.unknown("expect_unchecked");
   else {
     // Judged quietly: a finding about the entry would name its sequence number.
     const entry = stored ? judgeEntry(stored, seq, new Collector()) : undefined;
-    if (entry?.entry_hash !== hash || (witnessed !== null && witnessed < seq)) out.finding("expect_failed");
-    else if (witnessed === null) out.unknown("expect_witness_unchecked");
+    // The witness has to hold that sequence, with the same digest.
+    if (entry?.entry_hash !== hash || (witness && witness[seq - 1]?.head_hash !== hash)) out.finding("expect_failed");
+    else if (!witness) out.unknown("expect_witness_unchecked");
     else {
       out.say("the recorded head still matches");
       return true;
@@ -53,32 +56,48 @@ export async function checkExpect(ctx: Context, { seq, hash }: Expectation, witn
 export const NOT_REPLAYED =
   "Payloads and baselines were not checked: a pass does not show the runtime can rebuild from this ledger.";
 
-export async function replay(ctx: Context, out: Collector) {
+/** What a replay saw of work still on its way, and whether that is not what the walk saw. */
+export interface Replayed {
+  pending: number;
+  differs: boolean;
+}
+
+export async function replay(ctx: Context, out: Collector, walk?: Walk): Promise<Replayed | null> {
   const reconstruct = () =>
     new TwoPhaseLedger(ctx.logA, ctx.witnessB, { cipher: ctx.cipher, now: ctx.now }).reconstruct();
   try {
     let again = false;
-    // A write that lands between the replay's own reads can fail it on a healthy
-    // ledger, so a failure counts only if a second try fails too.
-    const state = await reconstruct().catch(async () => {
+    // The replay reads the witness before it lists the log, so a baseline written
+    // in between points past the head it holds. Only that is tried again: a read
+    // that failed stays failed.
+    const state = await reconstruct().catch(async (error: unknown) => {
+      if (classify(error).code !== "checkpoint_invalid") throw error;
       again = true;
       await ctx.sleep(SETTLE_MS);
       return reconstruct();
     });
+    const pending = state.pendingLogACommits.size;
     out.data.replay = {
-      epoch: state.epoch,
-      witnessed_seq: state.witnessedSeq,
-      log_seq: state.logASeq,
+      epoch: bounded(state.epoch),
+      witnessed_seq: bounded(state.witnessedSeq),
+      log_seq: bounded(state.logASeq),
       editions: state.editions.size,
       withdrawn_editions: state.withdrawnEditions.size,
       withdrawn_copies: state.withdrawnCopies.size,
       deleted_orders: state.deletedOrders.size,
       consumed_approvals: state.consumedApprovals.size,
-      pending_commits: state.pendingLogACommits.size,
+      pending_commits: pending,
       orphaned_decisions: state.orphanedDecisions.size,
     };
     out.unchecked.delete(notReplayed(ctx));
-    out.say(again ? "replay: passed on a second try" : "replay: passed");
+    out.say(`replay: passed${again ? " on a second try" : ""}, over the whole ledger`);
+    const counted = walk ? waitingCommits(walk) : 0;
+    // The walk has its own finding for each COMMIT it saw waiting.
+    if (pending > counted) out.finding("commit_pending", undefined, pending - counted);
+    const differs = walk !== undefined && walk.full && walk.complete && walk.witness !== null &&
+      (state.logASeq !== walk.length || state.witnessedSeq !== walk.witness.length ||
+        state.orphanedDecisions.size !== walk.orphans.length || pending !== counted);
+    return { pending, differs };
   } catch (error) {
     out.data.replay = null;
     if (classify(error).code === "checkpoint_invalid") {
@@ -87,24 +106,28 @@ export async function replay(ctx: Context, out: Collector) {
         if ((await ctx.logA.list("checkpoint-segments/")).length) {
           out.unknown("replay_signed_checkpoint");
           out.say("replay: not possible here, the ledger has signed checkpoints and this tool takes no key for them");
-          return;
+          return null;
         }
       } catch (unlisted) {
         // Damage or a signed ledger: without the listing it cannot be told which.
         record(out, unlisted, "replay_");
         out.say("replay: failed");
-        return;
+        return null;
       }
     }
     record(out, error, "replay_");
     out.say("replay: failed");
+    return null;
   }
 }
 
 /** Both heads, read once, with a second witness read when the log is ahead. */
 async function compareHeads(ctx: Context, out: Collector) {
   const witness = await readWitness(ctx.witnessB, out);
-  const { sequences, stray, length } = await listLog(ctx.logA);
+  const { sequences, stray, length } = await listLog(ctx.logA, witness?.length ?? 0);
+  // Every entry listed and every record read now has to be there on a second look.
+  const facts = witnessFacts(witness);
+  for (const seq of sequences) facts.set(JSON.stringify(["listed", seq]), { code: "log_entry_changed", seq });
   if (stray) out.finding("log_stray_object", undefined, stray);
   reportGaps(sequences, 1, length, out);
   if (!length && !witness?.length) out.unknown("no_ledger");
@@ -139,9 +162,14 @@ async function compareHeads(ctx: Context, out: Collector) {
       await ctx.sleep(SETTLE_MS);
       const later = await readWitness(ctx.witnessB, out);
       if (later) {
-        changed = later.length !== witness.length;
-        behind = Math.max(0, length - later.length);
-        if (compared) agreement = behind ? "log_ahead" : "level";
+        const lost = reportLost(witnessFacts(witness), witnessFacts(later), out);
+        changed = lost || later.length !== witness.length;
+        witnessFacts(later, facts);
+        // Past the listing, the two heads were not looked at together: nothing is said about them.
+        if (later.length <= length) {
+          behind = length - later.length;
+          if (compared) agreement = behind ? "log_ahead" : "level";
+        }
         const current = later[length - 1];
         if (current && last && !matchesWitness(last, current)) out.finding("witness_mismatch", length);
         if (!later.length) out.finding("witness_empty", undefined, length);
@@ -154,25 +182,29 @@ async function compareHeads(ctx: Context, out: Collector) {
     }
   }
 
-  // Printed for the operator to keep, so only when the log was shown to hold it.
-  const saved = newest && at && matchesWitness(at, newest) ? `${newest.seq}:${at.entry_hash}` : null;
+  // Printed for the operator to keep, so only when the log was shown to hold it and nothing moved past it.
+  const saved = behind !== null && newest && at && matchesWitness(at, newest) ? `${newest.seq}:${at.entry_hash}` : null;
+  const epoch = (value: number) => bounded(value) ?? "out of range";
   out.data.witness = newest
-    ? { seq: newest.seq, epoch: newest.epoch, updated_at: timestamp(newest.updated_at) } : null;
+    ? { seq: newest.seq, epoch: bounded(newest.epoch), updated_at: timestamp(newest.updated_at) } : null;
   out.data.log = last
-    ? { seq: last.seq, epoch: last.epoch, kind: last.kind, op_type: last.op_type ?? null, ts: timestamp(last.ts) }
+    ? {
+      seq: last.seq, epoch: bounded(last.epoch), kind: last.kind, op_type: last.op_type ?? null, ts: timestamp(last.ts),
+    }
     : { seq: length };
   out.data.agreement = agreement;
   out.data.behind = behind;
   out.data.record = saved;
-  out.say(`witness: ${newest ? `seq ${newest.seq}, epoch ${newest.epoch}` : witness ? "empty" : "not read"}`);
-  out.say(`log: seq ${length}${last ? `, epoch ${last.epoch}` : ""} (${agreement})`);
+  out.say(`witness: ${newest ? `seq ${newest.seq}, epoch ${epoch(newest.epoch)}`
+    : witness ? "empty" : "not read"}`);
+  out.say(`log: seq ${length}${last ? `, epoch ${epoch(last.epoch)}` : ""} (${agreement})`);
   if (saved) out.say(`record ${saved}`);
-  return { witness, changed };
+  return { witness, changed, facts };
 }
 
 export async function head(ctx: Context, { expect }: Options, out: Collector) {
   const { witness } = await steady(ctx, out, (attempt) => compareHeads(ctx, attempt));
-  if (expect) await checkExpect(ctx, expect, witness ? witness.length : null, out);
+  if (expect) await checkExpect(ctx, expect, witness, out);
   out.unchecked.add("entries and witness records below the head, entry 1 aside (use ledger verify)");
 }
 
@@ -181,16 +213,17 @@ export async function verify(ctx: Context, options: Options, out: Collector) {
   const walk = await steady(ctx, out, (attempt) => walkLedger(ctx, attempt, { from, to }));
   const low = from ?? 1;
   const high = Math.min(to ?? walk.length, walk.length);
-  const checked = [...walk.entries.keys()].filter((seq) => seq >= low && seq <= high).length;
-  // An empty range would print back the arguments and nothing else.
-  const range = low <= high ? { from: low, to: high } : null;
+  const checked = [...walk.entries.keys()].filter((seq) => seq >= low && seq <= high);
+  // The range is what was checked, not what was asked for.
+  const range = checked.length
+    ? { from: checked.reduce((a, b) => Math.min(a, b)), to: checked.reduce((a, b) => Math.max(a, b)) } : null;
   out.data.range = range;
   out.data.length = walk.length;
   out.data.witnessed = walk.witness?.length ?? null;
-  out.data.checked = checked;
-  out.say(`checked ${checked} entries${range ? `, seq ${low} to ${high}` : ""}; log ${walk.length}, ` +
-    `witness ${walk.witness?.length ?? "not read"}`);
-  if (options.replay) await replay(ctx, out);
+  out.data.checked = checked.length;
+  out.say(`checked ${checked.length} entries${range ? `, seq ${range.from} to ${range.to}` : ""}; ` +
+    `log ${walk.length}, witness ${walk.witness?.length ?? "not read"}`);
+  if (options.replay) await replay(ctx, out, walk);
   else out.say(NOT_REPLAYED);
 }
 
@@ -210,7 +243,7 @@ export async function proposals(ctx: Context, _options: Options, out: Collector)
     .filter((entry) => entry.kind === "PROPOSE" && !decided.has(entry.op_id))
     .map((entry) => ({
       seq: entry.seq,
-      epoch: entry.epoch,
+      epoch: bounded(entry.epoch),
       op_type: entry.op_type ?? null,
       ts: timestamp(entry.ts),
       witnessed: walk.witnessed(entry.seq),
@@ -220,39 +253,59 @@ export async function proposals(ctx: Context, _options: Options, out: Collector)
   out.say(`open proposals: ${open.length}`);
 }
 
+/** A listing that can fail without stopping the command. Listed twice, it shows what moved under the walk. */
+async function listNames(ctx: Context, prefix: string, out: Collector) {
+  return ctx.logA.list(prefix).catch((error: unknown) => {
+    record(out, error);
+    return null;
+  });
+}
+
+function moved(before: string[] | null, after: string[] | null) {
+  return before !== null && after !== null && before.join("\n") !== after.join("\n");
+}
+
 export async function pending(ctx: Context, _options: Options, out: Collector) {
+  // PR 9 writes these before a decision. Their names carry operation IDs.
+  const before = await listNames(ctx, "pending/", out);
   const walk = await steady(ctx, out, (attempt) => walkLedger(ctx, attempt));
   const orphaned = !walk.complete ? null : walk.orphans
-    .map(({ record: { decision, ref_seq, decided_at } }) =>
-      ({ decision, ref_seq: ref_seq ?? null, decided_at: timestamp(decided_at) }))
+    .map(({ record: { decision, ref_seq, decided_at } }) => ({
+      decision,
+      ref_seq: ref_seq !== undefined && ref_seq <= walk.ceiling ? ref_seq : null,
+      decided_at: timestamp(decided_at),
+    }))
     .sort((a, b) => String(a.decided_at).localeCompare(String(b.decided_at)));
   // "None" must not be said when the witness was not read.
   const unwitnessed = !walk.unwitnessedKnown ? null : walk.unwitnessed
     .map(({ seq, kind, op_type, ts }) => ({ seq, kind, op_type: op_type ?? null, ts: timestamp(ts) }));
   out.data.orphaned_decisions = orphaned && rows(orphaned);
   out.data.unwitnessed = unwitnessed && rows(unwitnessed);
-  // PR 9 writes these before a decision. Their names carry operation IDs.
-  const markers = await ctx.logA.list("pending/");
+  const markers = await listNames(ctx, "pending/", out);
+  if (moved(before, markers)) out.unknown("changed_during_check");
   const decided = decidedOperations(walk);
-  out.data.markers = {
+  out.data.markers = markers && {
     total: markers.length,
-    with_sequenced_decision: !walk.complete ? null
-      : markers.filter((key) => decided.has(key.slice("pending/".length, -".json".length))).length,
+    with_sequenced_decision: !walk.complete ? null : markers.filter((key) =>
+      key.endsWith(".json") && decided.has(key.slice("pending/".length, -".json".length))).length,
   };
   out.say(`orphaned decisions: ${orphaned?.length ?? "not checked"}; ` +
-    `entries not witnessed: ${unwitnessed?.length ?? "not checked"}; markers: ${markers.length}`);
+    `entries not witnessed: ${unwitnessed?.length ?? "not checked"}; markers: ${markers?.length ?? "not listed"}`);
 }
 
 const BUNDLE_KEY = /^checkpoints\/(\d{16})-([0-9a-f]{64})\.json$/;
+const DISPUTED: ReadonlySet<string> = new Set([
+  "witness_mismatch", "log_chain_break", "log_epoch_regression", "decision_mismatch", "decision_bad_proposal",
+]);
 
 export async function checkpoint(ctx: Context, _options: Options, out: Collector) {
   // Listed before the walk: a bundle is saved only after its COMMIT is in the log,
   // so one written while the walk runs is not mistaken for one the log has lost.
-  const names = await ctx.logA.list("checkpoints/").catch((error: unknown) => {
-    record(out, error);
-    return null;
-  });
+  const names = await listNames(ctx, "checkpoints/", out);
   const walk = await steady(ctx, out, (attempt) => walkLedger(ctx, attempt));
+  if (moved(names, await listNames(ctx, "checkpoints/", out))) out.unknown("changed_during_check");
+  // What failed a comparison says nothing about a baseline.
+  const disputed = new Set(out.findings.filter(({ code }) => DISPUTED.has(code)).map(({ seq }) => seq));
   const entries = bySequence(walk.entries);
   const decisions = new Map(entries.filter(isDecision).map((entry) => [entry.op_id, entry]));
   const baselines = entries.filter((entry) => entry.kind === "PROPOSE" && entry.op_type === "BASELINE_CHECKPOINT");
@@ -261,7 +314,8 @@ export async function checkpoint(ctx: Context, _options: Options, out: Collector
     const commit = decisions.get(proposal.op_id);
     if (commit?.kind !== "COMMIT") return [];
     const witnessed = walk.witnessed(commit.seq);
-    if (witnessed === null) known = false;
+    if (witnessed === null || commit.ref_seq !== proposal.seq || disputed.has(commit.seq) ||
+        disputed.has(proposal.seq)) known = false;
     return witnessed ? [{
       proposal_seq: proposal.seq, commit_seq: commit.seq, committed_at: timestamp(commit.ts),
       entries_since: walk.length - commit.seq,
@@ -276,7 +330,7 @@ export async function checkpoint(ctx: Context, _options: Options, out: Collector
   for (const name of names ?? []) {
     const match = BUNDLE_KEY.exec(name);
     const seq = Number(match?.[1]);
-    if (!match || !Number.isSafeInteger(seq) || seq < 1) {
+    if (!match || !Number.isSafeInteger(seq) || seq < 1 || seq > walk.ceiling) {
       invalid++;
       continue;
     }
@@ -286,13 +340,13 @@ export async function checkpoint(ctx: Context, _options: Options, out: Collector
       inconsistent++;
       out.finding("checkpoint_bundle_beyond_log", seq);
     } else if (entry) {
-      // A proposal that was not loaded is already reported, and says nothing about the bundle.
       const proposal = walk.entries.get(entry.ref_seq ?? 0);
-      const baseline = !proposal || (proposal.op_id === entry.op_id && proposal.op_type === "BASELINE_CHECKPOINT");
-      if (entry.kind !== "COMMIT" || entry.entry_hash !== match[2] || !baseline) {
+      if (entry.kind !== "COMMIT" || entry.entry_hash !== match[2] ||
+          (proposal && (proposal.op_id !== entry.op_id || proposal.op_type !== "BASELINE_CHECKPOINT"))) {
         inconsistent++;
         out.finding("checkpoint_bundle_mismatch", seq);
-      }
+        // With its proposal unread, or a comparison of it failed, it was not shown to fit.
+      } else if (!proposal || disputed.has(seq)) uncompared++;
     } else uncompared++;
   }
   if (invalid) out.finding("checkpoint_bundle_invalid", undefined, invalid);

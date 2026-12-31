@@ -1,11 +1,15 @@
 /**
  * The output of the operator CLI. It is treated as public: it goes to the logs
  * of a public repository. It is built from fixed words, safe integers, booleans,
- * timestamps in one form and verified ledger digests. See safe.ts.
+ * timestamps in one form and verified ledger digests. See safe.ts and shapes.ts.
  */
+import { bounded } from "./safe.js";
 export type Status = "ok" | "finding" | "unknown" | "usage";
 
 export const EXIT_CODES = { ok: 0, finding: 1, unknown: 2, usage: 64 } as const;
+
+/** In every summary, whatever the status: an "ok" here is not permission to change anything. */
+export const NOT_CLEARANCE = "This run does not clear anyone to reconcile or to write.";
 
 /** Every list in the output stops here and carries its total. */
 export const ROW_LIMIT = 50;
@@ -40,8 +44,9 @@ export interface Report {
   summary: string[];
 }
 
+/** A number outside what is printed is left out. The code still says what was found. */
 function issue(code: string, seq?: number, count?: number): Issue {
-  return { code, ...(seq !== undefined && { seq }), ...(count !== undefined && { count }) };
+  return { code, ...(bounded(seq) !== null && { seq }), ...(bounded(count) !== null && { count }) };
 }
 
 function describe(label: string, issues: Issue[]) {
@@ -82,6 +87,14 @@ export class Collector {
     this.lines.push(...other.lines.filter((line) => !this.lines.includes(line)));
   }
 
+  /** A value outside the closed set got this far: nothing built from what was read is published. */
+  withhold() {
+    for (const key of Object.keys(this.data)) delete this.data[key];
+    this.lines.length = 0;
+    this.say("The report held a value outside what it may print, so what was read is withheld.");
+    this.unknown("report_withheld");
+  }
+
   /** Takes over what one attempt at a check collected. */
   merge(other: Collector) {
     this.findings.push(...other.findings);
@@ -106,6 +119,7 @@ export class Collector {
       unchecked: [...this.unchecked],
       summary: [
         `rapt-ops${command ? ` ${command}` : ""}${environment ? ` (${environment})` : ""}: ${status}`,
+        NOT_CLEARANCE,
         ...this.lines,
         ...describe("FINDING", this.findings),
         ...describe("UNKNOWN", this.unknowns),

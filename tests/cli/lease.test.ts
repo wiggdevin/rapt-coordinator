@@ -141,7 +141,6 @@ describe("a COMMIT blocks rollback and release", () => {
     };
   };
 
-  /** "null": no verdict was given. */
   const blocked = async (w: World, verdict: string, stores: Partial<Stores> = {}) => {
     const report = await w.run("freeze explain", {}, stores);
     expect(String(report.data.verdict)).toBe(verdict);
@@ -251,13 +250,14 @@ describe("a COMMIT blocks rollback and release", () => {
   it("when the lease cannot be read", async () => {
     const w = await open();
     await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
-    await blocked(w, "commit_pending_witness", { logA: failing(w, SHELL) });
+    const report = await blocked(w, "check_failed", { logA: failing(w, SHELL) });
+    expect(report.summary.join("\n")).toContain("A COMMIT may be waiting");
   });
 
   it("when the walk could not say which entry it belongs to", async () => {
     const w = await open();
     await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
-    const report = await blocked(w, "null", { logA: failing(w, entryKey(2)) });
+    const report = await blocked(w, "check_failed", { logA: failing(w, entryKey(2)) });
     expect(report.data.waiting).toBeUndefined();
     expect(report.summary.join("\n")).toContain("A COMMIT may be waiting");
   });
@@ -337,10 +337,10 @@ describe("damage and change", () => {
     const w = await held();
     w.outage(true);
     const report = await w.run("freeze explain");
-    expect(report.data).toMatchObject({ verdict: null, shell_lease: { state: "held" } });
+    expect(report.data).toMatchObject({ verdict: "check_failed", shell_lease: { state: "held" } });
     expect(report.exit_code).toBe(1);
     w.fake.r2.delete(SHELL);
     const free = await w.run("freeze explain");
-    expect(free).toMatchObject({ exit_code: 2, data: { verdict: null } });
+    expect(free).toMatchObject({ exit_code: 2, data: { verdict: "check_failed" } });
   });
 });

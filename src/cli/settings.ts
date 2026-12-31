@@ -7,6 +7,7 @@ import {
   createStoresFromEnv, readStorageConfig, requiredStorageVariables, type StorageEnvironment,
 } from "../config/index.js";
 import { R2ObjectStore, B2WitnessStore, type S3Options, type StorageRuntime } from "../storage/index.js";
+import { validatePath } from "../storage/s3.js";
 import { AesGcmPayloadCipher, type PayloadCipher } from "../ledger/cipher.js";
 import type { ConditionalObjectStore, WitnessStore } from "../ledger/wal.js";
 import { budgeted, LIMITS, type Limits, type Spent } from "./budget.js";
@@ -31,6 +32,9 @@ export interface Target {
   cipher: PayloadCipher;
   refused: () => number;
   exhausted: () => Spent | null;
+  /** A wait that counts against the run's deadline. */
+  sleep: (ms: number) => Promise<void>;
+  close: () => void;
   /** Null: a live target with no anchor, so nothing shows it is the intended ledger. Absent: a local one. */
   anchor?: Anchor | null;
 }
@@ -51,8 +55,11 @@ const LIVE_SETTINGS = [
   ...TARGETS, ...CREDENTIALS, ...CREDENTIALS.map((name) => `RAPT_OPS_${name}`), ...PAYLOAD_KEYS,
   "RAPT_STORE_PREFIX", "RAPT_OPS_PREFIX_IS_ROOT", "RAPT_OPS_LEDGER_ANCHOR", ...CHECKPOINT, SIGNING_KEY,
 ];
-// Literal addresses only: a host name can be pointed anywhere.
-const LOOPBACK = new Set(["127.0.0.1", "[::1]"]);
+// Literal addresses only, in one spelling: a host name can be pointed anywhere, and other spellings of a
+// number are rewritten before the request is sent.
+const LOOPBACK = /^https?:\/\/(127\.0\.0\.1|\[::1\])(:\d{1,5})?\/?$/;
+// An S3 bucket name, so that nothing in it can reach outside the bucket's own path.
+const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
 const KNOWN = new Set<string>([...requiredStorageVariables, "RAPT_STORE_PREFIX", ...PAYLOAD_KEYS, ...CHECKPOINT]);
 
 export function environmentName(env: Env): EnvironmentName | null {
@@ -60,8 +67,9 @@ export function environmentName(env: Env): EnvironmentName | null {
   return name === "staging" || name === "production" || name === "local" ? name : null;
 }
 
+/** At most 12 digits: a longer sequence has no key in Log A. */
 export function parseAnchor(value: string): Anchor | null {
-  const match = /^([1-9]\d{0,14}):([a-f0-9]{64})$/.exec(value);
+  const match = /^([1-9]\d{0,11}):([a-f0-9]{64})$/.exec(value);
   return match ? { seq: Number(match[1]), hash: match[2]! } : null;
 }
 
@@ -107,9 +115,53 @@ function localCipher(env: Env): PayloadCipher {
   }
 }
 
+/** A required setting with no space or line break in it, as the runtime requires of its own. */
+function unspaced(env: Env, name: string): string {
+  const value = required(env, name);
+  if (/\s/.test(value)) throw new UsageError(`Invalid ${name}`);
+  return value;
+}
+
+function localBucket(env: Env, name: string): string {
+  const value = unspaced(env, name);
+  if (!BUCKET.test(value)) throw new UsageError(`Invalid ${name}`);
+  if (value.split(/[.-]/).some((part) => /prod|prd|live|staging|stg/.test(part))) {
+    throw new UsageError(`${name} names a live environment`);
+  }
+  return value;
+}
+
+/** The runtime's rule for a store prefix. */
+function localPrefix(env: Env): string {
+  const prefix = env.RAPT_OPS_LOCAL_PREFIX ?? "";
+  try {
+    if (/^\/|\/\/|\s/.test(prefix)) throw new Error();
+    validatePath(prefix);
+  } catch {
+    throw new UsageError("Invalid RAPT_OPS_LOCAL_PREFIX");
+  }
+  return prefix;
+}
+
+/**
+ * Node writes these to stderr itself, past anything this tool prints: request
+ * details with NODE_DEBUG, and unchecked certificates with the TLS setting.
+ */
+function refuseUnsafeNode(env: Env) {
+  for (const name of ["NODE_DEBUG", "NODE_DEBUG_NATIVE"]) {
+    if (env[name]?.trim() || process.env[name]?.trim()) {
+      throw new UsageError(`Unset ${name}: debug output is not redacted`);
+    }
+  }
+  if (env.NODE_TLS_REJECT_UNAUTHORIZED === "0" || process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
+    throw new UsageError("Unset NODE_TLS_REJECT_UNAUTHORIZED: certificates are checked");
+  }
+}
+
 function localTarget(env: Env, replay: boolean, runtime: StorageRuntime, limits: Limits): Target {
   for (const name of LIVE_SETTINGS) {
-    if (env[name]?.trim()) throw new UsageError(`Unset ${name}: local mode takes no live setting`);
+    // Present is enough, empty or not: nothing of a live target belongs here.
+    if (env[name] !== undefined) throw new UsageError(`Unset ${name}: local mode takes no live setting`);
   }
   // Node can send fetch through a proxy, which would take loopback requests off this machine.
   // Node takes _ for - in an option name.
@@ -118,31 +170,30 @@ function localTarget(env: Env, replay: boolean, runtime: StorageRuntime, limits:
       nodeOptions.includes("--use-env-proxy")) {
     throw new UsageError("Unset NODE_USE_ENV_PROXY and --use-env-proxy: local mode sends nothing through a proxy");
   }
-  let url: URL;
+  const address = required(env, "RAPT_OPS_LOCAL_ENDPOINT");
+  let url: URL | undefined;
   try {
-    url = new URL(required(env, "RAPT_OPS_LOCAL_ENDPOINT"));
-  } catch (error) {
-    if (error instanceof UsageError) throw error;
-    throw new UsageError("Invalid RAPT_OPS_LOCAL_ENDPOINT");
+    if (LOOPBACK.test(address)) url = new URL(address);
+  } catch {
+    // A port past 65535.
   }
-  if (!["http:", "https:"].includes(url.protocol) || !LOOPBACK.has(url.hostname) || url.pathname !== "/" ||
-      url.username || url.password || url.search || url.hash) {
-    throw new UsageError("RAPT_OPS_LOCAL_ENDPOINT must be a literal loopback address");
+  if (!url) throw new UsageError("RAPT_OPS_LOCAL_ENDPOINT must be a literal loopback address");
+  // The client signs for https, where 443 is left out of the host, so plain HTTP would reach port 80.
+  if (url.protocol === "http:" && url.port === "443") {
+    throw new UsageError("RAPT_OPS_LOCAL_ENDPOINT cannot use port 443 over plain HTTP");
   }
-  const shared = {
-    endpoint: `https://${url.host}`,
-    region: env.RAPT_OPS_LOCAL_REGION || "us-east-1",
-    prefix: env.RAPT_OPS_LOCAL_PREFIX ?? "",
-  };
+  const region = env.RAPT_OPS_LOCAL_REGION || "us-east-1";
+  if (/\s/.test(region)) throw new UsageError("Invalid RAPT_OPS_LOCAL_REGION");
+  const shared = { endpoint: `https://${url.host}`, region, prefix: localPrefix(env) };
   const log: S3Options = {
-    ...shared, bucket: required(env, "RAPT_OPS_LOCAL_LOG_BUCKET"),
-    accessKeyId: required(env, "RAPT_OPS_LOCAL_LOG_ACCESS_KEY_ID"),
-    secretAccessKey: required(env, "RAPT_OPS_LOCAL_LOG_SECRET_ACCESS_KEY"),
+    ...shared, bucket: localBucket(env, "RAPT_OPS_LOCAL_LOG_BUCKET"),
+    accessKeyId: unspaced(env, "RAPT_OPS_LOCAL_LOG_ACCESS_KEY_ID"),
+    secretAccessKey: unspaced(env, "RAPT_OPS_LOCAL_LOG_SECRET_ACCESS_KEY"),
   };
   const witness: S3Options = {
-    ...shared, bucket: required(env, "RAPT_OPS_LOCAL_WITNESS_BUCKET"),
-    accessKeyId: required(env, "RAPT_OPS_LOCAL_WITNESS_ACCESS_KEY_ID"),
-    secretAccessKey: required(env, "RAPT_OPS_LOCAL_WITNESS_SECRET_ACCESS_KEY"),
+    ...shared, bucket: localBucket(env, "RAPT_OPS_LOCAL_WITNESS_BUCKET"),
+    accessKeyId: unspaced(env, "RAPT_OPS_LOCAL_WITNESS_ACCESS_KEY_ID"),
+    secretAccessKey: unspaced(env, "RAPT_OPS_LOCAL_WITNESS_SECRET_ACCESS_KEY"),
   };
   const cipher = replay ? localCipher(env) : new AesGcmPayloadCipher(randomBytes(32), "staging");
   const guard = guardTransport(runtime, url.protocol === "http:");
@@ -154,8 +205,11 @@ function localTarget(env: Env, replay: boolean, runtime: StorageRuntime, limits:
       cipher,
       refused: guard.refused,
       exhausted: budget.spent,
+      sleep: budget.sleep,
+      close: budget.close,
     };
   } catch {
+    budget.close();
     throw new UsageError("Invalid local store settings");
   }
 }
@@ -193,8 +247,10 @@ function liveTarget(env: Env, environment: "staging" | "production", runtime: St
   const budget = budgeted(guard.runtime, limits);
   try {
     const { logA, witnessB, cipher } = createStoresFromEnv(mapped, budget.runtime);
-    return { logA, witnessB, cipher, refused: guard.refused, exhausted: budget.spent, anchor };
+    const { spent: exhausted, sleep, close } = budget;
+    return { logA, witnessB, cipher, refused: guard.refused, exhausted, sleep, close, anchor };
   } catch (error) {
+    budget.close();
     throw settingsError(error, (name) => (CREDENTIALS as readonly string[]).includes(name) ? `RAPT_OPS_${name}` : name);
   }
 }
@@ -204,6 +260,7 @@ export function readTarget(
 ): Target {
   const environment = environmentName(env);
   if (!environment) throw new UsageError("RAPT_ENVIRONMENT must be staging, production or local");
+  refuseUnsafeNode(env);
   if (environment === "local") return localTarget(env, options.replay, runtime, limits);
   if (options.replay) throw new UsageError("--replay runs only against a local store: live replay is off");
   return liveTarget(env, environment, runtime, limits);

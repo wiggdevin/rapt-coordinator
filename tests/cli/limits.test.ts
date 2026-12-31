@@ -180,7 +180,7 @@ describe("a second look that fails", () => {
     await w.ledger.writeAtomicDecision({ op_id: "publish-2", decision: "COMMIT", ref_seq: 4 });
     // An orphaned decision makes the first pass list the log twice.
     const report = await w.run("freeze explain", {}, failingSecond(w, 2, 3));
-    expect(report.data.verdict).toBe("unclear");
+    expect(report.data.verdict).toBe("check_failed");
     expect(report.summary.join("\n")).toMatch(/Do not roll back or release/);
   });
 
@@ -255,10 +255,10 @@ describe("a second look that fails", () => {
       },
     };
     const report = await w.run("freeze explain", {}, { witnessB: behindThenGone });
-    expect(report.data.verdict).toBeNull();
+    expect(report.data.verdict).toBe("check_failed");
     const said = report.summary.join("\n");
     expect(said).toContain("A COMMIT may be waiting");
-    expect(said).toContain("no verdict: not everything could be read. Do not roll back or release on this result.");
+    expect(said).toContain("verdict check_failed: Part of this check did not happen");
   });
 
   it("is said when freeze explain cannot walk at all", async () => {
@@ -274,7 +274,7 @@ describe("a second look that fails", () => {
       deleteIfMatch: (key, etag) => logA.deleteIfMatch(key, etag),
     };
     const report = await w.run("freeze explain", {}, { logA: unlisted });
-    expect(report.data.verdict).toBeNull();
+    expect(report.data.verdict).toBe("check_failed");
     expect(report.unchecked).toContain("the ledger: the walk stopped early");
   });
 });
