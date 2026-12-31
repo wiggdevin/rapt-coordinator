@@ -73,7 +73,9 @@ async function concurrentWithdraw() {
     const blocker = open(race, undefined, {
       primaryHook: {
         async markPendingDurable() {
+          assert.equal(await blocker.logA.get(entryKey(entry.seq + 1)), null);
           assert.equal((await query("UPDATE " + table + " SET status='pending' WHERE status='open'")).rowCount, 1);
+          await checkRestricted();
         },
         async finalizeRestriction(_type, _payload, seq) {
           assert.equal(seq, entry.seq + 1);
@@ -181,7 +183,7 @@ async function restore() {
         // A new session must resolve from the persisted rows alone.
         if (load === rebuild) await connected(name, verifyCards);
       } finally {
-        await admin("DROP DATABASE " + name);
+        await admin("DROP DATABASE " + name + " WITH (FORCE)");
       }
       assert.equal(await oid(), undefined);
     }
