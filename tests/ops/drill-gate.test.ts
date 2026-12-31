@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -173,6 +173,31 @@ it.each([
   expect(result.accepted).toEqual([]);
   expect(retain).not.toHaveBeenCalled();
   expect(JSON.stringify([result, retain.mock.calls])).not.toContain("private message");
+});
+
+it("reports a blocking issue and excludes a proof when retention throws", async () => {
+  const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+  const { proof } = fixtures();
+  const result = providerEvidence(cwd, { ...evidenceEnv, PROVIDER_DIGEST: digest }, (name: string) => {
+    if (name === proof.drill + "-provider") throw new Error("private message");
+  });
+  expect(result.issues).toEqual([{ drill: proof.drill, reason: "could not retain proof" }]);
+  expect(result.accepted).toEqual(Object.keys(providers).sort().filter(drill => drill !== proof.drill));
+});
+
+it("refuses to follow a symlink to a directory of valid provider proofs", async () => {
+  const { providerEvidence } = await import(/* @vite-ignore */ resolve("docs/ops/provider-evidence.mjs"));
+  const { dir } = fixtures();
+  const target = join(cwd, "actual-proofs");
+  renameSync(dir, target);
+  symlinkSync(target, dir, "dir");
+  const retain = vi.fn();
+  const result = providerEvidence(cwd, { ...evidenceEnv, PROVIDER_DIGEST: digest }, retain);
+  for (const drill of Object.keys(providers)) {
+    expect(result.issues).toContainEqual({ drill, reason: "missing proof" });
+  }
+  expect(result.accepted).toEqual([]);
+  expect(retain).not.toHaveBeenCalled();
 });
 
 it("allows the exact six-hour and one-minute timestamp boundaries in a partial set", async () => {

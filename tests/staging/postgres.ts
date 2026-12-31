@@ -61,10 +61,15 @@ async function concurrentWithdraw() {
     await query("CREATE TEMP TABLE editions (id text PRIMARY KEY, bundle text, status text NOT NULL)");
     const publisher = open(race).ledger;
     const grant = pointer("race");
-    await query("INSERT INTO " + table + " VALUES ('race', null, 'open')");
+    await query("INSERT INTO " + table + " VALUES ('race', 'prior', 'open')");
     const { entry } = await publisher.proposeGrant(grant);
-    const activate = () => query("UPDATE " + table + " SET bundle=$1 WHERE id='race' AND status='open'",
-      [grant.payload.bundle_sha256]);
+    const playback = () => query("SELECT bundle FROM " + table + " WHERE id='race' AND status='open'");
+    assert.deepEqual((await playback()).rows, [{ bundle: "prior" }]);
+    const checkRestricted = async () => {
+      const attempt = await query("UPDATE " + table + " SET bundle='uncommitted' WHERE id='race' AND status='open'");
+      assert.equal(attempt.rowCount, 0);
+      assert.deepEqual((await playback()).rows, []);
+    };
     const blocker = open(race, undefined, {
       primaryHook: {
         async markPendingDurable() {
@@ -72,9 +77,14 @@ async function concurrentWithdraw() {
         },
         async finalizeRestriction(_type, _payload, seq) {
           assert.equal(seq, entry.seq + 1);
+          await checkRestricted();
           const commit = await publisher.commitGrant({ epoch: 1, op_id: grant.op_id, ref_seq: entry.seq });
           assert(commit.witnessed && commit.entry.seq === seq + 1);
-          assert.equal((await activate()).rowCount, 0);
+          // A sequenced pointer must activate without reopening playback.
+          const activated = await query("UPDATE " + table + " SET bundle=$1 WHERE id='race' RETURNING status",
+            [grant.payload.bundle_sha256]);
+          assert.deepEqual(activated.rows, [{ status: "pending" }]);
+          assert.deepEqual((await playback()).rows, []);
           assert.equal((await query("UPDATE " + table + " SET status='withdrawn' WHERE status='pending'")).rowCount, 1);
         },
       },
@@ -85,8 +95,8 @@ async function concurrentWithdraw() {
     assert(state.withdrawnEditions.has("race") && !state.editions.has("race"));
     assert.equal((await cold.ledger.getDecision(grant.op_id))?.record.decision, "COMMIT");
     assert.equal((await cold.witnessB.getHead())?.seq, 3);
-    assert.equal((await activate()).rowCount, 0);
-    assert.deepEqual((await query("SELECT * FROM " + table)).rows, [{ id: "race", bundle: null, status: "withdrawn" }]);
+    await checkRestricted();
+    assert.deepEqual((await query("SELECT * FROM " + table)).rows, [{ id: "race", bundle: grant.payload.bundle_sha256, status: "withdrawn" }]);
     return { withdrawal_wins: true, primary_restricted: true };
   });
 }

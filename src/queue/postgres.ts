@@ -224,12 +224,31 @@ export class PostgresPrintQueue implements QueuePort {
     return this.boss.redrive(DEAD, { sourceName: WORK, data: task, limit: 1 });
   }
 
-  private async checkBlock(vendor: Vendor) {
-    const { rows } = await this.boss.getDb().executeSql(`SELECT
+  private async checkBlock(vendor: Vendor, tx?: Db) {
+    const { rows } = await (tx ?? this.boss.getDb()).executeSql(`SELECT
       extract(epoch FROM greatest(blocked_until, clock_timestamp()) - clock_timestamp()) * 1000 AS blocked
-      FROM ${this.schema}.vendor_rate WHERE vendor=$1`, [vendor]);
+      FROM ${this.schema}.vendor_rate WHERE vendor=$1 ${tx ? "FOR SHARE" : ""}`, [vendor]);
     const blocked = Number(rows[0]?.blocked ?? 0);
     if (blocked > 0) throw new Cooldown(blocked);
+  }
+
+  // A 429 can commit during the final submission check. Serialize only fetch
+  // initiation with block(), never the network round trip.
+  private async dispatch<T>(vendor: Vendor, start: () => Promise<T>): Promise<T> {
+    let response: Promise<T> | undefined;
+    try {
+      await this.transaction(async db => {
+        await this.checkBlock(vendor, db);
+        response = start();
+        // A fast rejection can precede COMMIT. Return the original promise below.
+        void response.catch(() => {});
+      });
+    } catch (error) {
+      if (!response) throw error;
+      // The request started. Preserve its outcome even if releasing the lock failed.
+      this.report("internal");
+    }
+    return response!;
   }
 
   // Only reserve at the HTTP boundary. Recheck a shared cooldown after sleeping
@@ -310,7 +329,7 @@ export class PostgresPrintQueue implements QueuePort {
 
   private async process(job: JobWithMetadata<PrintTask>, handle: PrintHandler): Promise<JobResult> {
     const { id } = job;
-    let admitted = false;
+    let admitted = false, priorAdmission = false;
     try {
       // Also cover new arrivals and claims racing the bulk hold in block().
       await this.checkBlock(job.data.vendor);
@@ -318,7 +337,16 @@ export class PostgresPrintQueue implements QueuePort {
         replay: job.retryCount > 0 || !!job.sourceRootId || progress(job).replay, redriven: !!job.sourceRootId,
         beforeRequest: async () => {
           await this.throttle(job, !admitted);
+          priorAdmission = admitted;
           admitted = true;
+        },
+        dispatch: start => {
+          // A first create blocked before fetch remains cancellable.
+          admitted = priorAdmission;
+          return this.dispatch(job.data.vendor, () => {
+            admitted = true;
+            return start();
+          });
         },
         reportWarning: () => this.report("vendor_attention"),
       });

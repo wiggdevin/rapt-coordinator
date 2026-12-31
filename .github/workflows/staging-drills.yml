@@ -6,7 +6,7 @@ on:
         type: choice
         description: Staging suite to run
         required: true
-        options: [live, chaos, load, providers, all]
+        options: [live, chaos, load, all]
 
 permissions:
   contents: read
@@ -52,29 +52,29 @@ jobs:
         id: guard
         env: &storage
           RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}
-          R2_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.R2_ACCESS_KEY_ID || '' }}
-          R2_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.R2_SECRET_ACCESS_KEY || '' }}
-          WITNESS_B_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.WITNESS_B_ACCESS_KEY_ID || '' }}
-          WITNESS_B_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.WITNESS_B_SECRET_ACCESS_KEY || '' }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
-          R2_BUCKET_WAL: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.R2_BUCKET_WAL || '' }}
-          WITNESS_B_ENDPOINT: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.WITNESS_B_ENDPOINT || '' }}
-          WITNESS_B_BUCKET: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.WITNESS_B_BUCKET || '' }}
-          WITNESS_B_REGION: ${{ (inputs.suite == 'live' || inputs.suite == 'all' || inputs.suite == 'providers') && secrets.WITNESS_B_REGION || '' }}
+          R2_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_ACCESS_KEY_ID || '' }}
+          R2_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_SECRET_ACCESS_KEY || '' }}
+          WITNESS_B_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_ACCESS_KEY_ID || '' }}
+          WITNESS_B_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_SECRET_ACCESS_KEY || '' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
+          R2_BUCKET_WAL: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_BUCKET_WAL || '' }}
+          WITNESS_B_ENDPOINT: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_ENDPOINT || '' }}
+          WITNESS_B_BUCKET: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_BUCKET || '' }}
+          WITNESS_B_REGION: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_REGION || '' }}
         run: |
-          if [[ "$SUITE" == live || "$SUITE" == all || "$SUITE" == providers ]]; then
+          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
             source docs/ops/live-settings.sh create
             mask_live_settings
           fi
           node docs/ops/staging-guard.mjs preflight
 
       - name: Compile provider drills
-        if: inputs.suite == 'providers' || inputs.suite == 'all'
+        if: inputs.suite == 'all'
         run: node_modules/.bin/tsc -p tests/staging
 
       - name: Provider drills
         id: providers
-        if: inputs.suite == 'providers' || inputs.suite == 'all'
+        if: inputs.suite == 'all'
         timeout-minutes: 10
         env: *storage
         run: |
@@ -116,22 +116,20 @@ jobs:
 
       - name: Require coverage, evidence and load budgets
         id: gate
-        if: "!cancelled() && steps.guard.outcome == 'success' && inputs.suite != 'providers'"
+        if: "!cancelled() && steps.guard.outcome == 'success'"
         env:
           PROVIDERS_OUTCOME: ${{ steps.providers.outcome }}
           PROVIDER_DIGEST: ${{ steps.providers.outputs.digest }}
           LIVE_OUTCOME: ${{ steps.live.outcome }}
           CHAOS_OUTCOME: ${{ steps.chaos.outcome }}
           LOAD_OUTCOME: ${{ steps.load.outcome }}
-        run: |
-          if [[ "$SUITE" == all ]]; then test -f docs/ops/provider-evidence.mjs; fi
-          node docs/ops/drill-gate.mjs
+        run: node docs/ops/drill-gate.mjs
       - name: Check artifacts for sensitive values
         id: scan
         if: "!cancelled() && steps.guard.outcome == 'success'"
         env: *storage
         run: |
-          if [[ "$SUITE" == live || "$SUITE" == all || "$SUITE" == providers ]]; then
+          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
             source docs/ops/live-settings.sh remove
           fi
           node docs/ops/staging-guard.mjs scan
