@@ -34,7 +34,7 @@ For a silent B, the first Log A request starts after at most one second of witne
 
 ## Cost and checkpoints
 
-R2 lists object ETags. Reuse bytes only when the key and ETag match. B2 reuses immutable bodies by key and version ID. Warm grants list from the verified height inclusive using R2 `start-after` and B2 `key-marker` on the preceding key. Recheck the overlap, every returned version, contiguous numbering, hashes and epochs. Drop B2 results at or before the original marker on every page, preserving all versions of the overlap key. Never skip a cached unwitnessed entry. Signed ledgers authenticate historical lookup results against separate proposal, decision and restriction indexes of sequence numbers and entry hashes. An ID used for a restriction can also identify an intent ABORT. A retry that confirms an older witness record can still require a full scan.
+R2 lists object ETags. Reuse bytes only when the key and ETag match. B2 reuses immutable bodies by key and version ID. Warm grants list from the verified height inclusive using R2 `start-after` and B2 `key-marker` on the preceding key. Recheck the overlap, every returned version, contiguous numbering, hashes and epochs. Drop B2 results at or before the original marker on every page, preserving all versions of the overlap key. Never skip a cached unwitnessed entry. Signed ledgers authenticate historical lookup results against separate proposal, decision and restriction indexes of sequence numbers and entry hashes. An ID used for a restriction can also identify an intent ABORT. For a repeat outside the verified overlap, `cover()` uses `getRecord(seq)` to list all versions of the single witness key. B2 pins uncached GETs by version ID and confirms the listing after fetching. The same canonical parsing and fork checks apply as for a full range. Missing records and delete markers fail closed. Compare sequence, epoch, head hash and timestamp to the authenticated Log A entry. A single record cannot act as a range proof for an append. Custom stores without point reads retain the full verification path.
 
 ### Signed ledgers
 
@@ -68,7 +68,43 @@ The fake S3 budget test uses 1,000-key pages at 2,500, 10,000 and 50,000 records
 | Withdrawal during a paused audit | 9 | 9 | 9 | 9 |
 | Warm withdrawal during a B outage | 6 | 6 | 6 | 6 |
 
-Two additional encrypted segments account for the extra cold reads at 50,000. Checkpoint issuance and full audits remain linear. Recovery grows with segment count, outstanding proposals, pending markers and operations since the checkpoint. Plan checkpoint frequency against these quantities. Large snapshots also require memory proportional to decoded state. These tests measure requests against fakes, without asserting provider latency or availability.
+Two extra segments account for the extra cold reads at 50,000. Each cold recovery, warm `reconstruct()` and `reconcilePendingDecisions()` using a checkpoint downloads all its segments, about 3.2 MB at 10,000 entries and 105 MB at 320,000 in the UUID withdrawal fixture. Cost also depends on the suffix, pending markers, open proposals and pagination. Large snapshots require memory proportional to decoded state.
+
+### Repeated operations
+
+The identical-retry test uses 2,500 and 10,000 records at checkpoint creation. It repeats entries near genesis and in the six-record suffix, always following a later append. The fake stores report the same request counts at both sizes. In operation order RESTRICT / PROPOSE / COMMIT / ABORT, a warm writer uses 5 / 9 / 13 / 13 calls on either side. A recovered instance uses the same counts for the suffix and 7 / 11 / 15 / 15 before the checkpoint. Those two additional requests fetch and confirm the uncached witness version. A new instance adds 32 requests for initial recovery in this one-segment fixture. The point read scales with versions of the target key, independently of its distance from the head.
+
+### Capacity and cadence
+
+| Workload | Stored bytes per entry | Approximate capacity at 64 segments |
+| --- | ---: | ---: |
+| Withdrawals with UUID identifiers | 326 | 730,000 entries |
+| Grants with small payloads | 420–427 | 560,000 entries |
+
+Both issuance and loading warn at 32 segments and refuse more than 64. Use one issuer per namespace and **issue every 500 records** until superseded checkpoint verification no longer downloads their segments. This optimization is required before production.
+
+Each full audit, including the one required for issuance, reloads every segment of every prior checkpoint. If snapshot bytes grow proportionally with entry count, the sum of earlier snapshot sizes grows quadratically at a fixed cadence. Starting at 10,000 entries and issuing every 50 records, measured transfers at issuances 2, 5, 10 and 20 were 8.5, 18.3, 34.7 and 68.2 MB. The following estimates cover daily segment reads for issuance at 60,000 entries and 2,000 new records per day. Additional audits incur the same historical download per audit.
+
+| Interval in records | Segment reads per day | Download per day |
+| ---: | ---: | ---: |
+| 50 | 189,000 | 615 GB |
+| 500 | 1,900 | 6 GB |
+| 2,000 | 110 | Under 1 GB |
+
+Longer intervals increase suffix reads. An initial cold withdrawal took 25 requests immediately after one checkpoint, 225 after 100 withdrawals and 271 after 54 withdrawals plus 23 PROPOSE/COMMIT pairs. These are measured fake-store calls. Provider latency and billing remain unverified.
+
+### Full reads
+
+| Path at 10,000 entries | Measured requests and scope |
+| --- | --- |
+| Explicit audit or warm issuance | Audit 22,035. Warm issuance 56 plus one GET per earlier segment. Both inventory from genesis. |
+| Missing or invalid locator on a cold instance | 20,049 or 20,058 for full verification. An unavailable locator also permits full replay. |
+| Delayed older baseline, failed checkpoint or suffix verification | Full verification, with cost depending on where recovery failed. Restrictions can use a direct chain read. A segment outage stops non-restricting operations immediately. |
+| Cold restriction with B down or fence raised | 10,029 or 10,021 to verify all of Log A and record unwitnessed. A slow B can also exhaust the shared second before overlap verification and force this path, as observed on small ledgers. |
+| Witness PUT out of retries or missing a version ID | 10,034 or 10,033 for full witness history to resolve an ambiguous write or reject a missing receipt. |
+| Warm `witnessEntry()` | 20,042 to check the supplied entry against both histories. |
+| Historical retry using a legacy witness without `getRecord` | Both histories. The recovered retry fixture measured 20,035 / 20,039 / 20,043 / 20,043 for RESTRICT / PROPOSE / COMMIT / ABORT. |
+| Before the first usable checkpoint | A warm reconstruction inventories all pages, 28 requests with cached bodies. |
 
 Local development and test ledgers without `checkpoints` use full recovery and the optional encrypted cache bundle under `checkpoints/`. The bundle binds the checkpoint sequence and commit hash as associated data. It contains immutable R2 objects and verified B2 version bodies. Full inventories and digest checks still apply. Bundles above 16 MiB are skipped. Missing or invalid bundles fall back to authoritative reads. Concurrent operations on the same instance wait for cold cache verification. Invalid primed bytes discard both caches and trigger one retry. Authentication and availability failures during authoritative reads propagate immediately. `onCacheEvent({ kind, size, sequence })` reports read, write or oversize events. Zero means unknown for size or sequence.
 
