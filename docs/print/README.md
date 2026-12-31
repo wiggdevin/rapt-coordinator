@@ -90,13 +90,13 @@ the two observations. Preserve the current record on conflicting evidence
 and arrange a fresh reconciliation in the private store integration. Preserve
 terminal states and escalate conflicting terminal evidence.
 
-After HTTP 400, 403, 404 or an unreadable reply, `recordOrder` receives
-the previously read record with `unknown_status` if no attention flag was
-already set. Update only the attention flag in that case. Preserve existing
-attention while waiting for a readable response. The window begins at
-`order()` and includes rate waits. To reconcile sooner while a poll is
-pending, call `cancel` and then `enqueue`. An active or retrying poll cannot
-be withdrawn.
+After HTTP 400, 403, 404 or an unreadable poll reply, the handler skips
+`recordOrder` when attention is already `on_hold` or `unknown_status`.
+Otherwise `recordOrder` receives the previously read record with its
+existing attention flag or `unknown_status` if none was set. Update only
+the attention flag in that case. The window begins at `order()` and
+includes rate waits. To reconcile sooner while a poll is pending, call
+`cancel` and then `enqueue`. An active or retrying poll cannot be withdrawn.
 
 An external vendor can start printing before
 cancellation arrives. Never promise a recall without confirmation.
@@ -230,10 +230,13 @@ the vendor ID and flags attention. A retryable download warning sets
 `warning: "asset_download"`, alerts via `onError` and continues polling.
 A Complete order needs live shipped shipments. Detail errors require
 attention. Cancellation requires a matching GET showing Cancelled.
+Unreadable actions or confirmation replies retry as `uncertain_cancel`.
 Even after an unreadable cancellation POST, a confirming GET can establish
-success. Otherwise an unreadable reply from actions, cancellation or
-confirmation retries as `uncertain_cancel`. Each attempt rechecks availability
-before any new POST. Only record an outcome after confirmation.
+success. When that GET also fails with an HTTP error, the worker keeps
+the full `uncertain_cancel` retry budget unless the vendor returns 429
+or a usable Retry-After delay. Those responses keep their cooldown rules.
+An order ID mismatch remains `order_mismatch`. Each attempt rechecks
+availability before any new POST. Only record an outcome after confirmation.
 
 Use `PRODIGI_API_KEY`. `PRODIGI_BASE_URL` must be the official sandbox
 (default) or production v4.0 HTTPS endpoint and agree with any explicit
@@ -242,11 +245,18 @@ sandbox setting. Set `PRINT_ASSET_ALLOWED_HOSTS` to comma-separated
 cover print files only. Use the exact HTTPS host including any non-default
 port and a non-root, case-sensitive directory prefix. Host-only entries,
 private paths outside the prefix, invalid UTF-8, dot segments with path
-parameters and empty configuration refuse submission. The default
+parameters and empty configuration refuse submission. The decoded path
+after the prefix must contain more than slashes and whitespace. The default
 `PRODIGI_DEFAULT_SKU` is GLOBAL-GRE-MOH-7X5-BLA for blank envelopes.
 Only GB with GLOBAL-GRE-MOH-7X5-DIR qualifies for Prodigi direct mail.
 Only the US sales-tax warning is tolerated on quotes. Non-zero tax, branding or
 inconsistent totals require a pricing decision.
+
+Launch shipping is limited to US addresses. Reject zero-width joiners and
+emoji sequences in recipient text. The adapter rejects joiners and variation
+selectors, including those used in emoji sequences. Before international
+shipping, review support for scripts that need joiners, including those
+used for Persian, Kurdish, Urdu, Marathi, Sinhala, Malayalam and Bengali.
 
 Configure `PRINT_CALLBACK_BASE_URL` with the full HTTPS POST endpoint and
 `PRINT_CALLBACK_TOKEN_SECRET` with a high-entropy secret. Omit the endpoint

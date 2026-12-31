@@ -36,8 +36,8 @@ export interface PrintQueueOptions {
   onError?: (error: Error) => void;
 }
 
-function isDirectPostgres(url: URL | null) {
-  if (!url || !["postgres:", "postgresql:"].includes(url.protocol)) return false;
+function isDirectUrl(url: URL) {
+  if (!["postgres:", "postgresql:"].includes(url.protocol)) return false;
   const validPorts = (value: string) => value.split(",").every(port =>
     /^\d+$/.test(port) && ![6432, 6543].includes(Number(port)));
   const validHost = (value: string) => !!value.trim() && !/-pooler\.|\uFFFD|%(?![a-f\d]{2})/i.test(value);
@@ -56,6 +56,23 @@ function isDirectPostgres(url: URL | null) {
   return !!(url.port || url.searchParams.get("port")) || validPorts(process.env.PGPORT || "5432");
 }
 
+function isDirectPostgres(raw: string | undefined) {
+  if (!raw) return false;
+  const url = URL.parse(raw);
+  if (!url || !isDirectUrl(url)) return false;
+
+  // pg-connection-string rewrites the entire URL on spaces or malformed escapes.
+  // Refuse a rewrite that changes which host or port option reaches the driver.
+  if (!/ |%[^a-f0-9]|%[a-f0-9][^a-f0-9]/i.test(raw)) return true;
+  let rewritten: URL | null;
+  try { rewritten = URL.parse(encodeURI(raw).replace(/%25(\d\d)/g, "%$1")); }
+  catch { return false; }
+  if (!rewritten || !isDirectUrl(rewritten)) return false;
+  return url.hostname === rewritten.hostname && url.port === rewritten.port &&
+    url.searchParams.getAll("host").at(-1) === rewritten.searchParams.getAll("host").at(-1) &&
+    url.searchParams.getAll("port").at(-1) === rewritten.searchParams.getAll("port").at(-1);
+}
+
 export class PostgresPrintQueue implements QueuePort {
   private readonly stopping = new AbortController();
   private readonly boss: PgBoss;
@@ -65,8 +82,7 @@ export class PostgresPrintQueue implements QueuePort {
   private constructor(private readonly options: PrintQueueOptions) {
     const direct = process.env.DATABASE_DIRECT_URL?.trim();
     const connectionString = direct || process.env.DATABASE_URL?.trim();
-    const url = URL.parse(connectionString ?? "");
-    if ((!direct && process.env.NODE_ENV === "production") || !isDirectPostgres(url))
+    if ((!direct && process.env.NODE_ENV === "production") || !isDirectPostgres(connectionString))
       throw new Error("Direct Postgres connection required");
     this.schema = options.schema ?? "print_queue";
     if (!/^[a-z][a-z0-9_]{0,39}$/.test(this.schema)) throw new Error("Invalid queue schema");
@@ -318,7 +334,7 @@ export class PostgresPrintQueue implements QueuePort {
       }
       if (error instanceof PrintHttpError && (error.status === 429 || error.retryAfterMs)) {
         const hint = error.retryAfterMs;
-        const delay = hint !== undefined && Number.isFinite(hint) && hint > 0 ? hint : 60000;
+        const delay = hint !== undefined && Number.isFinite(hint) && hint > 0 ? Math.max(1000, hint) : 60000;
         await this.block(job.data.vendor, delay);
         if (error.status === 429) {
           await this.defer(job, Math.min(HOUR, delay), true, true);

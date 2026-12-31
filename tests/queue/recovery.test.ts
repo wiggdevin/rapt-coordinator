@@ -64,12 +64,12 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     expect(alerts).toEqual(["internal"]);
   }
 
-  it("rechecks actions after an unreadable cancel and records only the confirmed result", async () => {
+  it.each([200, 403])("rechecks actions after an unreadable cancel and HTTP %i confirmation", async status => {
     await open();
     const { work, store, fetchImpl } = setup();
     fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
       .mockResolvedValueOnce(new Response("<html>"))
-      .mockResolvedValueOnce(json({ outcome: "Ok", order: wire }))
+      .mockResolvedValueOnce(status === 200 ? json({ outcome: "Ok", order: wire }) : new Response(null, { status }))
       .mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "No" } }))
       .mockResolvedValueOnce(json({ outcome: "Ok", order: { ...wire, status: { stage: "Cancelled" } } }));
     await queue.enqueue(cancel);
@@ -98,6 +98,20 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now(); UPDATE ${schema}.job SET start_after=now() WHERE state='retry'`);
     await vi.waitFor(() => expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: true }), wait);
     expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "POST", "GET", "GET"]);
+  });
+
+  it("holds the job and vendor for at least one second on a subsecond 429 hint", async () => {
+    await open();
+    await queue.enqueue(task);
+    const attempts: number[] = [];
+    await queue.work(async () => {
+      attempts.push(performance.now());
+      if (attempts.length === 1) throw new PrintHttpError(429, 10);
+    });
+    await vi.waitFor(() => expect(attempts).toHaveLength(2), wait);
+    expect(attempts[1]! - attempts[0]!).toBeGreaterThanOrEqual(1000);
+    expect(await sql(`SELECT blocked_until >= min(started_on) + interval '1 second' AS held
+      FROM ${schema}.vendor_rate CROSS JOIN ${schema}.job GROUP BY blocked_until`)).toEqual([{ held: true }]);
   });
 
   it.each([0, -10, NaN, Infinity])("defaults invalid 429 delay %s to one minute for both job and vendor", async delay => {
@@ -460,6 +474,7 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await open();
     const { work, fetchImpl, store, saved } = setup();
     saved.order.attention = attention;
+    const record = vi.spyOn(store, "recordOrder");
     fetchImpl.mockResolvedValueOnce(json({ outcome: "EntityNotFound" }, 404))
       .mockResolvedValueOnce(json({ outcome: "Ok", order: { ...wire, status: { stage: "Complete" }, shipments: [{ status: "Shipped" }] } }));
     await queue.enqueue(poll);
@@ -467,6 +482,7 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce(), wait);
     await vi.waitFor(async () => expect((await queue.stats()).active).toBe(0), wait);
     expect((await queue.stats()).dead).toBe(0);
+    expect(record).not.toHaveBeenCalled();
     await sql(`UPDATE ${schema}.job SET start_after=now() WHERE state<'active'`);
     await vi.waitFor(async () => expect((await store.order(task, new AbortController().signal))?.order.status).toBe("shipped"), wait);
     expect(alerts).toEqual([]);

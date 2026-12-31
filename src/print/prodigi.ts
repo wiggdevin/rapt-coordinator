@@ -137,7 +137,8 @@ function permittedAsset(asset: URL) {
     const slash = rule.indexOf("/");
     if (slash <= 0 || rule.slice(0, slash).toLowerCase() !== asset.host) return false;
     const prefix = rule.slice(slash).replace(/\/+$/, "");
-    return prefix.length > 0 && asset.pathname.startsWith(prefix + "/") && asset.pathname.length > prefix.length + 1;
+    if (!prefix || !asset.pathname.startsWith(prefix + "/")) return false;
+    return /[^\s/]/u.test(decodeURIComponent(asset.pathname.slice(prefix.length + 1)));
   });
 }
 
@@ -279,7 +280,12 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
         else lostReply = error;
       }
     }
-    const current = await this.fetchOrder(id, context);
+    const current = await this.fetchOrder(id, context).catch(error => {
+      // A failed read cannot settle an ambiguous POST. Preserve explicit vendor cooldowns.
+      if (lostReply instanceof PrintFailure && error instanceof PrintHttpError &&
+          error.status !== 429 && !error.retryAfterMs) throw lostReply;
+      throw error;
+    });
     if (current && prodigiStatus(current.status) === "cancelled") return { cancelled: true };
     if (lostReply) throw lostReply;
     if (!current) throw new PrintHttpError(404, undefined, false, true);

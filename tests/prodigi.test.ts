@@ -163,7 +163,7 @@ describe("Prodigi REST v4", () => {
     expect(fetchImpl.mock.calls[0]![0]).toMatch(/^https:\/\/api\.prodigi\.com\/v4.0\//);
   });
 
-  it.each(["a%5C..%5Cprivate", "a%252Fb", "", "..%00/private", "%0d%0a/a",
+  it.each(["a%5C..%5Cprivate", "a%252Fb", "", "/", "%20", "..%00/private", "%0d%0a/a",
     ".;/private/a", "..;/private/a", "..%3B/private/a", "%c0%ae%c0%ae/private"])("rejects encoded artwork path %s", async path => {
     const { adapter, fetchImpl } = setup();
     const artwork_url = "https://example.invalid/print/" + path;
@@ -498,6 +498,28 @@ describe("Prodigi REST v4", () => {
     ]);
   });
 
+  function confirmAfterUnreadableCancel(confirmation: Response) {
+    const { adapter, fetchImpl } = setup();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+      .mockResolvedValueOnce(new Response(""))
+      .mockResolvedValueOnce(confirmation);
+    return adapter.cancel(order.id);
+  }
+
+  it.each([400, 401, 403, 404, 500])("keeps the cancellation retry budget after confirmation HTTP %s", async status => {
+    const result = await confirmAfterUnreadableCancel(new Response("<html>", { status }))
+      .catch(error => failure(error, 3));
+    expect(result).toEqual({ code: "uncertain_cancel", retry: true });
+  });
+
+  it("preserves throttling and identity errors after an unreadable cancel", async () => {
+    await expect(confirmAfterUnreadableCancel(new Response(null, { status: 429 }))).rejects.toMatchObject({ status: 429 });
+    await expect(confirmAfterUnreadableCancel(new Response(null, { status: 503, headers: { "Retry-After": "8" } })))
+      .rejects.toMatchObject({ status: 503, retryAfterMs: 8000 });
+    await expect(confirmAfterUnreadableCancel(json({ outcome: "Ok", order: { ...order, id: "different" } })))
+      .rejects.toThrow("order_mismatch");
+  });
+
   it("rejects invalid action availability before posting", async () => {
     for (const cancel of [{ isAvailable: " " }, { isAvailable: null }, {}]) {
       const { adapter, fetchImpl } = setup();
@@ -673,13 +695,13 @@ describe("Prodigi REST v4", () => {
     }
   });
 
-  it("floors a positive subsecond HTTP date delay at one second", async () => {
+  it.each([[0, undefined], [1, 1000]] as const)("handles an HTTP date %i ms from now", async (delta, retryAfterMs) => {
     const { adapter, fetchImpl } = setup();
     const value = "Thu, 01 Jan 2099 00:00:00 GMT";
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(value) - 1);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse(value) - delta);
     try {
       fetchImpl.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": value } }));
-      await expect(adapter.lookup("fixture")).rejects.toMatchObject({ status: 429, retryAfterMs: 1000 });
+      await expect(adapter.lookup("fixture")).rejects.toMatchObject({ status: 429, retryAfterMs });
     } finally { clock.mockRestore(); }
   });
 
