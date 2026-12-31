@@ -471,7 +471,7 @@ it.each(["only expected failures", "empty expected failure", "extra expected fai
     const only = scenario === "only expected failures";
     expect(summary.known_failures.count).toBe(only ? 10 : 1);
     expect(summary.known_failures.names).toEqual(only ? Array(10).fill("outer > private message") : ["x"]);
-    expect(summary.suites.chaos.passed).toBe(only ? 0 : 319);
+    expect(summary.suites.chaos.passed).toBe(only ? 0 : 322);
     expect(stderr).toContain("marked as expected failure");
   }, 30000,
 );
@@ -556,7 +556,7 @@ it("pins the exact pass count for every chaos and load file", () => {
     "tests/chaos/drill-05-primary-destruction-baseline.test.ts": { expected_passed: 15 },
     "tests/chaos/drill-06-aborted-reinstatement.test.ts": { expected_passed: 29 },
     "tests/chaos/drill-07-truncated-log-fail-closed.test.ts": { expected_passed: 33 },
-    "tests/chaos/drill-08-deletion-active-worker.test.ts": { expected_passed: 22 },
+    "tests/chaos/drill-08-deletion-active-worker.test.ts": { expected_passed: 25 },
     "tests/chaos/drill-09-agent-isolation-negative.test.ts": { expected_passed: 36 },
     "tests/chaos/drill-10-scan-matrix-dr-restore.test.ts": { expected_passed: 11 },
     "tests/load/load-1k.test.ts": { expected_passed: 5 },

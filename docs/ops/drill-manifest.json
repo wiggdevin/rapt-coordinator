@@ -21,7 +21,7 @@
     "expected_passed": 33
   },
   "tests/chaos/drill-08-deletion-active-worker.test.ts": {
-    "expected_passed": 22
+    "expected_passed": 25
   },
   "tests/chaos/drill-09-agent-isolation-negative.test.ts": {
     "expected_passed": 36
