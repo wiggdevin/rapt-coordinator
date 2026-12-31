@@ -976,3 +976,38 @@ it.each([31, 32, 64, 65])("checks the signed segment count and warning at %i", a
   expect(fake.requests).toHaveLength(count > 64 ? 0 : count);
   expect(events).toEqual(count < 32 ? [] : [{ kind: "checkpoint-segments", sequence: 1, size: count }]);
 });
+
+for (const status of [500, 503]) {
+  it.each(["unwitnessed COMMIT", "orphaned COMMIT decision", "new grant"])(
+    "recovers %s with one fallback on locator HTTP " + status, async mode => {
+      const { ledger, fake, open, events } = await checkpointFixture();
+      if (mode !== "new grant") {
+        const { entry } = await ledger.proposeGrant(grant);
+        const ref = { op_id: grant.op_id, ref_seq: entry.seq };
+        if (mode === "unwitnessed COMMIT") {
+          fake.failWrites = true;
+          expect((await ledger.commitGrant({ ...ref, epoch: 1 })).witnessed).toBe(false);
+          fake.failWrites = false;
+        } else {
+          await ledger.writeAtomicDecision({ ...ref, decision: "COMMIT" });
+        }
+      }
+      const fetch = fake.fetch;
+      fake.fetch = req => req.method === "GET" && new URL(req.url).pathname.endsWith("/" + hint)
+        ? Promise.resolve(new Response(null, { status })) : fetch(req);
+      events.length = 0;
+      const cold = open();
+      if (mode === "new grant") {
+        const { entry, witnessHead } = await cold.ledger.proposeGrant(grant);
+        expect(entry).toMatchObject({ kind: "PROPOSE", op_id: grant.op_id, seq: 4 });
+        expect(witnessHead).toEqual(toWitness(entry));
+      } else {
+        expect(await cold.ledger.reconcilePendingDecisions(1)).toEqual({ drivenCommits: [grant.op_id], drivenAborts: [] });
+        const entry = JSON.parse(fake.r2.get("run/" + entryKey(5))!.body);
+        expect(entry).toMatchObject({ kind: "COMMIT", op_id: grant.op_id, ref_seq: 4 });
+        expect(await cold.witnessB.getHead()).toEqual(toWitness(entry));
+      }
+      expect(events).toEqual([{ kind: "read", sequence: 0, size: 0 }]);
+      expect(fake.r2.has("run/audit/fence.json")).toBe(false);
+    });
+}

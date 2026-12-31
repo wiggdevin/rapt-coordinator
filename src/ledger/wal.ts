@@ -274,7 +274,7 @@ export class TwoPhaseLedger {
         } else {
           // A missing locator cannot establish that no checkpoint exists.
           const direct: Promise<Prefix> = budget ? this.reader.read(true, true, ref, budget) : this.readLedger(true);
-          return direct.then(prefix => this.reportMissingLocator(prefix));
+          return window === undefined ? direct.then(prefix => this.reportMissingLocator(prefix)) : direct;
         }
       } catch (error) {
         if (!budget && !canReplay(error)) throw error;
@@ -710,7 +710,7 @@ export class TwoPhaseLedger {
     let failure: unknown;
     const lock = await acquireReconcileLock(this.logA, () => this.now());
     try {
-      const initial = await this.readLedger(false, true);
+      const initial = await this.readLedger(false, "discover");
       // Validate every reference before appending any orphan. The chain and
       // each witnessed proposal digest were verified by readLedger.
       for (const dec of initial.state.orphanedDecisions.values()) {
@@ -721,19 +721,24 @@ export class TwoPhaseLedger {
           throw new RecoveryFailClosedError("Orphaned decision proposal mismatch");
         }
       }
+      // A full replay already verified every proposal. Carry that prefix
+      // through conditional appends without rediscovering a failed locator.
+      let fullPrefix: Prefix | undefined = this.checkpoints && !initial.boundary ? initial : undefined;
       for (const dec of initial.state.orphanedDecisions.values()) {
         lock.check();
         const stored = await this.getDecision(dec.op_id);
         if (!stored || stored.hash !== initial.decisionMap.get(dec.op_id)?.hash || canonicalJson(stored.record) !== canonicalJson(dec)) {
           throw new RecoveryFailClosedError("Orphaned decision changed during reconciliation");
         }
-        await this.appendLogA({
+        const appended = await this.appendLogA({
           epoch: Math.max(currentEpoch, initial.state.epoch),
           kind: dec.decision, op_id: dec.op_id, ref_seq: dec.ref_seq,
           ref_intent_id: dec.ref_intent_id, decision_hash: stored.hash,
-        });
+        }, fullPrefix);
+        if (fullPrefix) fullPrefix = appended.prefix.boundary ? undefined : appended.prefix;
       }
-      const prefix = initial.state.orphanedDecisions.size ? await this.readLedger(false, true) : initial;
+      const prefix = initial.state.orphanedDecisions.size
+        ? await this.readLedger(false, fullPrefix ? "full" : "discover") : initial;
       const pending = prefix.entries.slice(height(prefix.history) - (prefix.boundary?.seq ?? 0));
       if (pending.length) {
         lock.check();
@@ -776,12 +781,11 @@ export class TwoPhaseLedger {
     return (await this.readLedger(true)).state;
   }
 
-  private async signedPrefix(budget?: WitnessBudget, reconstructing = false) {
+  private async signedPrefix(budget?: WitnessBudget) {
     const checkpoints = this.checkpoints!;
     const hint = await checkpoints.latest().catch(error => {
-      // Standalone reconstruction can still discover baselines by inventory
-      // when only the optional locator is unavailable.
-      if (!reconstructing || !(error instanceof StorageUnavailableError)) throw error;
+      // Only the locator is optional. An unavailable authority must still propagate.
+      if (!(error instanceof StorageUnavailableError)) throw error;
       this.reader.cache.missing(0);
       return null; // Already reported the failed read.
     });
@@ -810,15 +814,15 @@ export class TwoPhaseLedger {
     return { base, prefix, proposal, payload };
   }
 
-  private async readLedger(audit = false, reconciling = false) {
+  private async readLedger(audit = false, reconciliation?: "discover" | "full") {
     if (this.checkpoints) {
       const observed = await this.fence!.read();
       if (!audit && observed) throw new AuditFencedError(observed);
       let missingLocator = false;
-      if (!audit) {
+      if (!audit && reconciliation !== "full") {
         let sequence = 0;
         try {
-          const window = await this.signedPrefix(undefined, !reconciling);
+          const window = await this.signedPrefix();
           if (window) {
             sequence = window.proposal.seq;
             const result = await this.replay(false, window);
@@ -828,7 +832,7 @@ export class TwoPhaseLedger {
           // Before the first published checkpoint, repair can start at
           // the last fully verified state held by this same instance.
           const prior = this.audited;
-          if (reconciling && prior) {
+          if (window === undefined && reconciliation && prior) {
             const prefix = await this.reader.suffix(prior.boundary);
             return await this.replay(false, { base: prior.base, prefix });
           }
