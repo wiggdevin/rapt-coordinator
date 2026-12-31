@@ -271,4 +271,6 @@ Never configure test mode with `NODE_ENV=production`. Qualify the explicit mappi
 rates, delivery and artwork before use. Missing local ID mappings cannot
 prove absence at Cardly. Preserve identical bodies and idempotency keys
 and reconcile uncertain orders manually before late redrive. Cancellation
-and deletion are manual. Cardly callbacks are disabled.
+and deletion are manual. Cardly callbacks are disabled. Placement reads the
+order ID before checking test mode. A mode mismatch retains that ID with
+`vendor_issues` for operator review. Quotes and lookups still reject mismatches.

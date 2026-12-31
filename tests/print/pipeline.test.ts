@@ -230,14 +230,14 @@ describe("generation-fenced print worker", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
-  it("rejects Cardly test orders unless explicitly testing and flags held timings", async () => {
+  it("flags unexpected Cardly test orders and preserves held timings", async () => {
     for (const testMode of [true, false]) {
       const { fallback, fetchImpl } = setup(testMode);
       fetchImpl.mockResolvedValueOnce(json({ state: { status: "OK" }, testMode: true,
         data: { order: { id: "sample", status: "paid", items: [{ timings: { held: "fixture" } }] } } }));
       const placed = fallback.submit(gift, printKey(task));
       if (testMode) await expect.soft(placed).resolves.toMatchObject({ attention: "on_hold" });
-      else await expect(placed).rejects.toThrow("configuration");
+      else await expect(placed).resolves.toMatchObject({ vendorOrderId: "sample", attention: "vendor_issues" });
     }
   });
 
@@ -359,11 +359,29 @@ describe("generation-fenced print worker", () => {
     }
   });
 
-  it("rejects live Cardly replies in testing and disallows testing in production", async () => {
+  it("retries uncertain Cardly placements without an id", async () => {
     const { fallback, fetchImpl } = setup(true);
+    for (const reply of [null, [], "unexpected", { testMode: false, data: { order: {} } }, { testMode: true, data: { order: {} } }]) {
+      fetchImpl.mockResolvedValueOnce(json(reply));
+      await expect(fallback.submit(gift, "fixture")).rejects.toThrow("uncertain_create");
+    }
+  });
+
+  it("journals a live Cardly id before alerting in test mode and forbids testing in production", async () => {
     for (const testMode of [false, undefined]) {
-      fetchImpl.mockResolvedValueOnce(json({ testMode, state: { status: "OK" }, data: { order: { id: "sample", status: "paid" } } }));
-      await expect(fallback.submit(gift, "fixture")).rejects.toThrow("configuration");
+      const { store, queue, router, fetchImpl, fallback } = setup(true);
+      const current = { ...task, vendor: "cardly" as const };
+      store.loadForSubmission = async () => submission(gift);
+      const reply = { testMode, state: { status: "OK" }, data: { order: { id: "sample", status: "paid" } } };
+      fetchImpl.mockResolvedValueOnce(json(reply)).mockResolvedValueOnce(json(reply));
+      const run = () => printHandler(router, store, queue)(current, printKey(current), new AbortController().signal,
+        { replay: false, beforeRequest: vi.fn() });
+      await expect(run()).rejects.toThrow("vendor_attention");
+      expect((await store.order(current, new AbortController().signal))?.order)
+        .toMatchObject({ vendorOrderId: "sample", attention: "vendor_issues" });
+      await expect(run()).rejects.toThrow("vendor_attention");
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      await expect(fallback.lookup("fixture")).rejects.toThrow("configuration");
     }
     vi.stubEnv("NODE_ENV", "production");
     try { expect(() => setup(true)).toThrow("configuration"); } finally { vi.unstubAllEnvs(); }
