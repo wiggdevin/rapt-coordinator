@@ -20,10 +20,13 @@ steps below are what that workflow must do.
 
 ## Know this first
 
-- **Do not restart a sender or the webhook host for a planned change** without
-  the owner's approval.
-- After any restart, tell the owner when, so that mail waiting then can be
-  checked in the Resend logs and sent again. Keep any sending that relies on the
+- **Restart rule, for every sender and the webhook host.** Revoke a leaked
+  credential immediately by hand. Before any restart, preserve pending mail,
+  idempotency records, webhook events and suppressions durably outside the
+  process. If that is unavailable, freeze sending, isolate the affected route
+  and escalate. Reconcile before resending. Resend logs cannot recover mail
+  never submitted.
+- After any restart, tell the owner when. Keep any sending that relies on the
   bounce and complaint list frozen until the earlier events are back. Bringing
   them back needs a protected replay that does not exist yet: do not replay by
   hand, and escalate.
@@ -45,7 +48,8 @@ Old and new keys both work until you delete the old one.
    [sending access only](https://resend.com/docs/dashboard/api-keys/permissions),
    limited to the sending domain.
 2. Put it in the protected environment and check it there.
-3. Restart every process that sends mail.
+3. Follow the [restart rule](#know-this-first), then restart every process that
+   sends mail.
 4. Send one test mail and find it in the Resend logs.
 5. Delete the old key.
 
@@ -81,9 +85,9 @@ idempotency key. No command does this yet, so escalate.
    rotate control, that is the owner's call, and after a leak ask the owner to
    take the webhook route offline meanwhile.
 2. Save the new secret under a new secret name. Point the host's
-   `RESEND_WEBHOOK_SECRET` at it and restart the webhook host: within 24 hours
-   when planned, at once when leaked. The host accepts only the value it is set
-   to.
+   `RESEND_WEBHOOK_SECRET` at it. Follow the [restart rule](#know-this-first),
+   then restart the webhook host: within 24 hours when planned, as soon as the
+   rule allows when leaked. The host accepts only the value it is set to.
 3. Check that the webhook is still enabled in Resend (it turns off one that keeps
    failing) and that deliveries succeed. **Success in the first 24 hours does not
    show which value is loaded,** because Resend signs with both.
@@ -94,8 +98,8 @@ idempotency key. No command does this yet, so escalate.
    revocation as not proven. A successful delivery, even after the 24 hours,
    does not replace the test.
 5. The test covers only the instance it reaches. Run it on every serving
-   instance, older deployments too, or remove them. Then check deliveries again
-   after the 24 hours.
+   instance, older deployments too, or remove them under the [restart
+   rule](#know-this-first). Then check deliveries again after the 24 hours.
 
 If you miss the 24 hours, deliveries fail. Resend [retries for about a
 day](https://resend.com/docs/webhooks/retries-and-replays), then a protected
@@ -128,6 +132,6 @@ old one.
 
 - Delete and recreate the webhook to rotate its secret.
 - Use a full-access key to send mail.
-- Restart a sender with mail waiting, except to replace a leaked key or with the
-  owner's approval.
+- Restart a sender or the webhook host without following the [restart
+  rule](#know-this-first).
 - Put a key or secret in a file, chat, ticket, pull request, command line or log.

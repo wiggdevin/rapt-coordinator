@@ -132,15 +132,10 @@ do not keep trying and do not remove the settings: escalate.
 
 - Before a checkpoint was issued or tried with the new pair: restore the old
   settings and restart every process.
-- After an attempt: if the pair now in GitHub is also in the owner's password
-  vault, restore the old settings and run `audit()` with them first. A failed
-  attempt often writes nothing, and then the old pair still passes. If it is not
-  in the vault, save nothing over it and escalate.
-- If the old pair fails, do not assume why. Classify the failure and establish
-  which pair signed each checkpoint ([If the marker is
-  up](#if-the-marker-is-up)). Keep the new pair only if you can show that it
-  signed the only checkpoints. Otherwise escalate. Keep writers frozen until a
-  fresh full `audit()` succeeds.
+- After an attempted issuance, freeze writers and preserve both pairs. Establish
+  which pair and ledger ID signed each checkpoint before restoring settings. If
+  uncertain, escalate. Require a fresh full audit and verified witness history
+  before resuming.
 - Do not roll the code back past #9 after the first signed checkpoint. Older code
   cannot read the ledger.
 

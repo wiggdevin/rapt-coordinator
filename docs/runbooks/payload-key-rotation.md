@@ -113,26 +113,24 @@ whoever holds it and a copy of the storage.
 
 ## If it is lost
 
-1. Stop all publishing and the checkpoint job.
-2. If anything may have been published while GitHub held another value, save
-   nothing over it and escalate: that value may be the only key for those
-   records.
-3. Otherwise the Lead or the owner saves the key again from the owner's password
-   vault, straight into GitHub, under the same label.
-4. Keep publishing stopped until a full read passes
-   ([check it worked](#check-it-worked)). Nothing runs one on a live ledger yet,
-   so escalate.
+1. Stop all publishing and the checkpoint job. Block the affected cards and
+   orders where they are served ([safe to
+   do](witness-fork-or-gap.md#safe-to-do)), check that the block is in force,
+   and give the owner the list.
+2. If any encrypted write, including a checkpoint, may have used another value,
+   save nothing over it and escalate. Missing historical keys can go unnoticed
+   until a full audit. Keep publishing and checkpoint issuance frozen until the
+   full checks pass. Retain all withdrawals and deletions, retry with their
+   original `op_id` and verify witnessing and primary finalization.
+3. Only if no encrypted write used another value, the Lead or the owner saves
+   the key again from the owner's password vault, straight into GitHub, under
+   the same label.
+4. The full checks are in [check it worked](#check-it-worked). Nothing runs them
+   on a live ledger yet, so escalate.
 
-If the vault has no copy either, every record under that label is unreadable for
-good and the ledger fails closed. Never make a new key and give it the old label.
-
-Until the key is back, reads fail. If the secret is missing, no process starts, so
-withdrawals and deletions are not recorded either: keep them, and send each one
-with its `op_id` once the key is back. Do not save another key to get processes
-running. Block the card or order where it is served
-([safe to do](witness-fork-or-gap.md#safe-to-do); nothing does that for you yet),
-give the owner the list, and send again, with the same `op_id`, every call that
-failed or returned `witnessed: false`.
+If the vault has no copy either, records under that label cannot be read again.
+Never make a new key and give it the old label, and do not save another key to
+get processes running.
 
 ## Check it worked
 
