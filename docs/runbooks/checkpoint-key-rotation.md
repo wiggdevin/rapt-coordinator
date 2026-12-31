@@ -1,6 +1,6 @@
 # Checkpoint signing key rotation and recovery
 
-**Everything on this page applies once #9 lands.** Checked at #9 `08d9edc`.
+**Everything on this page applies once #9 lands.** Checked at #9 `9df9aad`.
 `main` signs nothing.
 
 | Setting | What it is |
@@ -10,12 +10,13 @@
 | `WAL_CHECKPOINT_PRIVATE_KEY_PEM` | Secret. Only the one process that issues checkpoints has it. |
 
 Live values and live operations stay inside a protected GitHub Actions
-environment (see [who runs live operations](README.md#who-runs-live-operations)),
-with one exception: the Lead creates this key pair and keeps its second copy in
-the owner's vault, saved there first and only then in the GitHub environment.
+environment (see [who runs live operations](README.md#who-runs-live-operations)).
+The one exception is setting up this pair ([the ledger keys](README.md#the-ledger-keys)):
+the Lead makes it, saves it in the owner's password vault first and only then in
+the GitHub environment.
 
 **No workflow issues or checks a checkpoint yet,** and none changes a pair. Keep
-things as they are and escalate to the owner. Apart from the Lead creating and
+things as they are and escalate to the owner. Apart from the Lead making and
 saving the pair, the steps below are what a protected workflow must do. Do not
 write a script to do them.
 
@@ -44,8 +45,8 @@ write a script to do them.
   `witnessed: false`.
 - **`staging` and `production` must sign.** Without the ledger ID and public key a
   process there does not start (`Missing WAL_CHECKPOINT_...`). Only `local` runs
-  unsigned. So deploy #9 only on a ledger with no checkpoint of any kind. If the
-  ledger already holds an unsigned one, do not deploy: escalate.
+  unsigned. So turn #9 on for the first time only on a ledger with no checkpoint
+  of any kind. If the ledger already holds an unsigned one, do not: escalate.
 - Code from before #9 ignores these settings and runs **unsigned**. It cannot
   read a signed ledger (`Invalid baseline checkpoint`), but it can still write to
   it. Treat it as a wrong process and stop it. If it writes an unsigned checkpoint
@@ -90,10 +91,10 @@ first ([payload key](payload-key-rotation.md),
 
 ## If a key is lost
 
-Stop the issuer first. If a checkpoint may have been issued or tried while GitHub
-held another pair or ledger ID, save nothing over it and escalate (see
-[Roll back](#roll-back)). Otherwise the Lead saves it again from the owner's
-vault. A process that read with a wrong value will have raised a marker, which
+Stop the issuer first. If a checkpoint may have been issued or tried while
+GitHub held another pair or ledger ID, save nothing over it and escalate.
+Otherwise the Lead or the owner saves it again from the owner's password vault.
+A process that read with a wrong value will have raised a marker, which
 restoring does not clear: see [If the marker is up](#if-the-marker-is-up).
 
 Without the public key or ledger ID no `staging` or `production` process starts,
@@ -109,14 +110,17 @@ If the vault has no copy either:
 
 ## If the marker is up
 
-The sign is `Full audit required after ...`.
+The sign is `Full audit required after ...`, or `audit_fence_present` from the
+operator CLI (once #11 lands).
 
 1. Find the process that was last changed or restarted with these settings. Stop
    it.
 2. If the message says `Witness B fork`, `Witness B regressed`, or no setting was
    wrong, treat it as damage:
    [witness fork or gap](witness-fork-or-gap.md).
-3. Restore the original three settings.
+3. Restore the original three settings. If that means saving over a GitHub secret
+   whose value is not in the owner's password vault, save nothing and escalate:
+   it may be the only pair that signed a checkpoint.
 4. Run `audit()` from a correctly set up process. A clean audit clears the
    marker. No workflow or CLI command does this yet, so escalate. If it fails
    after someone tried a new pair, see [Roll back](#roll-back).
@@ -139,8 +143,10 @@ from before #9 can run that ledger, and going back to it is the owner's call.
 
 - Before a checkpoint was issued or tried with the new pair: restore the old
   settings and restart every process.
-- After an attempt: restore the old settings and run `audit()` with them first.
-  A failed attempt often writes nothing, and then the old pair still passes.
+- After an attempt: if the pair now in GitHub is also in the owner's password
+  vault, restore the old settings and run `audit()` with them first. A failed
+  attempt often writes nothing, and then the old pair still passes. If it is not
+  in the vault, save nothing over it and escalate.
 - If the old pair fails, the log holds a checkpoint made with the new pair. If
   there were no earlier checkpoints, keep the new pair. If there were, neither
   pair can recover the log: escalate. That is why there is exactly one issuer.

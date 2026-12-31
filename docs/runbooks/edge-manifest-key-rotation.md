@@ -16,9 +16,9 @@ Live values and live operations stay inside a protected GitHub Actions
 environment: see [who runs live operations](README.md#who-runs-live-operations).
 **No workflow rotates these keys yet.** Do not do it by hand. Keep things as
 they are and escalate to the owner. The steps below are what that workflow must
-do. Cloudflare tokens are the exception: the Lead or the owner makes and revokes
-them by hand, because no automation holds an admin login. Do not copy a
-replacement to your machine.
+do. Revoking a Cloudflare token is the exception: the Lead or the owner does it by
+hand ([how](README.md#revoking-a-secret-by-hand)). Who makes a replacement and
+puts it in GitHub is not settled: escalate, and copy no value to your machine.
 
 ## Know this first
 
@@ -150,24 +150,25 @@ remove the leaked key from `previousRefs`, references made with it stop working.
 
 ## The R2 token for the edge and media buckets
 
-1. Create a second token limited to those buckets. Do not use Cloudflare's "Roll":
+1. Create a second token limited to those buckets. A person has to, and how is
+   not settled yet. Do not use Cloudflare's "Roll":
    the old secret stops working at once.
 2. Put it in the protected environment and restart the publisher, the link minter
    and whatever runs the media deletion sweeps. They read it once.
 3. Check one publish and one new media link.
 4. Wait 5 minutes, the longest life of a signed link. Then the Lead or the owner
-   revokes the old token and
-   [proves it is dead](leaked-secret.md#revoke-at-the-provider-and-prove-it).
+   revokes the old token and it is
+   [proven refused](README.md#revoking-a-secret-by-hand).
 
 **Roll back:** until step 4 the old token still works. If you no longer hold it,
 create another.
 
 **Leaked:** the Lead or the owner revokes it at once, in the Cloudflare dashboard
-under R2, Account Details, Manage next to API Tokens. **Prove it:** the token you saw there before is no
-longer listed ([what counts](leaked-secret.md#revoke-at-the-provider-and-prove-it)),
-and a publisher that still holds it fails with `R2 get failed: 401` or `403`.
-Publishing and media links fail until a new token is in place, and after 10
-minutes every card shows as unavailable. Revoke anyway.
+under R2, Account Details, Manage next to API Tokens. **Prove it:** the page no
+longer offers the token you saw there before, and a read with the old token fails
+with `R2 get failed: 401` or `403`. Until a protected job has shown that, record
+it as not proven. Publishing and media links fail until a new token is in place,
+and after 10 minutes every card shows as unavailable. Revoke anyway.
 Then treat the customer photos as read, changed or deleted (they have no backup)
 and tell the owner. Run the health check on the head and shards before you trust
 them. It does not read `v2/jwks.json`: publish that again from your own public

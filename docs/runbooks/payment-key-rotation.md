@@ -13,10 +13,10 @@ takes one secret, and nothing calls it.
 Live values and live operations stay inside a protected GitHub Actions
 environment: see [who runs live operations](README.md#who-runs-live-operations).
 **No workflow rotates these yet.** Do not start a planned rotation: escalate to
-the owner. Making and revoking keys in the Stripe Dashboard is done by hand, by
-the Lead or the owner: no automation holds a Stripe admin login. A leaked secret
-is revoked at once. Do not copy a replacement to your machine. The other steps
-below are what that workflow must do.
+the owner. Revoking a leaked secret is done by hand in the Stripe Dashboard, by
+the Lead or the owner ([how](README.md#revoking-a-secret-by-hand)). Who makes a
+replacement and puts it in GitHub is not settled: escalate, and copy no value to
+your machine. The other steps below are what that workflow must do.
 
 ## Know this first
 
@@ -57,9 +57,10 @@ that is the time you chose. After that, create another key.
 1. The Lead or the owner opens the key's menu on Stripe's
    [API keys](https://dashboard.stripe.com/apikeys) page and picks **Expire key**,
    not Rotate. Check the mode: live and test keys are separate.
-2. **Prove it:** no usable row for that key remains, and any call still made with
-   it shows 401 `api_key_expired` in the request logs. Our service will not tell
-   you: it reports a refused key as `stripe_unavailable`, like an outage.
+2. **Prove it:** the page no longer offers the key, and a call with it answers
+   401 `api_key_expired`. Keep the old secret saved until that check has run. No
+   workflow runs it yet, so record the revocation as not proven. Our service will
+   not tell you: it reports a refused key as `stripe_unavailable`, like an outage.
 3. Read its
    [request log](https://docs.stripe.com/keys-best-practices) for calls you did
    not make. If it was a full secret key, also check refunds, payouts and account
@@ -115,11 +116,11 @@ A holder can forge payment events, including "paid".
    Dashboard. No workflow can block a card yet, so give the owner the order
    numbers. Stripe [retries for up to 3 days](https://docs.stripe.com/webhooks);
    after that, resend from the Dashboard (up to 15 days).
-4. **Check that the old secret is dead:** every instance, older deployments that
-   still answer too, has been restarted or removed, with the new secret as
-   `signingSecret` and no `previousSigningSecret`. A delivered event proves only
-   the instance that took it. If you cannot show this for all of them, treat the
-   old secret as live.
+4. **Prove the old secret is refused,** once every instance, older deployments
+   that still answer too, holds only the new one: an event signed with the old one
+   gets `Invalid Stripe webhook signature`
+   ([check](README.md#revoking-a-secret-by-hand)). Until that has been shown on
+   all of them, record it as not proven and treat the old secret as live.
 5. Check against Stripe every order marked paid, and every card turned off by a
    refund or dispute, since the leak. A forged event can do either. Nothing turns
    a card back on by itself: escalate.

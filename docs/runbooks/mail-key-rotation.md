@@ -12,10 +12,11 @@ No mail host exists yet.
 Live values and live operations stay inside a protected GitHub Actions
 environment: see [who runs live operations](README.md#who-runs-live-operations).
 **No workflow rotates these yet.** Do not start a planned rotation: escalate to
-the owner. Making, deleting and rotating keys in Resend is done by hand, by the
-Lead or the owner: no automation holds a Resend admin login. A leak is dealt with
-at once. Do not copy a replacement to your machine. The other steps below are
-what that workflow must do.
+the owner. Deleting a leaked key, or rotating a leaked signing secret, is done by
+hand in Resend, by the Lead or the owner
+([how](README.md#revoking-a-secret-by-hand)). Who makes a replacement key and
+puts new values in GitHub is not settled: escalate, and copy no value to your
+machine. The other steps below are what that workflow must do.
 
 ## Know this first
 
@@ -58,9 +59,10 @@ retried mail that differs from its first try is refused and fails for good.
 1. **Delete the old key first.** The Lead or the owner opens Resend's
    [API keys](https://resend.com/api-keys) page, then the key's More options,
    **Remove API key**. It takes effect at once.
-2. **Prove it:** the key is no longer listed. Also check Logs for later
-   successful requests, if the filter still offers the key. A sender that still
-   holds it defers its mail as refused (`api_key_rejected`, or HTTP 401).
+2. **Prove it:** the key is no longer listed, and a send with it is refused
+   (HTTP 401, or `api_key_rejected`). Keep the old secret saved until that check
+   has run. No workflow runs it yet, so record the revocation as not proven. Also
+   check Logs for later successful requests, if the filter still offers the key.
 3. Check the Resend logs for mail you did not send. If it was a full-access key,
    also check API keys, domains and webhooks, and rotate the webhook secret.
 4. Escalate to have a new key deployed, ideally within 23 hours.
@@ -87,19 +89,21 @@ check the Resend logs first.
    which needs a full-access key and returns the new secret. If the page has no
    rotate control, that is the owner's call, and after a leak ask the owner to
    take the webhook route offline meanwhile.
-2. Set `RESEND_WEBHOOK_SECRET` and restart the webhook host: within 24 hours when
-   planned, at once when leaked. The host accepts only the value it is set to.
+2. Save the new secret under a new secret name. Point the host's
+   `RESEND_WEBHOOK_SECRET` at it and restart the webhook host: within 24 hours
+   when planned, at once when leaked. The host accepts only the value it is set
+   to.
 3. Check that the webhook is still enabled in Resend (it turns off one that keeps
    failing) and that deliveries succeed. **Success in the first 24 hours does not
    show which value is loaded,** because Resend signs with both.
-4. **Prove that the old secret is dead,** at once after a leak: the running host
+4. **Prove that the old secret is refused,** at once after a leak: the running host
    refuses a test message signed with it. A job can make one while the old value
    is still under its old secret name; no such job exists yet. Without it, wait
    out the 24 hours. Resend then signs only with the new secret, so a delivery
    that succeeds proves the host that took it holds the new one, and it accepts
    nothing else.
 5. Either proof covers only one instance. Replace or remove every other one, older
-   deployments too, before you call the old secret dead. Then check deliveries
+   deployments too, before you call the old secret refused. Then check deliveries
    again after the 24 hours.
 
 If you miss the 24 hours, deliveries fail. Resend
