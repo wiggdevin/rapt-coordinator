@@ -202,6 +202,11 @@ export interface PrimaryPublicationAdapter {
   revertEditionPointersBeforeShellRollback(newEpoch: number): Promise<void>;
 }
 
+// Older ledgers can only proceed after a successful ABORT. The two recovery
+// methods must be available together before we can use an epoch as the fence.
+type RecoveryMethods = "tryAbortGrant" | "getDecisionOutcome";
+type RecoveryLedger = Omit<TwoPhaseLedger, RecoveryMethods> & Partial<Pick<TwoPhaseLedger, RecoveryMethods>>;
+
 /**
  * Serialized Vercel Shell Promotion & Emergency Takeover Coordinator (Target Architecture v2.7).
  */
@@ -631,18 +636,29 @@ export class SerializedShellCoordinator {
     }
 
     // Step 5: If no decision exists yet, seal ABORT with ref_seq (if PROPOSE exists) OR ref_intent_id (pre-PROPOSE!)
+    const ledger: RecoveryLedger = this.ledger;
+    let unsealed = false;
+    let newEpoch = Math.max(intent.expected_epoch + 1, state.epoch);
     if (!decObj && !sequenced && !hasCommit) {
-      const existingProp = await this.ledger.findProposalForOp(intent.op_id);
-      await this.ledger.abortGrant({
+      const existingProp = await ledger.findProposalForOp(intent.op_id);
+      if (existingProp) newEpoch = Math.max(newEpoch, existingProp.epoch + 1);
+      const request = {
         epoch: intent.expected_epoch,
         op_id: intent.op_id,
         ref_seq: existingProp ? existingProp.seq : undefined,
         ref_intent_id: existingProp ? undefined : intent.intent_id,
-      });
+      };
+      if (typeof ledger.tryAbortGrant === "function" && typeof ledger.getDecisionOutcome === "function") {
+        const abort = await ledger.tryAbortGrant(request);
+        unsealed = !abort.sealed;
+        newEpoch = Math.max(newEpoch, abort.sealed ? abort.entry.epoch : abort.epoch);
+      } else {
+        await ledger.abortGrant(request);
+      }
     }
 
-    // Step 6: Replace lease generation via If-Match + append DUAL-WITNESSED EPOCH_INCREMENT (must witness!)
-    const newEpoch = intent.expected_epoch + 1;
+    // Step 6: Keep the grant identity recoverable until the witnessed epoch
+    // has closed the race with any delayed COMMIT at its original epoch.
     const preRollbackInfo = await this.vercel.getSettlementInfo(this.projectId, params.newToken);
     const prevLive = preRollbackInfo.productionDeploymentId ?? intent.target_deployment_id;
     const rollbackIntent: ShellMutationIntent = {
@@ -665,7 +681,7 @@ export class SerializedShellCoordinator {
       expires_at: new Date(this.now().getTime() + 5 * 60 * 1000).toISOString(),
       intent: rollbackIntent,
     };
-    const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, etag);
+    const claim = await writeLease(this.leaseStore, SHELL_LEASE_KEY, { ...nextLease, intent }, etag);
 
     const epochRes = await this.ledger.recordRestriction({
       epoch: newEpoch,
@@ -678,6 +694,17 @@ export class SerializedShellCoordinator {
         `EPOCH_INCREMENT to ${newEpoch} was NOT confirmed by Witness B; aborting rollback and retaining lease.`,
       );
     }
+
+    if (unsealed) {
+      const prior = await ledger.findSequencedDecisionForOp(intent.op_id);
+      const outcome = await ledger.getDecisionOutcome!(intent.op_id);
+      if (prior?.kind === "COMMIT" || ("decision" in outcome && outcome.decision.record.decision === "COMMIT")) {
+        // Retry through the normal COMMIT / primary activation gate with the original intent.
+        throw new SettlementFreezeError("COMMIT raced the epoch fence. Original lease retained.");
+      }
+    }
+
+    const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, claim.etag);
 
     // Step 7: Rollback order = pointers first (when primary is up), then shell!
     if (params.primaryDbRecovered && params.primary) {
