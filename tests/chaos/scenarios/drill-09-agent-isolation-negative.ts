@@ -11,14 +11,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApprovalEnvelope, LogAEntry, ShellMutationIntent } from "../../../src/contract/jan-v1-contract.js";
 import type { EmergencyRollbackAuthorization } from "../../../src/coordinator/emergency.js";
 import {
-  HttpVercelApiClient, PublicationRejectedError, RevokedTokenError, SerializedShellCoordinator,
+  HttpVercelApiClient, PublicationRejectedError, RevokedTokenError, SerializedShellCoordinator, SHELL_LEASE_KEY,
   type VercelApiClient,
 } from "../../../src/coordinator/vercel.js";
 import { StorageAuthError } from "../../../src/ledger/errors.js";
 import { TwoPhaseLedger, canonicalJson, sha256Hex } from "../../../src/ledger/wal.js";
 import { ProdigiFulfillmentAdapter } from "../../../src/print/prodigi.js";
 import {
-  PROJECT_ID, TOKENS, auditLedger, auditViolations, drillEvidence, grant, makeApproval, makePrintJob, makeWorld,
+  PROJECT_ID, SimulatedCrash, TOKENS, auditLedger, auditViolations, drillEvidence, grant, makeApproval, makePrintJob, makeWorld,
   peekHeldLease, pointerPayload, readDecisions, readLog, stateDigest,
   type ChaosWorld, type DrillStore, type DrillWitness, type StoreFactory, type StoreOp,
 } from "../support/index.js";
@@ -89,7 +89,7 @@ const takeoverParams = (token: string) => ({
 async function fingerprint(w: ChaosWorld) {
   return {
     production: w.vercel.productionDeploymentId,
-    alias: w.vercel.lastAliasRequest,
+    alias: structuredClone(w.vercel.lastAliasRequest),
     bucket: [...(await w.logA.snapshot())],
     witnessCommits: w.witness.history.length,
     pointers: w.primary.pointers.size,
@@ -102,6 +102,7 @@ async function fingerprint(w: ChaosWorld) {
 async function expectUntouched(w: ChaosWorld): Promise<void> {
   expect(w.vercel.calls).toEqual([]);
   expect(w.primary.trace).toEqual([]);
+  expect(w.witness.history).toEqual([]);
   expect(await w.logA.keys()).toEqual([]);
 }
 
@@ -126,7 +127,7 @@ export function defineDrill09(stores: StoreFactory): void {
     }
 
     for (const id of identities) {
-      it(`${id.name}: promote, rollback and getSettlementInfo are each denied and nothing moves`, async () => {
+      it(`${id.name}: promote, rollback and getSettlementInfo are denied without changing the deployment or alias`, async () => {
         const w = refusing(id);
         const before = await fingerprint(w);
         for (const call of [
@@ -135,9 +136,9 @@ export function defineDrill09(stores: StoreFactory): void {
           () => w.vercel.getSettlementInfo(PROJECT_ID, id.token),
         ]) {
           expectRevoked(await rejectionOf(call), id.status);
+          expect(await fingerprint(w)).toEqual(before);
         }
         expect(w.vercel.calls.map((c) => c.result)).toEqual(Array(3).fill(`denied-${id.status}`));
-        expect(await fingerprint(w)).toEqual(before);
 
         // Authorized control: granted tokens are accepted by the same three methods.
         const ok = makeWorld({ stores });
@@ -178,6 +179,7 @@ export function defineDrill09(stores: StoreFactory): void {
 
         const attacker = w.newCoordinator();
         expectRevoked(await rejectionOf(() => attacker.executeForwardPublication(publicationParams(w, id.token))), id.status);
+        expect(await peekHeldLease(w.logA)).toEqual(lease);
         expectRevoked(await rejectionOf(() => attacker.recoverOrEmergencyRollback(takeoverParams(id.token))), id.status);
         expect(w.vercel.calls.map((c) => c.result)).toEqual(Array(2).fill(`denied-${id.status}`));
         expect(await fingerprint(w)).toEqual(before);
@@ -188,16 +190,45 @@ export function defineDrill09(stores: StoreFactory): void {
         // Authorized control: a granted identity takes the same lease over once the promote is sent.
         const granted = id.token === TOKENS.takeover ? TOKENS.release : TOKENS.takeover;
         await w.vercel.promote(PROJECT_ID, "dpl-B", granted);
-        await w.newCoordinator().recoverOrEmergencyRollback(takeoverParams(granted));
+        w.primary.destroy();
+        await expect(w.newCoordinator().recoverOrEmergencyRollback(takeoverParams(granted))).resolves.toMatchObject({
+          status: "rolled_back", productionDeploymentId: "dpl-0", pointersPending: true,
+        });
+        expect(w.vercel.productionDeploymentId).toBe("dpl-0");
         expect(await w.coordinator.readLease()).toBeNull();
       });
     }
 
-    it("a token that may read but not promote moves no alias and writes no ledger entry", async () => {
+    async function checkCancellation(w: ChaosWorld) {
+      const recover = (token: string) => w.newCoordinator().recoverOrEmergencyRollback({
+        ...takeoverParams(token), rollbackTargetDeploymentId: "dpl-A",
+      });
+      const before = await fingerprint(w);
+      expectRevoked(await rejectionOf(() => recover(TOKENS.agent)), 403);
+      expect(await fingerprint(w)).toEqual(before);
+      await expect(recover(TOKENS.takeover)).resolves.toEqual({ status: "cancelled", opId: "op-agent-publish" });
+      expect((await w.ledger.getDecision("op-agent-publish"))?.record).toMatchObject({
+        decision: "ABORT", ref_intent_id: "intent-agent-publish",
+      });
+      expect(await w.ledger.reconstruct()).toMatchObject({ logASeq: 1, witnessedSeq: 1 });
+      expect(await w.coordinator.readLease()).toBeNull();
+      expect(w.vercel.mutationCalls()).toEqual([]);
+    }
+
+    it("a prepared publication resists agent cancellation and a granted takeover cancels it", async () => {
       const w = makeWorld({ stores });
-      const refuse = async (): Promise<never> => {
+      w.logA.inject({ op: "putIfMatch", keyPrefix: SHELL_LEASE_KEY, when: "before" });
+      await expect(w.coordinator.executeForwardPublication(publicationParams(w, TOKENS.release))).rejects.toBeInstanceOf(SimulatedCrash);
+      expect((await w.coordinator.readLease())?.lease.dispatch?.phase).toBe("PREPARED");
+      await checkCancellation(w);
+    });
+
+    it("a refused promotion leaves the alias and log unchanged until an authorized takeover cancels it", async () => {
+      const w = makeWorld({ stores });
+      const alias = structuredClone(w.vercel.lastAliasRequest);
+      const refuse = vi.fn(async (): Promise<never> => {
         throw new RevokedTokenError(403, "invalidToken: missing promote scope");
-      };
+      });
       // The scripted provider has no scopes, so this view refuses both mutating calls.
       const readOnly: VercelApiClient = {
         getSettlementInfo: (project, token) => w.vercel.getSettlementInfo(project, token),
@@ -211,8 +242,10 @@ export function defineDrill09(stores: StoreFactory): void {
       expect(await readLog(w.logA)).toEqual([]);
       expect((await readDecisions(w.logA)).size).toBe(0);
       expect(w.primary.pointers.size + w.primary.consumedApprovals.size).toBe(0);
-      // The lease was taken before the refusal and stays held for recovery.
-      expect(await peekHeldLease(w.logA)).not.toBeNull();
+      expect(refuse).toHaveBeenCalledTimes(1);
+      expect(w.vercel.lastAliasRequest).toEqual(alias);
+      expect((await w.coordinator.readLease())?.lease.dispatch).toMatchObject({ phase: "REJECTED", refusals: [403] });
+      await checkCancellation(w);
 
       // Authorized control: the unrestricted view publishes.
       const ok = makeWorld({ stores });
@@ -265,10 +298,13 @@ export function defineDrill09(stores: StoreFactory): void {
     for (const m of methods) {
       for (const denial of denials) {
         it(`${m.name} answered ${denial.label} rejects, and the release token succeeds`, async () => {
-          const seen = stubFetch(denial, makeWorld({ stores }));
+          const backing = makeWorld({ stores });
+          const seen = stubFetch(denial, backing);
           expectDenial(await rejectionOf(() => m.call(TOKENS.agent)), denial);
           expect(seen).toEqual([`${m.method} ${m.path}`]);
-          await expect(m.call(TOKENS.release)).resolves.toBeDefined();
+          await expect(m.call(TOKENS.release)).resolves.toMatchObject(m.method === "GET"
+            ? { productionDeploymentId: "dpl-A" } : { status: m.name === "promote" ? 202 : 201 });
+          expect(backing.vercel.calls.map(c => c.method)).toEqual([m.name]);
         });
       }
     }
@@ -318,14 +354,14 @@ export function defineDrill09(stores: StoreFactory): void {
       return { w, request, run };
     }
 
-    it("with no verifier installed, an operator-signed authorization is refused before any call or write", async () => {
+    it("a missing verifier blocks operator authorization before provider or primary calls", async () => {
       const { w, request, run } = setup();
       const err = await rejectionOf(() => run(signed(request, operator.privateKey), w.coordinator));
       expect(err).toBeInstanceOf(PublicationRejectedError);
       await expectUntouched(w);
     });
 
-    it("an authorization the agent signed, or edited after signing, is refused before any call or write", async () => {
+    it("agent-signed or edited authorizations fail before provider or primary calls", async () => {
       const { w, request, run } = setup();
       const genuine = signed(request, operator.privateKey);
       for (const forged of [signed(request, agent.privateKey), { ...genuine, nonce: "edited" }]) {
@@ -336,10 +372,11 @@ export function defineDrill09(stores: StoreFactory): void {
       await expect(run(genuine)).resolves.toMatchObject({ status: "rolled_back", productionDeploymentId: "dpl-0" });
     });
 
-    it("an agent token with a genuine authorization is denied at the first provider read and writes nothing", async () => {
+    it("an agent token with genuine authorization is denied at the first provider read and leaves the stores empty", async () => {
       const { w, request, run } = setup(TOKENS.agent);
       expectRevoked(await rejectionOf(() => run(signed(request, operator.privateKey))), 403);
       expect(w.vercel.calls.map((c) => `${c.method} ${c.result}`)).toEqual(["getSettlementInfo denied-403"]);
+      expect(w.witness.history).toEqual([]);
       expect(w.primary.trace).toEqual([]);
       expect(await w.logA.keys()).toEqual([]);
     });
@@ -362,7 +399,7 @@ export function defineDrill09(stores: StoreFactory): void {
       "findSequencedDecisionForOp", "reconstruct", "audit", "witnessEntry",
     ];
 
-    /** The sixteen public TwoPhaseLedger methods. */
+    /** The public ledger operations exercised by the isolation checks. */
     function entryPoints(ledger: TwoPhaseLedger, pendingSeq: number, last: LogAEntry): Array<[string, () => Promise<unknown>]> {
       const decide = { epoch: 1, op_id: "pending-op", ref_seq: pendingSeq };
       return [
@@ -377,6 +414,8 @@ export function defineDrill09(stores: StoreFactory): void {
         ["writeAtomicDecision", () => ledger.writeAtomicDecision({ op_id: "pending-op", decision: "COMMIT", ref_seq: pendingSeq })],
         ["recordRestriction", () =>
           ledger.recordRestriction({ epoch: 1, op_id: "agent-withdraw", op_type: "WITHDRAW_EDITION", payload: { edition_id: EDITION } })],
+        ["recordOfflineRollbackEpoch", () =>
+          ledger.recordOfflineRollbackEpoch({ epoch: 2, op_id: "agent-offline-epoch", primaryDbRecovered: false })],
         ["proposeGrant", () =>
           ledger.proposeGrant({ epoch: 1, op_id: "agent-grant", op_type: "EDITION_POINTER_SET", payload: pointerPayload("edition-fixture-agent") })],
         ["commitGrant", () => ledger.commitGrant(decide)],
@@ -391,9 +430,10 @@ export function defineDrill09(stores: StoreFactory): void {
     const agentHandle = (w: ChaosWorld, witness: ReturnType<typeof witnessAs> | DrillWitness = w.witness) =>
       new TwoPhaseLedger(w.logA, witness, { now: w.clock.now, cipher: w.cipher });
 
-    it("authorized control: with full grants each of the sixteen ledger methods succeeds", async () => {
+    it("authorized control: all seventeen ledger calls resolve with full grants", async () => {
       const names = entryPoints(agentHandle(makeWorld({ stores })), 1, {} as LogAEntry).map(([name]) => name);
-      expect(names).toHaveLength(16);
+      expect(names).toHaveLength(17);
+      expect(new Set(names).size).toBe(17);
       for (const name of names) {
         const { w, pendingSeq, last } = await seeded();
         const [, call] = entryPoints(agentHandle(w), pendingSeq, last).find(([n]) => n === name)!;
@@ -401,18 +441,18 @@ export function defineDrill09(stores: StoreFactory): void {
       }
     });
 
-    it("with no bucket grant each of the sixteen ledger methods gets AccessDenied and changes nothing", async () => {
+    it("with no bucket grant all seventeen calls get AccessDenied and preserve Log A and Witness B", async () => {
       const { w, pendingSeq, last } = await seeded();
       const digest = stateDigest(await w.ledger.reconstruct());
       const bucket = [...(await w.logA.snapshot())];
-      const commits = w.witness.history.length;
+      const commits = structuredClone(w.witness.history);
 
       const rule = deny(w.logA, ALL_OPS);
       const points = entryPoints(agentHandle(w), pendingSeq, last);
       for (const [name, call] of points) {
         expectAccessDenied(await rejectionOf(call), name);
         expect([...(await w.logA.snapshot())], `${name}: bucket`).toEqual(bucket);
-        expect(w.witness.history.length, `${name}: witness`).toBe(commits);
+        expect(w.witness.history, `${name}: witness`).toEqual(commits);
       }
       expect(rule.fired()).toBeGreaterThanOrEqual(points.length);
       rule.remove();
@@ -424,7 +464,7 @@ export function defineDrill09(stores: StoreFactory): void {
       evidence.denied_ledger_methods = points.map(([name]) => name);
     });
 
-    it("without a Witness B grant the agent cannot read the head or propose, and the head stays put", async () => {
+    it("without a Witness B grant, witnessing, reconstruction and proposal are denied and the head stays put", async () => {
       const { w, last } = await seeded();
       const head = await w.witness.peekHead();
       const outsider = agentHandle(w, witnessAs(w.witness, false));
@@ -445,11 +485,11 @@ export function defineDrill09(stores: StoreFactory): void {
       expect((await w.witness.peekHead())?.seq).toBeGreaterThan(head?.seq ?? 0);
     });
 
-    it("a Log A identity that can read but not write changes nothing through any ledger method", async () => {
+    it("a read-only Log A identity preserves the bucket and witness history across the seventeen calls", async () => {
       const { w, pendingSeq, last } = await seeded();
       const digest = stateDigest(await w.ledger.reconstruct());
       const bucket = [...(await w.logA.snapshot())];
-      const commits = w.witness.history.length;
+      const commits = structuredClone(w.witness.history);
 
       const rule = deny(w.logA, WRITE_OPS);
       const reader = agentHandle(w);
@@ -458,7 +498,7 @@ export function defineDrill09(stores: StoreFactory): void {
         if (READS.includes(name)) expect(err, name).toBeNull();
         else expectAccessDenied(err, name);
         expect([...(await w.logA.snapshot())], `${name}: bucket`).toEqual(bucket);
-        expect(w.witness.history.length, `${name}: witness`).toBe(commits);
+        expect(w.witness.history, `${name}: witness`).toEqual(commits);
       }
       expect(stateDigest(await reader.reconstruct())).toBe(digest);
       rule.remove();
@@ -494,7 +534,7 @@ export function defineDrill09(stores: StoreFactory): void {
     };
     const PRODIGI = "https://api.sandbox.prodigi.com/v4.0";
 
-    it("a party without the webhook secret cannot forge a print event", async () => {
+    it("invalid webhook signatures fail before any vendor read and a valid one confirms the vendor status", async () => {
       const webhookSecret = randomBytes(32).toString("hex");
       const apiKey = randomBytes(24).toString("hex");
       let vendorReads = 0;
@@ -513,6 +553,7 @@ export function defineDrill09(stores: StoreFactory): void {
       expect(vendorReads).toBe(0);
       // Authorized control: the real secret verifies, and the status comes from the vendor, not the body.
       expect((await adapter.verifyWebhook(forged, signAs(webhookSecret))).status).toBe("accepted");
+      expect(vendorReads).toBe(1);
     });
 
     it("a wrong API key fails quote, submit, lookup and cancel, and cancels nothing", async () => {

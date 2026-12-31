@@ -4,7 +4,7 @@
  * Witness B + the payload key; active cards play and withdrawn cards stay blocked.
  *
  * A fresh host is a byte copy of Log A, a copy of the Witness B head and a new TwoPhaseLedger.
- * Nothing held in memory by the original process is reused.
+ * The payload cipher is supplied separately. The recovery kit case rebuilds it from key bytes.
  */
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
@@ -198,13 +198,13 @@ export function defineDrill05(stores: StoreFactory): void {
       );
 
       const host = await freshHost(w);
-      const keys = await host.logA.keys();
+      const snapshot = await host.logA.snapshot();
       const restored = await host.ledger.reconstruct();
       // Recovery is read-only, and repeating it gives the same answer.
-      expect(await host.logA.keys()).toEqual(keys);
-      expect(host.witness.history).toEqual([]);
       expect(stateDigest(restored)).toBe(stateDigest(before));
       expect(stateDigest(await host.ledger.reconstruct())).toBe(stateDigest(before));
+      expect(await host.logA.snapshot()).toEqual(snapshot);
+      expect(host.witness.history).toEqual([]);
       expect([restored.logASeq, restored.witnessedSeq]).toEqual([before.logASeq, before.witnessedSeq]);
       expect([restored.pendingLogACommits.size, restored.orphanedDecisions.size]).toEqual([0, 0]);
       expectScans(restored, HISTORY);
@@ -359,7 +359,7 @@ export function defineDrill05(stores: StoreFactory): void {
 
     // Signed checkpoints need range listing and ranged witness history, which the chaos fakes do not
     // offer, so this case runs on the source's in-memory stores with those two methods added.
-    it("a signed checkpoint recovers with only the public key, and refuses another key or an altered segment", async () => {
+    it("signed recovery with the payload key rejects a wrong public key or altered segment", async () => {
       const log = new RangeLog();
       const witness = new RangeWitness();
       const cipher = new AesGcmPayloadCipher(randomBytes(32), "staging", "drill-05-signed");
@@ -432,7 +432,7 @@ export function defineDrill05(stores: StoreFactory): void {
       return { w, kit };
     }
 
-    it("restores with only the key bytes from the kit, and payloads at rest are opaque", async () => {
+    it("restores with a copied payload key and checks stored envelopes for clear edition and batch IDs", async () => {
       const { w, kit } = await encrypted();
       const blobKeys = await w.logA.keys("payloads/");
       expect(blobKeys.length).toBeGreaterThanOrEqual(8);
@@ -452,13 +452,13 @@ export function defineDrill05(stores: StoreFactory): void {
       evidence.restores_verified! += 1;
     });
 
-    it("a wrong key or no key fails closed: no state, and nothing is written", async () => {
+    it("a wrong key prevents recovery and checkpoint writes, and missing or short keys are rejected", async () => {
       const { w } = await encrypted();
-      const written = await w.logA.keys();
+      const written = await w.logA.snapshot();
       const host = await freshHost(w, new AesGcmPayloadCipher(randomBytes(32), "staging"));
       await expectNoState(host.ledger);
       await expect(host.ledger.writeBaselineCheckpoint(1, "op-ckpt-wrong-key")).rejects.toThrow();
-      expect(await host.logA.keys()).toEqual(written);
+      expect(await host.logA.snapshot()).toEqual(written);
       expect(host.witness.history).toEqual([]);
       expect(() => new TwoPhaseLedger(host.logA, host.witness, { now: w.clock.now } as never)).toThrow(
         /Payload cipher required/,
