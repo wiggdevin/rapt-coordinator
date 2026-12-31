@@ -56,7 +56,6 @@ import {
   resolvePlay,
   seededRandom,
   stateDigest,
-  unresolved,
 } from "../support/index.js";
 
 const DRILL = "drill-08-deletion-active-worker";
@@ -1389,33 +1388,13 @@ export function defineDrill08(stores: StoreFactory): void {
     // when that lands the "today" assertions below go red and are replaced by the guarantee.
     const finalWhileOutstanding = () =>
       DeletionReceiptSchema.safeParse(finalReceipt(external("outstanding"), "2027-01-06T12:00:00.000Z"));
-    unresolved({
-      guarantee: "the schema refuses a FINAL receipt while an external copy is outstanding",
-      today: "DeletionReceiptSchema accepts FINAL with print_vendor outstanding",
-      holds: () => {
-        expect(finalWhileOutstanding().success).toBe(false);
-      },
-      observed: () => {
-        const result = finalWhileOutstanding();
-        expect(result.success).toBe(true);
-        expect(result.data?.status).toBe("FINAL");
-        expect(result.data?.external_copies.print_vendor).toBe("outstanding");
-      },
+    it("the schema refuses a FINAL receipt while an external copy is outstanding", () => {
+      expect(finalWhileOutstanding().success).toBe(false);
     });
 
     const finalWithoutTime = () => DeletionReceiptSchema.safeParse(finalReceipt(external("confirmed")));
-    unresolved({
-      guarantee: "the schema refuses a FINAL receipt without finalized_at",
-      today: "DeletionReceiptSchema accepts FINAL with no finalized_at",
-      holds: () => {
-        expect(finalWithoutTime().success).toBe(false);
-      },
-      observed: () => {
-        const result = finalWithoutTime();
-        expect(result.success).toBe(true);
-        expect(result.data?.status).toBe("FINAL");
-        expect(result.data?.finalized_at).toBeUndefined();
-      },
+    it("the schema refuses a FINAL receipt without finalized_at", () => {
+      expect(finalWithoutTime().success).toBe(false);
     });
   });
 
