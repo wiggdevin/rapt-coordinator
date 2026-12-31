@@ -40,7 +40,8 @@ export async function orders(smoke = false) {
     ...Array.from({ length: 625 }, (_, i) => 15 * minute + i * 480),
   ];
   const duration = smoke ? 750 : 20 * minute;
-  const drainLimit = smoke ? 25_000 : 19 * minute;
+  const observationMs = smoke ? 25_000 : 5 * minute;
+  const enqueueMs = [], callMs = [];
   let queue, service, errors = 0;
   const error = () => { errors++; };
   db.on("error", error);
@@ -84,53 +85,98 @@ export async function orders(smoke = false) {
     let enqueued = 0, lateMs = 0, remaining = offsets.length;
     const start = performance.now();
     const end = start + duration;
+    const windowStart = start + (smoke ? 0 : 10 * minute);
+    const cutoff = end + observationMs;
     // All timers are armed before the first INSERT. Nothing waits for a worker or an earlier arrival.
     const arrivals = offsets.map((offset, index) => {
       const ref = String(index);
       planned.set(ref, start + offset);
       return sleep(Math.max(0, Math.ceil(start + offset - performance.now()))).then(async () => {
-        lateMs = Math.max(lateMs, performance.now() - start - offset);
-        if (await queue.enqueue(task(ref))) enqueued++;
-        else errors++;
+        const began = performance.now();
+        lateMs = Math.max(lateMs, began - start - offset);
+        if (!await queue.enqueue(task(ref))) return errors++;
+        const at = performance.now();
+        enqueued++;
+        enqueueMs.push(at - start - offset);
+        callMs.push(at - began);
       }).catch(error).finally(() => remaining--);
     });
-    let stats, drained = false, drainMs = null;
+    let stats, drainMs = null, backlogSamples = 0, samples = 0;
     do {
       observePool();
-      const { rows: [sample] } = await db.query("SELECT count(*)::int AS used FROM pg_stat_activity WHERE backend_type='client backend'");
+      const { rows: [sample] } = await db.query(`SELECT
+        (SELECT count(*)::int FROM pg_stat_activity WHERE backend_type='client backend') AS used,
+        count(*)::int AS backlog FROM ${schema}.job WHERE name='print_work'
+        AND state IN ('created','active','retry') AND data->>'type'='print.submit'`);
       peakConnections = Math.max(peakConnections, sample.used);
       stats = await queue.stats();
       const depth = stats.pending + stats.active + stats.retrying;
       peakDepth = Math.max(peakDepth, depth);
-      const elapsed = performance.now() - end;
-      if (elapsed >= 0 && !remaining && !depth && !service.pending.size) {
-        drainMs = Math.ceil(elapsed);
-        drained = drainMs <= drainLimit;
-        break;
+      const now = performance.now();
+      if (now >= windowStart && now < cutoff) {
+        samples++;
+        if (sample.backlog) backlogSamples++;
+      }
+      if (now >= end && !remaining && !depth && !service.pending.size) {
+        drainMs ??= Math.ceil(now - end);
+        if (smoke) break;
       }
       await sleep(sampleMs);
-    } while (performance.now() < end + drainLimit);
+    } while (performance.now() < cutoff);
     await Promise.all(arrivals);
+    const stop = Math.min(performance.now(), cutoff);
+    // Allow a terminal callback that just started to reach the inbox.
+    const grace = performance.now() + 2000;
+    while (service.pending.size && performance.now() < grace) await sleep(50);
     const result = await service.report();
-    const unfinished = offsets.length - result.terminal;
+    // Count each initial durable job once. A retry may have a new physical id.
+    const { rows } = await db.query(`SELECT data->>'orderId' AS ref,
+      count(*) FILTER (WHERE replace(id::text,'-','')=left(singleton_key,32) AND data->>'type'='print.submit')::int AS originals,
+      bool_or(state IN ('created','retry','active') AND data->>'type'='print.submit') AS queued,
+      count(*) FILTER (WHERE state IN ('created','retry') AND data->>'type'='print.reconcile'
+        AND start_after > now())::int AS polls
+      FROM ${schema}.job WHERE name='print_work' GROUP BY 1`);
+    const durable = new Set(rows.filter(r => r.originals).map(r => r.ref));
+    const backlog = new Set(rows.filter(r => r.queued).map(r => r.ref));
+    const futurePolls = rows.reduce((n,r) => n + r.polls, 0);
+    const duplicate = rows.filter(r => r.originals > 1).length;
+    const missing = [...planned.keys()].filter(ref => !durable.has(ref)).length;
+    const unaccounted = [...planned.keys()].filter(ref => !backlog.has(ref) && !service.shipped.has(ref)).length;
+    const perHour = times => times.filter(t => t >= windowStart && t < stop).length * 3600000 / (stop - windowStart);
+    const achieved = perHour(service.fulfilled);
+    const ceiling = prodigi.requestsPerHour;
+    const clearSeconds = rate => rate ? Math.ceil(1500 * 3600 / rate) : null;
     const phases = smoke ? [{ count: 10, spacingMs: 75 }] : [
       { count: 375, perHour: 1500, durationMs: 15 * minute },
       { count: 625, perHour: 7500, durationMs: 5 * minute },
     ];
-    const limits = { planned: offsets.length, durationMs: duration, drainMs: drainLimit,
+    const limits = { planned: offsets.length, durationMs: duration, observationMs,
       maxConnections: config.connections, poolMax: pool.options.max, duplicateOrders: 0, eventsLost: 0,
-      unfinished: 0, errors: 0, dead: 0, stuck: 0 };
-    const passed = drained && !errors && !stats.dead && !stats.stuck && peakConnections < limits.maxConnections &&
-      !unfinished && !result.errors && !result.eventsLost && !result.duplicateOrders &&
-      enqueued === offsets.length && accepted.length === offsets.length &&
+      missing: 0, duplicate: 0, unaccounted: 0, errors: 0, dead: 0, stuck: 0 };
+    const intake = {
+      passed: !missing && !duplicate && enqueued === offsets.length && durable.size === offsets.length &&
+        !errors && peakConnections < limits.maxConnections,
+      phases, enqueued, durable: durable.size, missing, duplicate, maxArrivalLagMs: Math.ceil(lateMs),
+      plannedToAcceptMs: latency(enqueueMs), acceptCallMs: latency(callMs),
+    };
+    const drain = {
+      sustained_1500_per_hour: false, backlog: backlog.size, futurePolls, drainMs,
+      windowMs: Math.round(stop - windowStart), samples, backlogSamples, ceiling, minimumPerHour: ceiling * .95,
+      ordersPerHour: achieved, workerRequestsPerHour: perHour(service.requests),
+      idealSecondsFor1500: clearSeconds(ceiling), measuredSecondsFor1500: clearSeconds(achieved),
+      secondsAfterPeakHour: achieved ? Math.max(0, clearSeconds(achieved) - 3600) : null,
+      passed: smoke ? drainMs !== null && drainMs <= observationMs : samples > 0 && backlogSamples === samples && achieved >= ceiling * .95,
+    };
+    const passed = intake.passed && drain.passed && !stats.dead && !stats.stuck && !unaccounted &&
+      !result.errors && !result.eventsLost && !result.duplicateOrders &&
       (!smoke || (result.reversed && result.lostReplies && result.rateLimited && result.unavailable));
     return {
       simulated: true, smoke, harnessOnly: smoke, passed: Boolean(passed), limits, postgresMajor: config.version,
       workers: { prodigi, cardly, localConcurrency: prodigi.concurrency + cardly.concurrency },
-      phases, enqueued, maxArrivalLagMs: Math.ceil(lateMs),
-      acceptanceMs: latency(accepted), sampleMs, peakDepth, peakPool, peakWaiting, peakConnections,
-      drained, drainMs, outstanding: stats.pending + stats.active + stats.retrying,
-      dead: stats.dead, stuck: stats.stuck, unfinished, errors, vendor: result,
+      intake, drain, vendorAcceptanceMs: latency(accepted), sampleMs, peakDepth, peakPool, peakWaiting, peakConnections,
+      dead: stats.dead, stuck: stats.stuck, unfinished: offsets.length - result.terminal,
+      unaccounted, errors, vendor: result,
+      limitations: { deployedWebhookIngressUntested: true, productionDatabasePoolUntested: true },
     };
   } finally {
     try { await queue?.stop(); }
@@ -143,7 +189,7 @@ export async function orders(smoke = false) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const report = await orders(process.argv.includes("--smoke")).catch(() => ({ simulated: true, passed: false, errors: 1 }));
+  const report = await orders(process.argv.includes("--smoke")).catch(() => ({ simulated: true, passed: false, errors: 1, sustained_1500_per_hour: false }));
   await writeFile(process.argv[2], JSON.stringify({ orders: report }) + "\n");
   if (!report.passed) process.exitCode = 1;
 }

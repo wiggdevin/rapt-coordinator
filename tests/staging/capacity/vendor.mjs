@@ -6,7 +6,7 @@ import { ProdigiFulfillmentAdapter } from "../../../dist/print/index.js";
 // No caller-controlled destination, provider settings, redirects or real artwork.
 export async function vendor(queue, db, schema, saved, smoke) {
   const created = new Map(), attempted = new Set(), expected = new Set(), shipped = new Set();
-  const pending = new Set(), terminalNotice = new Map();
+  const pending = new Set(), terminalNotice = new Map(), requests = [], fulfilled = [];
   const metrics = { posts: 0, duplicateOrders: 0, rateLimited: 0, unavailable: 0,
     lostReplies: 0, callbacks: 0, reversed: 0, errors: 0 };
   const table = schema + ".inbox";
@@ -65,6 +65,7 @@ export async function vendor(queue, db, schema, saved, smoke) {
     const input = bytes ? JSON.parse(bytes) : {};
     const ref = input.merchantReference ?? searchParams.get("merchantReferences") ?? pathname.split("/").at(-1);
     const index = Number(ref);
+    if (pathname.endsWith("/orders")) requests.push(performance.now());
     await sleep(smoke ? 15 : 120 + (index * 137) % 480);
     const existing = created.get(ref)?.order;
     if (req.method === "GET") {
@@ -93,6 +94,7 @@ export async function vendor(queue, db, schema, saved, smoke) {
     const order = { id: ref, merchantReference: ref, status: { stage: "InProgress" } };
     const token = new URL(input.callbackUrl).searchParams.get("token");
     created.set(ref, { order, token });
+    fulfilled.push(performance.now());
     const delivery = deliver(order, token, index).catch(() => metrics.errors++).finally(() => pending.delete(delivery));
     pending.add(delivery);
     if (first && index % 100 === 2) {
@@ -117,7 +119,7 @@ export async function vendor(queue, db, schema, saved, smoke) {
     },
   });
   return {
-    adapter, pending,
+    adapter, pending, requests, fulfilled, shipped,
     async report() {
       const inbox = await db.query(`SELECT ref, seq FROM ${table}`);
       const received = new Set(inbox.rows.map(row => row.ref + ":" + row.seq));
