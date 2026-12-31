@@ -84,11 +84,12 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
    to a disposable loopback PostgreSQL server as in the
    [provider instructions](../../tests/staging/README.md#drill-08-bridge).
 
-   To reproduce Actions, set `RAPT_LIVE_STAGING=1` on these two commands only:
+   Replace `<port>` with that server's port. Set `RAPT_LIVE_STAGING=1` only
+   on the two local simulations below.
 
    ```sh
    d="$(mktemp -d)"; echo "$d"
-   RAPT_LIVE_STAGING=1 CHAOS_EVIDENCE_DIR="$d" \
+   RAPT_TEST_PG_PORT=<port> RAPT_LIVE_STAGING=1 CHAOS_EVIDENCE_DIR="$d" \
      npm run test:chaos -- --expect.requireAssertions
    RAPT_LIVE_STAGING=1 CHAOS_EVIDENCE_DIR="$d/load-reports" RAPT_LOAD_METRICS_FILE="$d/load-metrics.json" \
      npm run test:load -- --expect.requireAssertions

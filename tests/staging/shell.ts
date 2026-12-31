@@ -110,6 +110,7 @@ export async function shellFixture(drill: string) {
       return { status: res.status };
     },
     async rollback(id, target, auth) {
+      assert.notEqual(drill, shell);
       assert.equal(id, project);
       assert.equal(target, ids.get("a"));
       const res = await api("/v1/projects/" + project + "/rollback/" + target, "POST", auth);
@@ -184,12 +185,16 @@ export async function shellFixture(drill: string) {
 
   async function restore(original: Version, failure?: unknown) {
     restoring = true;
+    let waited = false;
     try {
       if (await live() !== original) await publish(original, "restore");
+      // A POST with a lost response may still displace the restored alias.
+      if (failure !== undefined) { await sleep(10_000); waited = true; }
       assert.equal(await live(), original);
     } catch (restoreError) {
       // Storage can be unavailable after the forward POST. Only restore
       // this staging project's known baseline. A rescue never earns proof.
+      if (!waited) await sleep(10_000);
       const baseline = ids.get(original)!;
       while (Date.now() < started + 360_000 && requests.vercel < 500) {
         try {

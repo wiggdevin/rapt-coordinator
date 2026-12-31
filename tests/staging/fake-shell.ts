@@ -7,6 +7,7 @@ export class FakeShell {
   delay = 2;
   failAfterPromote = false;
   failAfterRollback = false;
+  expireAfterRestore = false;
   rollbacks = 0;
   starts: string[] = [];
   calls = 0;
@@ -51,6 +52,7 @@ export class FakeShell {
     }
     if (url.pathname === "/v7/deployments" && url.searchParams.get("projectId") === "prj_fixture") {
       this.starts.push(this.served);
+      if (this.expireAfterRestore && this.settlement) res.setHeader("x-fixture-timeout", "181");
       return json({ deployments: ["old", "prior", "olderB", "a", "b"].map((v, created) => ({
         meta: { shellVersion: v === "olderB" ? "b" : v.length === 1 ? v : undefined },
         projectId: "prj_fixture", uid: "dpl_" + v, created, readySubstate: "PROMOTED",

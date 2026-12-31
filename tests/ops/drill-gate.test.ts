@@ -517,6 +517,7 @@ it.each([
 }, 30000);
 
 it.each(["complete", "missing drill 08 proof", "simulated print", "other provider run", "missing receipt",
+  "other chaos run", "wrong chaos status", "passed", "failed", "not_run",
   "other chaos attempt", "other chaos commit", "missing race", "missing chaos proof", "simulated only", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
   "missing customer day", "obsolete metric", "expected failure in findings"])(
   "checks all three suites in one attempt — %s", async scenario => {
@@ -547,6 +548,9 @@ it.each(["complete", "missing drill 08 proof", "simulated print", "other provide
     if (scenario !== "simulated only") fixtures(scenario === "missing drill 08 proof" ? deletion : undefined, scenario);
     const file = join(cwd, "evidence", deletion + ".json");
     const evidence = JSON.parse(readFileSync(file, "utf8"));
+    if (scenario === "other chaos run") evidence.run_id = "456";
+    if (scenario === "wrong chaos status") evidence.status = "incomplete";
+    if (["passed", "failed", "not_run"].includes(scenario)) evidence.tests[scenario]++;
     if (scenario === "other chaos attempt") evidence.attempt = "1";
     if (scenario === "other chaos commit") evidence.commit_sha = "b".repeat(40);
     if (scenario === "missing race") evidence.private_races = 6;

@@ -6,9 +6,9 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { fitsDelete } from "./worker.js";
-import { started, emptyPrefix } from "./stores.js";
+import { started, emptyPrefix, reportListings, transport } from "./stores.js";
 import { StorageUnavailableError } from "../../src/storage/s3.js";
 import { FakeShell } from "./fake-shell.js";
 import { Client } from "pg";
@@ -202,12 +202,12 @@ async function run(overrides = {}, scan: boolean | "bridge" | "worker-loopback" 
   if (scan === true) {
     const fixture = join(build, "tests/staging/scan-fixture.js");
     writeFileSync(fixture, `
-      import { guard, cleanup, requests } from "./stores.js";
+      import { guard, cleanup, requests, failedResponse } from "./stores.js";
       import { publishRestoredCards } from "./postgres.js";
       guard();
       try {
         const result = await publishRestoredCards();
-        console.log(JSON.stringify({ result, requests }));
+        console.log(JSON.stringify({ result, requests, failedResponse }));
       } finally { await cleanup(); }
     `);
     return promisify(execFile)(process.execPath, [
@@ -247,6 +247,8 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   const { requests, removed } = JSON.parse(stdout);
   expect(shell.refused).toEqual(["GET", "POST"]);
   expect(shell.rollbacks).toBe(1);
+  expect(fake.requests.some(r => r.method === "PUT" &&
+    r.key.startsWith(prefix + "drill-04-ops-offline-litmus/incompatible/"))).toBe(true);
   expect(shell.starts).toEqual([initial, initial]);
   expect(shell.conflicts).toBe(5);
   expect(shell.served).toBe("a");
@@ -308,11 +310,21 @@ it.each(["a", "b"])("verifies recovery and shell settlement starting on %s", asy
   for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
 }, 30_000);
 
+it("drops the restore time allowance before the second shell drill", async () => {
+  shell.expireAfterRestore = true;
+  await expect(run()).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("drill-01-vercel-settlement") });
+  expect(shell.starts).toEqual(["a", "a"]);
+  expect(shell.refused).toEqual([]);
+  verifyCleanup();
+}, 30_000);
+
 it.each(["a", "b"])("restores %s after losing the rollback response", async initial => {
   shell.target = shell.served = initial;
   shell.failAfterRollback = true;
+  const start = Date.now();
   await expect(run()).rejects.toMatchObject({ code: 1 });
   expect(shell.rollbacks).toBe(1);
+  expect(Date.now() - start).toBeGreaterThanOrEqual(10_000);
   expect(shell.served).toBe(initial);
   expect(shell.target).toBe(initial);
   expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
@@ -362,6 +374,27 @@ it("retries a media cleanup DELETE after 503 even when the drill fails", async (
   verifyCleanup();
 }, 30_000);
 
+it("omits unexpected Content-Length values from the summary", async () => {
+  const file = join(cwd, "summary");
+  vi.stubEnv("GITHUB_STEP_SUMMARY", file);
+  vi.stubGlobal("fetch", async () => new Response(null, { headers: { "content-length": "unexpected" } }));
+  try {
+    await transport("logA").fetch(new Request("https://fixture.invalid/?prefix=sample"));
+    reportListings();
+    expect(readFileSync(file, "utf8")).toContain("logA last list Content-Length other");
+  } finally { vi.unstubAllGlobals(); vi.unstubAllEnvs(); }
+});
+
+it("stops a prefix clear at its own deadline and cancels the listing", async () => {
+  const list = vi.fn(async (_prefix, _versions, _marker, signal) => {
+    await once(signal, "abort");
+    throw new StorageUnavailableError();
+  });
+  await expect(emptyPrefix({ list, request: vi.fn() }, "edge", Date.now() + 50)).rejects.toThrow();
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(list.mock.calls[0]![3].aborted).toBe(true);
+});
+
 it("backs off across cleanup passes until all versions are confirmed absent", async () => {
   const waits: number[] = [];
   const versions = Array.from({ length: 11 }, (_, i) => ({ key: "control", versionId: String(i), deleted: false }));
@@ -372,7 +405,7 @@ it("backs off across cleanup passes until all versions are confirmed absent", as
       versions.splice(versions.findIndex(item => item.versionId === options?.query?.versionId), 1);
       return { status: 204, headers: new Headers(), body: "" };
     },
-  }, "witnessB", async ms => { waits.push(ms); });
+  }, "witnessB", undefined, async ms => { waits.push(ms); });
   expect(waits).toEqual([250, 500, 1000, 2000]);
   expect(versions).toHaveLength(0);
 });
@@ -403,7 +436,7 @@ it.each([[403, "GET"], [403, "POST"], [401, "POST"]] as const)("rejects an unrel
   expect(shell.refused).toContain(method);
   expect(shell.served).toBe("a");
   verifyCleanup();
-});
+}, 30_000);
 
 it("restores a without storage when forward and restore writes fail", async () => {
   fail = "storage";
@@ -582,17 +615,33 @@ if (pgPort) {
     expect(readFileSync(join(cwd, "ops"), "utf8")).toBe("prepare\ncleanup\n");
     expect(printCalls).toEqual([]);
   }, 15_000);
+  it("refuses a callback before uploading or printing", async () => {
+    await expect(worker({ PRINT_CALLBACK_BASE_URL: "https://fixture.invalid" })).rejects.toMatchObject({ code: 1 });
+    expect(readdirSync(cwd)).not.toContain("ops");
+    expect(printCalls).toEqual([]);
+  });
   it("rejects a non-sandbox endpoint before placing an order", async () => {
     await expect(worker({ PRODIGI_BASE_URL: "https://api.prodigi.com/v4.0" })).rejects.toMatchObject({ code: 1 });
     expect(printCalls).toEqual([]);
   });
-  it.each(["receipt", "witness", "cancel", "prepare", "begin", "generation", "delete", "cleanup"] as const)(
+  it.each(["receipt", "witness", "unwitnessed", "late", "budget", "db", "writer", "cancel", "prepare", "begin", "generation", "delete", "cleanup"] as const)(
     "withholds proof and cleans up on failed %s", async failure => {
       if (failure === "witness" || failure === "cancel") fail = failure;
-      await expect(worker(failure === "receipt" ? { FAIL_RECEIPT: "1" } : { FAIL_CHILD: failure }))
-        .rejects.toMatchObject({ code: 1, stdout: "" });
+      // The fault alone must withhold proof, even without the optional listing summary.
+      const result = worker({
+        FAIL_CHILD: failure, FAIL_RECEIPT: failure === "receipt" ? "1" : "",
+        ...(["late", "unwitnessed", "db", "writer"].includes(failure) && { GITHUB_STEP_SUMMARY: "" }),
+      });
+      await expect(result).rejects.toMatchObject({ code: 1, stdout: "" });
+      await expect(result).rejects.toMatchObject({ stderr: expect.not.stringContaining("sensitive connection detail") });
+      const opsByFailure: Record<string, string> = { receipt: "delete", generation: "begin", budget: "delete" };
+      const operation = opsByFailure[failure] ?? failure;
+      if (["prepare", "begin", "delete", "cleanup"].includes(operation)) {
+        await expect(result).rejects.toMatchObject({ stderr: expect.stringContaining("private " + operation + "\n") });
+      }
       const ops = readFileSync(join(cwd, "ops"), "utf8").trim().split("\n");
       expect(ops.at(-1)).toBe("cleanup");
+      if (failure === "budget") expect(ops).toEqual(["prepare", "begin", "delete", "cleanup"]);
       if (failure === "delete") expect(ops).toEqual(["prepare", "begin", "delete", "delete", "cleanup"]);
       for (const op of ["prepare", "begin", "cleanup"]) expect(ops.filter(x => x === op).length).toBeLessThanOrEqual(1);
       expect(readdirSync(cwd)).not.toContain("summary");
@@ -600,7 +649,7 @@ if (pgPort) {
         expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
         expect(ops).not.toContain("delete");
       }
-      if (failure === "witness") expect(ops).not.toContain("delete");
+      if (failure === "witness" || failure === "unwitnessed") expect(ops).not.toContain("delete");
       if (failure === "prepare") expect(printCalls).toEqual([]);
       else expect(printCalls).toContain("POST /v4.0/orders/fixture/actions/cancel");
       verifyCleanup();
@@ -716,7 +765,7 @@ if (pgPort) {
     verifyCleanup();
   }, 30_000);
 
-  it.each(["ok", "retry", "limited", "proof", "undercount", "checkpoint", "occupied", "failure", "failure+delete", "warnings", "unavailable", "hash", "ledger", "generation", "bytes", "delete"])(
+  it.each(["ok", "retry", "limited", "proof", "undercount", "under-retry", "checkpoint", "occupied", "failure", "failure+delete", "warnings", "unavailable", "hash", "ledger", "generation", "bytes", "delete"])(
     "verifies the restored edge matrix and cleans only this attempt (%s)", async fault => {
       edgeFault = fault;
       const edge = buckets.edge!;
@@ -749,7 +798,8 @@ if (pgPort) {
         if (fault === "ledger") cards[1].ledger.seq--;
         if (fault === "generation") cards[0].generation++;
         const warnings = fault === "warnings" ? { rejected: 1 } : {};
-        console.log(JSON.stringify({ requests: fault === "undercount" ? 8 : 9, result: { warnings, cards } }));
+        if (fault === "under-retry") fs.writeSync(3, "R");
+        console.log(JSON.stringify({ requests: fault.startsWith("under") ? 8 : 9, result: { warnings, cards } }));
       `);
       const child = run({ ...postgres, R2_BUCKET_EDGE: "edge-staging-abcdef", EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/" }, !fullRunner);
       if (fault === "proof") {
@@ -768,7 +818,8 @@ if (pgPort) {
         expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
       } else if (["ok", "occupied", "retry"].includes(fault)) {
         const { stdout } = await child;
-        const { result, requests } = JSON.parse(stdout);
+        const { result, requests, failedResponse } = JSON.parse(stdout);
+        if (fault === "retry") expect(failedResponse).toBe("");
         const input = JSON.parse(readFileSync(join(cwd, "rapt-private/called"), "utf8"));
         expect(input).toMatchObject({ prefix: current, ledger: { epoch: 1, seq: 20 }, generation: 1 });
         expect(input.cards).toMatchObject(["before", "late"].map(id => ({

@@ -64,6 +64,8 @@ async function worker(callDeletion: CallDeletion) {
   env.DATABASE_DIRECT_URL = database;
   const db = new Client({ connectionString: database });
   const writer = new Client({ connectionString: database });
+  let disconnected = false;
+  for (const client of [db, writer]) client.on("error", () => { disconnected = true; });
   let queue: PostgresPrintQueue | undefined;
   let restriction: Restriction | undefined;
   let privateChecks: Pick<z.infer<typeof ticket>, "objects_and_versions_absent" | "receipt_provisional_while_vendor_outstanding"> | undefined;
@@ -86,16 +88,17 @@ async function worker(callDeletion: CallDeletion) {
       }
     }
   }
-  async function child(input: ChildRequest) {
+  async function child<T>(input: ChildRequest, schema: z.ZodType<T>) {
     try {
       const { requests: delta, result } = answer.parse(await attempt(input));
       requests.logA += delta.logA;
       requests.postgres += delta.postgres;
       if (input.op === "begin") assert(delta.postgres > 0);
       if (input.op === "delete") assert(delta.logA > 0 && delta.postgres > 0);
-      if (input.op === "cleanup") z.object({}).strict().parse(result);
-      return result;
+      return schema.parse(result);
     } catch {
+      // The queue can catch this error. Report only the fixed operation, never child output.
+      console.error("Provider drill failed: " + deletionName + " private " + input.op);
       childFailed = true;
       throw new Error("Deletion bridge failed");
     }
@@ -110,7 +113,7 @@ async function worker(callDeletion: CallDeletion) {
     await db.query(`INSERT INTO ${table} VALUES ($1,1,'working')`, [orderId]);
     const complete = (state: string) => writer.query(
       `UPDATE ${table} SET state=$3 WHERE id=$1 AND generation=$2 AND state='working'`, [orderId, identity.generation, state]);
-    const art = artwork.parse(await child({ ...identity, op: "prepare" }));
+    const art = await child({ ...identity, op: "prepare" }, artwork);
     assert(new URL(art.artworkUrl).href.startsWith(`https://${scope}${orderId}/`));
     const vendor = new ProdigiFulfillmentAdapter({
       sandbox: true, timeoutMs: 15000,
@@ -125,8 +128,8 @@ async function worker(callDeletion: CallDeletion) {
       deletionDispatcher: {
         async dispatchDeletionTicket(vendorOrderId) {
           assert(restriction);
-          const { ticketId, expectedCompletionDays, ...checks } = ticket.parse(
-            await child({ ...identity, op: "delete", vendor: "prodigi", vendorOrderId, ledger: restriction }));
+          const { ticketId, expectedCompletionDays, ...checks } = await child(
+            { ...identity, op: "delete", vendor: "prodigi", vendorOrderId, ledger: restriction }, ticket);
           privateChecks = checks;
           return { ticketId, expectedCompletionDays };
         },
@@ -144,8 +147,8 @@ async function worker(callDeletion: CallDeletion) {
         saved = { order, acceptedAt: new Date(), disposition: "cleanup" };
         try {
           assert.equal((await queue?.stats())?.active, 1);
-          const { generation } = z.object({ generation: z.literal(identity.generation + 1) }).strict()
-            .parse(await child({ ...identity, op: "begin" }));
+          const { generation } = await child({ ...identity, op: "begin" },
+            z.object({ generation: z.literal(identity.generation + 1) }).strict());
           assert.equal((await db.query(`UPDATE ${table} SET state='DELETING', generation=$2
             WHERE id=$1 AND state='working'`, [orderId, generation])).rowCount, 1);
           const { entry, witnessed } = await open(deletionName).ledger.recordRestriction({
@@ -171,7 +174,7 @@ async function worker(callDeletion: CallDeletion) {
     for (;;) {
       const stats = await queue.stats();
       if (!stats.active && !stats.pending && !stats.retrying) {
-        assert(!stats.dead && !childFailed && submitted && fenced && cancelSent && cancelled && outstanding && privateChecks);
+        assert(!disconnected && !stats.dead && !childFailed && submitted && fenced && cancelSent && cancelled && outstanding && privateChecks);
         if (env.GITHUB_STEP_SUMMARY) {
           const { rows } = await db.query("SELECT listing FROM drill_deletion_runs WHERE order_id=$1", [orderId]);
           const data = listing.parse(rows[0]?.listing);
@@ -187,7 +190,7 @@ async function worker(callDeletion: CallDeletion) {
   } finally {
     try {
       try { await queue?.stop(); }
-      finally { await child({ ...identity, op: "cleanup" }); }
+      finally { await child({ ...identity, op: "cleanup" }, z.object({}).strict()); }
     } finally {
       try { if (queue) await db.query(`DROP SCHEMA ${schema} CASCADE`); }
       finally {
@@ -195,6 +198,7 @@ async function worker(callDeletion: CallDeletion) {
         if (previous === undefined) delete env.DATABASE_DIRECT_URL;
         else env.DATABASE_DIRECT_URL = previous;
         await Promise.all([writer.end(), db.end()]);
+        assert(!disconnected);
       }
     }
   }

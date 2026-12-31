@@ -24,13 +24,11 @@ The Lead's rule for this case:
   default, and the operator is to be alerted.
 
 **Today no protected operation does all of this**
-([superseding the receipt](#superseding-the-receipt)). The exported fence saves
-its first receipt during finalization. Its receipts have no revision number. The
-separate in-memory deletion store creates a `PROVISIONAL` revision at initiation
-and records incidents. No protected production operation exists. Checked on
-2026-12-31 against `rapt-private` `main` `ec48dfa`, which has `rapt-private`
-PR 14 (corrected receipt email). `rapt-private` PRs 4, 5 and 9 closed without
-merging.
+([superseding the receipt](#superseding-the-receipt)). The pinned fence
+writes `PROVISIONAL` revision 1 at `beginDeletion`, before the ledger witness.
+The PostgreSQL store keeps revision history and records findings that
+contradict a `FINAL`. The orphan scan can record and remove files and
+supersede that receipt. It cannot issue the corrected `FINAL`.
 
 ## How you notice
 
@@ -38,7 +36,7 @@ Act on any one of these.
 
 | You see | It means |
 | --- | --- |
-| On `main`: `Orphaned internal objects/versions/multiparts found for X; refusing FINAL receipt`, and the receipt already says `FINAL` | Files are in our storage now. |
+| `OrphanedMediaError` or a finding in `scanForOrphans` after a `FINAL` | Storage evidence conflicts with that revision. Investigate even if the scan removed the files. |
 | A vendor, a team member or the customer says a copy still exists | Someone may hold a copy. |
 
 ## Safe to do
@@ -65,9 +63,9 @@ confirmation frozen. See
      whether the customer was emailed it
    - each action from here on, with its time
 
-   No durable place holds this record yet. The in-memory store's incidents hold
-   only a revision number, a time, copy IDs and a file count, and a restart
-   loses them. Ask the Lead where the record goes and keep it private. Order
+   The PostgreSQL `deletion_incidents` row identifies the affected revision,
+   detection time, external copy IDs and leftover count. It does not hold the
+   full response history. Keep the rest in a protected incident record. Order
    IDs, receipt IDs (treat them like order IDs), storage keys and vendor asset
    IDs stay in protected storage. Never put them in this repository, a pull
    request or chat. **Never save the found file as evidence.** That makes one
@@ -98,9 +96,10 @@ confirmation frozen. See
 ## Superseding the receipt
 
 The old `FINAL` revision stays unchanged, and a new `PROVISIONAL` revision
-supersedes it. Only a protected operation may write that, and today there is
-none. Write in the incident record which `FINAL` revision it supersedes, or is
-to supersede.
+supersedes it. Check which `FINAL` revision the finding contradicts and
+whether the store already recorded a superseding revision. Record both
+numbers when available. No protected production operation can run the
+correction yet.
 
 - **Wherever the copy is:** leave the `FINAL` receipt as it is, write in the
   incident record that it is wrong, and escalate. Do not edit the receipt.

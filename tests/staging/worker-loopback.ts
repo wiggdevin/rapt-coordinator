@@ -1,12 +1,34 @@
 import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
+import { Client } from "pg";
+import { TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { cleanup, open, requests } from "./stores.js";
 import { FailedDelete } from "./private.js";
 import { workerDrills } from "./worker.js";
 
 // Only the local test starts this entry point. No staging bridge or secrets.
 assert(process.env.FAKE_PORT && process.env.PRODIGI_API_KEY === "synthetic");
+// Change just the acknowledgement, leaving independent readbacks intact.
+if (process.env.FAIL_CHILD === "unwitnessed") {
+  const record = TwoPhaseLedger.prototype.recordRestriction;
+  TwoPhaseLedger.prototype.recordRestriction = async function (input) {
+    return Object.assign(await record.call(this, input), { witnessed: false });
+  };
+}
+if (["late", "db", "writer"].includes(process.env.FAIL_CHILD ?? "")) {
+  Client.prototype.query = new Proxy(Client.prototype.query, {
+    apply(query, client, args) {
+      const result = Reflect.apply(query, client, args);
+      const completed = args[1]?.[2] === "completed";
+      if ((process.env.FAIL_CHILD === "db" && String(args[0]).includes("SET state='DELETING'")) ||
+          (process.env.FAIL_CHILD === "writer" && completed)) {
+        queueMicrotask(() => client.emit("error", new Error("sensitive connection detail")));
+      }
+      return process.env.FAIL_CHILD === "late" && completed ? result.then((row: object) => ({ ...row, rowCount: 1 })) : result;
+    },
+  });
+}
 const calls: string[] = [];
 let original: { seq: number; headHash: string } | undefined;
 const run = workerDrills(async input => {
@@ -14,6 +36,9 @@ const run = workerDrills(async input => {
   assert.equal(input.generation, 1);
   calls.push(input.op);
   appendFileSync(join(process.env.RUNNER_TEMP!, "ops"), input.op + "\n");
+  if (input.op === "delete" && process.env.FAIL_CHILD === "budget") {
+    throw new FailedDelete({ logA: 38, postgres: 1500 });
+  }
   if (input.op === "delete" && (process.env.FAIL_CHILD === "delete" ||
       (process.env.FAIL_CHILD === "once" && calls.filter(op => op === "delete").length === 1))) {
     throw new FailedDelete({ logA: 38, postgres: 200 });

@@ -113,7 +113,8 @@ export function edgeStore(prefix: string) {
   return {
     store: new R2ObjectStore(r2, runtime),
     fetch: runtime.fetch,
-    clear: () => emptyPrefix(new S3Client(r2, transport("edge", undefined, true)), "edge"),
+    clear: () => emptyPrefix(new S3Client(r2, transport("edge", undefined, true)), "edge",
+      Math.min(Date.now() + 45_000, started + 480_000)),
   };
 }
 
@@ -125,21 +126,23 @@ async function clean(provider: Provider) {
 }
 
 export async function emptyPrefix(client: Pick<S3Client, "list" | "request">, provider: keyof typeof removed,
-  pause: (ms: number) => Promise<void> = sleep) {
+  deadline = started + 570_000, pause: (ms: number) => Promise<void> = sleep) {
+  const signal = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
   const versions = provider === "witnessB";
   let backoff = 250;
   let lastError: unknown;
   let remaining: number | undefined;
-  while (Date.now() < started + 570_000 && requests[provider] < 1999) {
+  while (Date.now() < deadline && requests[provider] < 1999) {
     try {
-      const objects = await client.list("", versions);
+      const objects = await client.list("", versions, undefined, signal);
       remaining = objects.length;
       if (!remaining) return;
       let permanent = false;
       for (const { key, versionId } of objects) {
+        if (Date.now() >= deadline) break;
         if (versions && !versionId) throw new Error("Missing version");
         try {
-          await client.request("DELETE", key, { query: versionId ? { versionId } : {} });
+          await client.request("DELETE", key, { signal, query: versionId ? { versionId } : {} });
           removed[provider]++;
           remaining--;
         } catch (error) {
@@ -153,7 +156,7 @@ export async function emptyPrefix(client: Pick<S3Client, "list" | "request">, pr
       lastError = error;
       if (!(error instanceof StorageUnavailableError)) break;
     }
-    await pause(Math.min(backoff, Math.max(0, started + 570_000 - Date.now())));
+    await pause(Math.min(backoff, Math.max(0, deadline - Date.now())));
     backoff = Math.min(2000, backoff * 2);
   }
   console.log(JSON.stringify({ provider, unconfirmed: remaining ?? "unknown" }));

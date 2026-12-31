@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { callDeletion, edgeChildDiagnostic, privateDrill } from "./private.js";
+import { callDeletion, edgeChildDiagnostic, FailedDelete, privateDrill } from "./private.js";
 
 const root = process.cwd();
 let temp: string;
@@ -34,7 +34,7 @@ it("isolates the edge child and counts its requests", async () => {
     console.log(JSON.stringify({ requests: 3, result }));
   `);
   const counts = { edge: 1 };
-  expect(await privateDrill("edge", { run: 1 }, counts)).toEqual({ run: 1 });
+  expect(await privateDrill("edge", { run: 1 }, counts)).toEqual({ result: { run: 1 }, requests: 3, retries: 0 });
   expect(counts).toEqual({ edge: 4 });
 });
 
@@ -161,6 +161,14 @@ it("keeps only attempt counts when delete exits without stdout", async () => {
     .rejects.toMatchObject({ requests: { logA: 1, postgres: 1 } });
 });
 
+it.each(["process.exit(2)", 'console.log("partial"); process.exitCode = 1'])(
+  "does not retry delete after %s", async code => {
+    writeFileSync("rapt-private/dist/drills/deletion.js", 'require("node:fs").readFileSync(0);' + code);
+    const result = callDeletion({ op: "delete", orderId: "fixture", generation: 1 });
+    await expect(result).rejects.toThrow(/^Private drill failed$/);
+    await expect(result).rejects.not.toBeInstanceOf(FailedDelete);
+  });
+
 it("does not report other errors or deletion stderr as edge diagnostics", async () => {
   const diagnostic = "Edge drill failed: Unexpected error";
   expect(edgeChildDiagnostic(new Error(diagnostic))).toBeUndefined();
@@ -210,7 +218,7 @@ it.each([false, true])("counts one extra public read on a 429 (persistent=%s)", 
         console.log(JSON.stringify({ requests: 1, result: { status: response.status } })));
     `);
     const counters = { edge: 0 };
-    expect(await privateDrill("edge", {}, counters)).toEqual({ status: persistent ? 429 : 200 });
+    expect(await privateDrill("edge", {}, counters)).toEqual({ result: { status: persistent ? 429 : 200 }, requests: 1, retries: 1 });
     expect(calls).toBe(2);
     expect(counters.edge).toBe(2);
   } finally {

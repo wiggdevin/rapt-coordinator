@@ -237,6 +237,8 @@ It sends one active and one withdrawn card to the pinned private script.
 The script uses the ledger’s R2 key pair and writes only under this attempt’s
 `drills/<run-id>-<attempt>/providers/drill-10/` in `R2_BUCKET_EDGE`.
 The runner clears and verifies that prefix before and after the drill.
+Each clear has up to 45 seconds. Both edge and agent cleanup stop by second
+480 so Log A and Witness B can finish cleanup by second 570.
 The child has 60 seconds to publish and scan. Public GETs through
 `EDGE_PUBLIC_BASE_URL` retry HTTP 429 once within their deadline when the delay
 is at most two seconds. A second
@@ -245,10 +247,13 @@ and hashes the allowed bundle downloaded from the public address.
 
 Drill 04 records the initial labeled deployment, promotes b if needed,
 and tries a signed rollback to a against two independent ledgers.
-The first has a witnessed edition requiring 2.0.0 and must refuse a.
+The first has a witnessed edition requiring 2.0.0 and must refuse a without
+contacting Vercel or leaving a lease behind.
 The second requires 1.0.0 and must witness the rollback epoch.
-It checks the public response and restores the original deployment on exit.
-Check the live alias manually after an interruption or failed restoration.
+It checks the public response and attempts to restore the original deployment.
+After a failure the runner waits ten seconds before rechecking the alias.
+A delayed request could still arrive later. Verify the live alias after any
+failure or interruption.
 Rollback settlement belongs to drill 04. Only the simulated suite covers
 a provider timeout and a job that stays stale for three minutes, because
 neither condition can be triggered reliably on the real provider.
@@ -276,7 +281,7 @@ neither condition can be triggered reliably on the real provider.
 | 07 | `witness_ahead` | Witness B retained a confirmed head missing from Log A. |
 | 07 | `recovery_blocked` | Reconstruction refused the truncated Log A history and persisted an audit fence. |
 | 07 | `grant_blocked` | A fresh writer honored the Log A fence and wrote no grant. |
-| 08 | `worker_fenced` | Postgres prevented the active worker from completing work for the deleted generation. |
+| 08 | `worker_fenced` | In the drill's disposable generation table, Postgres blocked a stale completion by the active worker. |
 | 08 | `delete_restriction_witnessed` | Witness B confirmed the deletion restriction in Log A. |
 | 08 | `objects_and_versions_absent` | Fresh R2 listings found no remaining targeted object, version or multipart upload under the staging and final prefixes. |
 | 08 | `receipt_provisional_while_vendor_outstanding` | The Postgres receipt stayed `PROVISIONAL` while the print vendor's deletion was outstanding. Vendor confirmation is not part of this drill. |
@@ -287,7 +292,7 @@ neither condition can be triggered reliably on the real provider.
 | 09 | `agent_denied_edge` | R2 denied access to edge storage (`edgeStorage`, `r2-edge`). Drill 10 still requires edge delivery. |
 | 09 | `authorized_controls_passed` | Agent controls succeeded on their own targets and shop controls succeeded on the four buckets and staging project. |
 | 09 | `evidence_redacted` | Before writing its proofs, the provider step screened the evidence for the protected settings of those five providers and found none. The provider step repeats the check on the written proofs before the gate. |
-| 10 | `restored_restrictions_enforced` | Edge delivery denied restricted cards after Postgres recovery from Log A and Witness B. |
+| 10 | `restored_restrictions_enforced` | Edge delivery denied the restricted card after Postgres recovery from Log A and Witness B. |
 | 10 | `allowed_scan_resolves` | Edge delivery returned the expected content for an allowed card after recovery. |
 
 ## Reading evidence
