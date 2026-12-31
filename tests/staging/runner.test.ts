@@ -174,8 +174,9 @@ const pgPort = process.env.RAPT_TEST_PG_PORT;
 if (!pgPort) console.warn("Skipping loopback Postgres drills 03, 05 and 08 without RAPT_TEST_PG_PORT");
 if (pgPort) {
   const postgres = { PGHOST: "127.0.0.1", PGPORT: pgPort, PGDATABASE: "drills", PGUSER: "postgres" };
-  const worker = (settings = {}) => run({ ...postgres, PRODIGI_API_KEY: "synthetic",
-    PRINT_ASSET_ALLOWED_HOSTS: "example.invalid/print/", GITHUB_STEP_SUMMARY: join(cwd, "summary"), ...settings }, "worker-loopback");
+  const media = "synthetic.r2.cloudflarestorage.com/media-staging-abcdef/";
+  const worker = (settings = {}) => run({ ...postgres, PRODIGI_API_KEY: "synthetic", R2_BUCKET_MEDIA: "media-staging-abcdef",
+    PRINT_ASSET_ALLOWED_HOSTS: media + "drills/123-2/orders/", GITHUB_STEP_SUMMARY: join(cwd, "summary"), ...settings }, "worker-loopback");
   it("fences a paused submit and cancels the accepted order through pg-boss", async () => {
     const { stdout } = await worker();
     const { checks, requests, calls } = JSON.parse(stdout);
@@ -198,6 +199,21 @@ if (pgPort) {
     expect(fake.requests.some(r => r.method === "PUT" && /drill-08.*log\/seq-0+2.json/.test(r.key))).toBe(true);
     verifyCleanup();
   }, 30_000);
+  it.each(["", "drills/123-1/orders/"])("rejects a missing run scope before preparing media (%s)", async folder => {
+    await expect(worker({ PRINT_ASSET_ALLOWED_HOSTS: media + folder })).rejects.toMatchObject({ code: 1 });
+    expect(readdirSync(cwd)).not.toContain("ops");
+    expect(printCalls).toEqual([]);
+  }, 15_000);
+  it("runs media cleanup when Postgres refuses the connection before prepare", async () => {
+    await expect(worker({ PGOPTIONS: "-c invalid_drill_setting=1" })).rejects.toMatchObject({ code: 1, stdout: "" });
+    expect(readFileSync(join(cwd, "ops"), "utf8")).toBe("cleanup\n");
+    expect(printCalls).toEqual([]);
+  }, 15_000);
+  it("cleans up without submitting another order's artwork in the same run", async () => {
+    await expect(worker({ WRONG_ORDER: "1" })).rejects.toMatchObject({ code: 1, stdout: "" });
+    expect(readFileSync(join(cwd, "ops"), "utf8")).toBe("prepare\ncleanup\n");
+    expect(printCalls).toEqual([]);
+  }, 15_000);
   it("rejects a non-sandbox endpoint before placing an order", async () => {
     await expect(worker({ PRODIGI_BASE_URL: "https://api.prodigi.com/v4.0" })).rejects.toMatchObject({ code: 1 });
     expect(printCalls).toEqual([]);
