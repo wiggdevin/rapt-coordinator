@@ -4,7 +4,7 @@ For the first runs of the "Staging drills" workflow. The full rules are in
 [Staging drills](../ops/STAGING-DRILLS.md). For a red step, use
 [A failed staging drill](failed-staging-drill.md).
 
-Checked on 2026-12-31 against `main` `ef5476e`, PR 7 `b1a0174` and PR 9
+Checked on 2026-12-31 against `main` `ef5476e`, PR 7 `8b8dbad` and PR 9
 `9df9aad`. The red output below comes from running the simulated suites locally.
 No live suite was run and nothing was dispatched.
 
@@ -99,14 +99,11 @@ each needs.
 A suite with failed tests also prints `test step did not succeed`,
 `<path> failed` and `unsuccessful or inconsistent report`.
 
-**Once #9 lands** there is more red:
-
-- `live` and `all` print `tests/storage/live/staging.test.ts test #1 failed` and
-  `test #2 failed`. `staging` then needs `WAL_CHECKPOINT_LEDGER_ID` and
-  `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, and the workflow passes neither. The workflow
-  needs a change.
-- Unless PR 7's imports are updated, `drill-10` test 4 and `load/findings` test 3
-  fail too, with their count lines. #9 moves a test cipher that PR 7 imports.
+**Once #9 lands**, `live` and `all` also print
+`tests/storage/live/staging.test.ts test #1 failed` and `test #2 failed`.
+`staging` then needs `WAL_CHECKPOINT_LEDGER_ID` and
+`WAL_CHECKPOINT_PUBLIC_KEY_PEM`, and the workflow passes neither. The workflow
+needs a change.
 
 **Anything else is new.** That includes another file or test number,
 `unhandled error`, `retried`, `unexpected skip/todo`,
