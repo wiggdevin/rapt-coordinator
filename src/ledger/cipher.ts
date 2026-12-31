@@ -27,8 +27,8 @@ export class AesGcmPayloadCipher implements PayloadCipher {
   readonly #active: string;
   readonly #environment: string;
 
-  constructor(keys: Buffer | ReadonlyMap<string, Buffer>, environment: "staging" | "production", active = "default") {
-    if (environment !== "staging" && environment !== "production") throw new RecoveryFailClosedError("Cipher environment required");
+  constructor(keys: Buffer | ReadonlyMap<string, Buffer>, environment: "local" | "staging" | "production", active = "default") {
+    if (environment !== "local" && environment !== "staging" && environment !== "production") throw new RecoveryFailClosedError("Cipher environment required");
     this.#environment = environment;
     this.#active = active;
     for (const [kid, key] of Buffer.isBuffer(keys) ? new Map([[active, keys]]) : keys) {
@@ -65,15 +65,5 @@ export class AesGcmPayloadCipher implements PayloadCipher {
     } catch {
       throw new PayloadDecryptionError();
     }
-  }
-}
-
-export class PlaintextTestCipher implements PayloadCipher {
-  encrypt(plaintext: string) { return plaintext; }
-  decrypt(ciphertext: string) {
-    try {
-      if (JSON.parse(ciphertext)?.alg !== "aes-256-gcm") return ciphertext;
-    } catch {}
-    throw new PayloadDecryptionError();
   }
 }
