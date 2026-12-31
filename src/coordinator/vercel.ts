@@ -481,11 +481,6 @@ export class SerializedShellCoordinator {
 
     // Re-check ledger withdrawal precedence AFTER witnessed COMMIT before reporting LIVE_VERIFIED!
     const postCommitState = await this.ledger.reconstruct();
-    if (postCommitState.withdrawnEditions.has(approval.edition_id)) {
-      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
-      throw new PublicationRejectedError(`Edition ${approval.edition_id} withdrawn concurrently during COMMIT; never LIVE_VERIFIED.`);
-    }
-
     // Step 4: Idempotent primary DB activation & approval consumption
     await params.primary.activatePointerAndConsumeApproval({
       editionId: approval.edition_id,
@@ -496,7 +491,13 @@ export class SerializedShellCoordinator {
       approvalId: approval.approval_id,
     });
 
+    if (!await params.primary.isPointerActivatedAndApprovalConsumed(approval.approval_id)) {
+      throw new SettlementFreezeError("Primary activation unconfirmed. Lease retained.");
+    }
     await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
+    if (postCommitState.withdrawnEditions.has(approval.edition_id)) {
+      throw new PublicationRejectedError(`Edition ${approval.edition_id} withdrawn concurrently during COMMIT; never LIVE_VERIFIED.`);
+    }
     return {
       status: "LIVE_VERIFIED",
       ledgerSeq: commit.entry.seq,
@@ -543,16 +544,26 @@ export class SerializedShellCoordinator {
 
     // Step 3: MANDATORY §2.2 Global Gate — inspect atomic decision mutex for intent.op_id
     const decObj = await this.ledger.getDecision(intent.op_id);
-    if (decObj && decObj.record.decision === "COMMIT") {
+    let state = await this.ledger.reconstruct();
+    if (decObj?.record.decision === "COMMIT") {
+      // A delayed holder can seal a COMMIT after step 2. Do not invite
+      // primary activation until the exact pointer is witnessed.
+      if (state.pendingLogACommits.has(intent.op_id)) {
+        const retry = await this.ledger.reconcilePendingDecisions(intent.expected_epoch);
+        reconciled.drivenCommits.push(...retry.drivenCommits);
+        state = await this.ledger.reconstruct();
+      }
+      const payload = await this.ledger.getProposalPayload(intent.op_id);
+      const pointer = typeof payload?.edition_id === "string" ? state.editions.get(payload.edition_id) : undefined;
+      if (state.pendingLogACommits.has(intent.op_id) || !pointer || !pointer.approval_id ||
+          pointer.approval_id !== payload?.approval_id || pointer.bundle_sha256 !== payload.bundle_sha256 ||
+          !state.consumedApprovals.has(pointer.approval_id)) {
+        throw new SettlementFreezeError("COMMIT not confirmed for this pointer. Lease retained.");
+      }
       let verifiedActivated = false;
       if (params.primaryDbRecovered) {
         if (params.primary) {
-          const propPayload = await this.ledger.getProposalPayload(intent.op_id);
-          const committedApprovalId =
-            typeof propPayload?.approval_id === "string" ? propPayload.approval_id : undefined;
-          verifiedActivated = committedApprovalId
-            ? await params.primary.isPointerActivatedAndApprovalConsumed(committedApprovalId)
-            : false;
+          verifiedActivated = await params.primary.isPointerActivatedAndApprovalConsumed(pointer.approval_id);
         } else {
           verifiedActivated = Boolean(params.primaryPointerActivatedAndApprovalConsumed);
         }

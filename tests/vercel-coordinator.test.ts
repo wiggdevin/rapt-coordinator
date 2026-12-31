@@ -161,6 +161,7 @@ describe.each([
 
     expect(vercel.productionDeploymentId).toBe("dpl-A"); // Cleanly reverted!
     expect(await coord.readLease()).toBeNull();
+    expect(JSON.parse((await store.get(SHELL_LEASE_KEY))!.body).state).toBe("released");
     expect((await ledger.getDecision("op-fwd-1"))?.record.decision).toBe("ABORT");
   });
 
@@ -388,6 +389,7 @@ describe.each([
 
     expect(vercel.productionDeploymentId).toBe("dpl-A"); // Shell rolled back cleanly!
     expect(await coord.readLease()).toBeNull();
+    expect(JSON.parse((await store.get(SHELL_LEASE_KEY))!.body).state).toBe("released");
     const dec = await ledger.getDecision("op-fwd-postprop");
     expect(dec?.record.decision).toBe("ABORT");
     expect(dec?.record.ref_seq).toBeDefined();
@@ -509,4 +511,105 @@ it("recovers a lost lease ACK and fences a stale release without DELETE", async 
   await expect(releaseLease(logA, SHELL_LEASE_KEY, 1, first.etag)).rejects.toBeInstanceOf(PreconditionFailedError);
   expect(await coord.readLease()).toEqual(second);
   expect(fake.requests.some((r) => r.method === "DELETE")).toBe(false);
+});
+
+function publication() {
+  const { fake, logA, witnessB, cipher } = fakeStores();
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  const provider = new FakeVercelApiClient();
+  const coord = new SerializedShellCoordinator("fixture", provider, logA, ledger);
+  let consumed = false;
+  const primary: PrimaryPublicationAdapter = {
+    async validatePreconditions() { return { ok: true }; },
+    async activatePointerAndConsumeApproval(p) {
+      expect(await coord.readLease()).not.toBeNull();
+      consumed = p.approvalId === "approval" && p.editionId === "ed" && p.bundleSha256 === sha256Hex("bundle");
+    },
+    async isPointerActivatedAndApprovalConsumed() { return consumed; },
+    async revertEditionPointersBeforeShellRollback() {},
+  };
+  const forward = () => coord.executeForwardPublication({
+    holderId: "owner", tokenId: "tok-old", token: "tok-old", opId: "forward", intentId: "intent",
+    minShellVersion: "1.0.0", publicationRev: 1, pollIntervalMs: 0, retryBackoffMs: 0, primary,
+    approval: {
+      approval_id: "approval", edition_id: "ed", release_epoch: 1, git_sha: "abc1234", deployment_id: "dpl-B",
+      env_config_digest: sha256Hex("env"), bundle_sha256: sha256Hex("bundle"), release_rev: 1, rights_rev: 1,
+      receipt_id: "receipt", proposer_id: "author", approver_id: "owner", pre_signed_rollback_targets: ["dpl-A"],
+      nonce: "nonce", expires_at: new Date(Date.now() + 3600000).toISOString(), signature: "fixture",
+    },
+  });
+  const recover = () => coord.recoverOrEmergencyRollback({
+    newHolderId: "owner", newTokenId: "tok-new", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
+    rollbackTargetShellVersion: "1.0.0", primaryDbRecovered: true, primaryPointerActivatedAndApprovalConsumed: true,
+    activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
+  });
+  return { fake, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+}
+
+it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
+  const { fake, ledger, provider, coord, primary, forward, consumed } = publication();
+  const commit = ledger.commitGrant.bind(ledger);
+  ledger.commitGrant = async params => {
+    const result = await commit(params);
+    await ledger.recordRestriction({ op_type: "WITHDRAW_EDITION", epoch: 1, op_id: "withdraw", payload: { edition_id: "ed" } });
+    return result;
+  };
+  if (mode !== "success") primary.activatePointerAndConsumeApproval = async () => {
+    if (mode === "throws") throw new Error("primary unavailable");
+  };
+  await expect(forward()).rejects.toThrow();
+  expect(consumed()).toBe(mode === "success");
+  expect((await coord.readLease()) !== null).toBe(mode !== "success");
+  expect((await ledger.reconstruct()).withdrawnEditions.has("ed")).toBe(true);
+  expect(provider.productionDeploymentId).toBe("dpl-B");
+  expect(fake.requests.some(r => r.method === "DELETE")).toBe(false);
+});
+
+it.each(["repaired", "pending", "inactive"])("rechecks a late COMMIT before rollback (%s)", async mode => {
+  const { ledger, coord, fake, forward, recover, provider } = publication();
+  ledger.commitGrant = async () => { throw new Error("pause"); };
+  await expect(forward()).rejects.toThrow("pause");
+  const reconcile = ledger.reconcilePendingDecisions.bind(ledger);
+  let calls = 0;
+  ledger.reconcilePendingDecisions = async epoch => {
+    if (++calls === 1) {
+      const result = await reconcile(epoch);
+      await ledger.writeAtomicDecision({ op_id: "forward", decision: "COMMIT", ref_seq: 1 });
+      return result;
+    }
+    return mode === "pending" ? { drivenCommits: [], drivenAborts: [] } : reconcile(epoch);
+  };
+  if (mode === "inactive") {
+    const reconstruct = ledger.reconstruct.bind(ledger);
+    ledger.reconstruct = async () => ({ ...await reconstruct(), editions: new Map() });
+  }
+  if (mode === "repaired") {
+    expect((await recover()).status).toBe("rolled_back");
+    expect(calls).toBe(2);
+    expect((await ledger.reconstruct()).pendingLogACommits.size).toBe(0);
+    expect(fake.requests.some(r => r.method === "DELETE")).toBe(false);
+  } else {
+    await expect(recover()).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(await coord.readLease()).not.toBeNull();
+    expect(provider.rollbackCalls).toEqual([]);
+  }
+});
+
+it("releases a live publication by a marker only", async () => {
+  const { fake, forward } = publication();
+  expect((await forward()).status).toBe("LIVE_VERIFIED");
+  expect(JSON.parse(fake.r2.get(SHELL_LEASE_KEY)!.body).state).toBe("released");
+});
+
+it("leaves a marker on a terminal failed promotion", async () => {
+  const { provider, forward, fake } = publication();
+  const promote = provider.promote.bind(provider);
+  provider.promote = async (...args) => {
+    const result = await promote(...args);
+    provider.lastAliasRequest!.jobStatus = "failed";
+    provider.productionDeploymentId = "dpl-A";
+    return result;
+  };
+  await expect(forward()).rejects.toBeInstanceOf(PublicationRejectedError);
+  expect(JSON.parse(fake.r2.get(SHELL_LEASE_KEY)!.body).state).toBe("released");
 });
