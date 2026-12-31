@@ -66,9 +66,9 @@ setup step is the one exception to the rule above on live credentials.
 - **A key that exists only in GitHub is a setup fault.** A saved GitHub secret
   cannot be read back. Escalate it.
 - Neither key can be revoked at a provider. For a leak, block and escalate.
-- Take a key out of the vault only to set its GitHub environment secret again.
-  The Lead or the owner does that, straight into GitHub. Never put a key in a
-  file, command or chat.
+- Take a key out of the vault only to set its GitHub environment secret again,
+  and never to overwrite a key that still works. The Lead or the owner does
+  that, straight into GitHub. Never put a key in a file, command or chat.
 
 ## Revoking a secret by hand
 
