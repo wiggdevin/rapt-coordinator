@@ -109,6 +109,9 @@ export function capture(snapshot: SerializedBaselineSnapshot, entries: LogAEntry
 
 export class Checkpoints {
   readonly #keys: CheckpointKeys;
+  // Two base64 encodings (binary slice, then AES envelope) still fit below 4 MiB.
+  protected readonly segmentBytes: number = 2 * 1024 * 1024;
+
   constructor(private readonly log: ConditionalObjectStore, private readonly cipher: PayloadCipher, keys: CheckpointKeys,
     private readonly warnSegments?: (sequence: number, count: number) => void) {
     if (!keys.ledgerId.trim() || keys.publicKey.type !== "public" || keys.publicKey.asymmetricKeyType !== "ed25519" ||
@@ -159,8 +162,7 @@ export class Checkpoints {
       decided: encode(operations.decided), restricted: encode(operations.restricted), open,
       editions: [...editions], copies: [...copies] }));
     const chunks: string[] = [];
-    // Two base64 encodings (binary slice, then AES envelope) still fit below 4 MiB.
-    const size = 2 * 1024 * 1024;
+    const size = this.segmentBytes;
     this.checkSegments(snapshot.checkpoint_seq, Math.ceil(data.length / size));
     for (let i = 0; i < data.length; i += size) {
       const body = this.cipher.encrypt(JSON.stringify(data.subarray(i, i + size).toString("base64")), chunkContext(op_id, epoch, chunks.length));

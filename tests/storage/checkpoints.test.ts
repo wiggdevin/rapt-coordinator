@@ -763,9 +763,16 @@ it.each(["outage", "conflict"])("keeps local refusal and retries fence persisten
     }
     return put(key, body);
   });
-  await expect(ledger.audit()).rejects.toThrow();
-  await expect.soft(ledger.proposeGrant(grant)).rejects.toThrow();
-  expect(attempts).toBeGreaterThan(1);
+  if (mode === "conflict") {
+    await expect(ledger.audit()).rejects.toThrow(/fork/);
+    expect(attempts).toBe(2);
+    expect(fake.r2.has("run/audit/fence.json")).toBe(true);
+  } else {
+    await expect(ledger.audit()).rejects.toBeInstanceOf(StorageUnavailableError);
+    expect(attempts).toBe(1);
+  }
+  await expect(ledger.proposeGrant(grant)).rejects.toThrow(/fork/);
+  expect(attempts).toBe(2);
   expect(fake.r2.has("run/audit/fence.json")).toBe(mode === "conflict");
   expect((await ledger.recordRestriction({ ...restrict, op_id: "safe" })).witnessed).toBe(false);
 });
@@ -939,8 +946,15 @@ it("refuses grants locally on a wrong payload key without fencing a sibling", as
   await expect(wrong.proposeGrant(grant)).rejects.toBeInstanceOf(PayloadDecryptionError);
   expect(events.filter(e => e.kind === "payload-key")).toEqual([{ kind: "payload-key", sequence: 2, size: 0 }]);
   expect(fake.r2.has("run/audit/fence.json")).toBe(false);
+  // Covering the restriction must first decrypt the unwitnessed proposal.
+  fake.failWrites = true;
+  await expect(open().ledger.proposeGrant({ ...grant, op_id: "pending" })).rejects.toBeInstanceOf(StorageUnavailableError);
+  fake.failWrites = false;
+  expect(JSON.parse(fake.r2.get("run/" + entryKey(4))!.body)).toMatchObject({ kind: "PROPOSE", op_id: "pending" });
+  expect((await witnessB.getHead())?.seq).toBe(3);
   const result = await wrong.recordRestriction({ ...restrict, op_id: "safe" });
-  expect(JSON.parse(fake.r2.get("run/" + entryKey(result.entry.seq))!.body).op_id).toBe("safe");
+  expect(result.witnessed).toBe(false);
+  expect(JSON.parse(fake.r2.get("run/" + entryKey(5))!.body)).toMatchObject({ kind: "RESTRICT", op_id: "safe" });
 
   // Even if subsequent reads work, replace the failed instance before granting.
   vi.spyOn(cipher, "decrypt").mockImplementation(correct.decrypt.bind(correct));
@@ -1011,3 +1025,20 @@ for (const status of [500, 503]) {
       expect(fake.r2.has("run/audit/fence.json")).toBe(false);
     });
 }
+
+it.each([31, 32, 64, 65])("checks segment limits before issuing %i segments", async count => {
+  const { logA, cipher, snapshot, entry, checkpoints, fake } = await signedFixture();
+  // Keep the real encoding, signing and upload path with 1 KiB slices.
+  class SmallSegments extends Checkpoints {
+    protected override readonly segmentBytes = 1024;
+  }
+  const warn = vi.fn();
+  const cp = new SmallSegments(logA, cipher, checkpoints, warn);
+  snapshot.deletedOrders.push("x".repeat((count - 1) * 1024));
+  fake.requests.length = 0;
+  const issuing = cp.prepare(snapshot, [entry], "issue", 1);
+  if (count > 64) await expect(issuing).rejects.toThrow(/64 supported segments/);
+  else expect((await issuing).chunks).toHaveLength(count);
+  expect(fake.requests).toHaveLength(count > 64 ? 0 : count);
+  expect(warn.mock.calls).toEqual(count < 32 ? [] : [[snapshot.checkpoint_seq, count]]);
+});

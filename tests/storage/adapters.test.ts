@@ -141,3 +141,11 @@ it("permits unsigned recovery only for an explicitly local namespace", () => {
   expect(() => readStorageConfig({ ...env, WITNESS_B_BUCKET: "history-production-local" })).toThrow(/mismatch/);
   expect(() => readStorageConfig({ ...env, WAL_CHECKPOINT_LEDGER_ID: "partial" })).toThrow(/PUBLIC_KEY_PEM/);
 });
+
+it.each(["staging", "production"])("rejects a local bucket component in %s", environment => {
+  const env = { ...testEnv(), RAPT_ENVIRONMENT: environment, R2_BUCKET_WAL: "log-" + environment,
+    WITNESS_B_BUCKET: "history-" + environment };
+  for (const name of ["R2_BUCKET_WAL", "WITNESS_B_BUCKET"] as const) {
+    expect(() => readStorageConfig({ ...env, [name]: env[name] + "-local" })).toThrow(/mismatch/);
+  }
+});
