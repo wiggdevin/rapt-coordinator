@@ -70,6 +70,57 @@ describe("the limits", () => {
     expect(await reads.close()).toBe(true);
   });
 
+  it("sends nothing more once one limit is spent, whichever it was", async () => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, new Response("12345678")), { bytes: 4 });
+    await expect((await reads.runtime.fetch(ask())).text()).rejects.toThrow(REACHED);
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    expect(sent).toBe(1);
+    await reads.close();
+  });
+
+  it("gives a place back once, however often a body is ended", async () => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, hanging().response()), { concurrent: 2 });
+    const first = (await reads.runtime.fetch(ask())).body!.getReader();
+    await reads.runtime.fetch(ask());
+    const pending = first.read();
+    await first.cancel();
+    await pending;
+    const more = [1, 2, 3].map(() => reads.runtime.fetch(ask()).catch(() => null));
+    await delay(20);
+    expect(sent).toBe(3);
+    await reads.close();
+    await Promise.all(more);
+  });
+
+  it("gives the place back and drops the body of an answer it cannot hand on", async () => {
+    let cancelled = 0;
+    const odd = () => ({
+      status: 999, headers: new Headers(), body: new ReadableStream({ cancel: () => void cancelled++ }),
+    }) as unknown as Response;
+    const reads = budget(async () => odd(), { concurrent: 1 });
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(RangeError);
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(RangeError);
+    expect(cancelled).toBe(2);
+    expect(await reads.close()).toBe(true);
+  });
+
+  it("neither sends nor counts an attempt that was given up while it waited for a place", async () => {
+    let sent = 0;
+    const reads = budget(async () => (sent++, new Response("{}")), { concurrent: 1, requests: 2 });
+    const first = await reads.runtime.fetch(ask());
+    const given = new AbortController();
+    const second = expect(reads.runtime.fetch(new Request(ask(), { signal: given.signal }))).rejects.toThrow("gave up");
+    given.abort(new Error("gave up"));
+    await first.text();
+    await second;
+    await (await reads.runtime.fetch(ask())).text();
+    expect(sent).toBe(2);
+    expect(reads.spent()).toBeNull();
+    await reads.close();
+  });
+
   it("keeps a request in flight until its body has been read", async () => {
     let sent = 0;
     const reads = budget(async () => (sent++, new Response("{}")), { concurrent: 2 });
@@ -109,6 +160,13 @@ describe("the deadline", () => {
     await expect((await reads.runtime.fetch(ask())).text()).rejects.toThrow();
     expect(await reads.close()).toBe(true);
     expect(seen.cancelled).toBe(1);
+  });
+
+  it("wakes a request that is waiting for a place", async () => {
+    const reads = budget(async () => hanging().response(), { concurrent: 1, milliseconds: 30 });
+    await reads.runtime.fetch(ask());
+    await expect(reads.runtime.fetch(ask())).rejects.toThrow(REACHED);
+    await reads.close();
   });
 
   it("drops the body of an answer that arrives past it", async () => {
@@ -157,6 +215,44 @@ describe("closing", () => {
     expect(await reads.close()).toBe(true);
     expect(seen.settled).toBe(2);
     expect((await both).map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+  });
+
+  it.each([0, 1, 2, 3, 4, 5, 6])("leaves no body behind when an answer is arriving, %i ticks in", async (ticks) => {
+    const { seen, response } = hanging(10);
+    let answer!: (response: Response) => void;
+    const reads = budget(() => new Promise((resolve) => {
+      answer = resolve;
+    }));
+    const asked = reads.runtime.fetch(ask()).catch(() => null);
+    await delay(0);
+    answer(response());
+    for (let i = 0; i < ticks; i++) await null;
+    expect(await reads.close()).toBe(true);
+    expect(seen.cancelled).toBe(1);
+    await asked;
+  });
+
+  it("does not let a body it cut short read as a whole one", async () => {
+    const half = () => new Response(new ReadableStream({
+      start: (controller) => controller.enqueue(new TextEncoder().encode("half")),
+    }));
+    const reads = budget(async () => half());
+    const during = expect((await reads.runtime.fetch(ask())).text()).rejects.toThrow();
+    const after = await reads.runtime.fetch(ask());
+    await delay(10);
+    await reads.close();
+    await during;
+    await expect(after.text()).rejects.toThrow();
+  });
+
+  it("leaves no timer behind", async () => {
+    const timers = () => process.getActiveResourcesInfo().filter((name) => name === "Timeout").length;
+    const before = timers();
+    const reads = budget(async () => new Response("{}"), { milliseconds: 60_000 });
+    const waited = expect(reads.sleep(60_000)).rejects.toThrow(REACHED);
+    await reads.close();
+    await waited;
+    expect(timers()).toBe(before);
   });
 
   it("returns only when every body it dropped is cancelled", async () => {

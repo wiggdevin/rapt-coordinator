@@ -8,7 +8,10 @@ export interface Limits {
   pages: number;
   /** Response bytes. */
   bytes: number;
-  /** Requests in flight, each until its response body has been read. */
+  /**
+   * Requests in flight, each until its response body has been read. A wait for a place runs against the
+   * storage client's timeout for the attempt, so callers keep to about this many at once.
+   */
   concurrent: number;
   /** One deadline for the whole run, from when the stores are built to the end of the last response. */
   milliseconds: number;
@@ -115,7 +118,7 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
     };
   }
 
-  /** Counts a response body and keeps its request in flight until it has all been read. */
+  /** Counts a response body and keeps its request in flight until it has all been read or `end` is called. */
   function read(body: ReadableStream<Uint8Array>, signal: AbortSignal, done: () => void) {
     const reader = body.getReader();
     const end = () => {
@@ -124,7 +127,7 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
       follow(reader.cancel());
     };
     open.add(end);
-    return new ReadableStream<Uint8Array>({
+    const counted = new ReadableStream<Uint8Array>({
       async pull(controller) {
         try {
           const chunk = await unlessAborted(reader.read(), signal);
@@ -147,6 +150,7 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
       },
       cancel: end,
     }, { highWaterMark: 0 });
+    return { body: counted, end };
   }
 
   async function send(request: Request): Promise<Response> {
@@ -156,8 +160,15 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
       if (attempt) held.delete(attempt);
       release();
     };
+    // close() waits for this, so that an answer is either handed over or dropped before it returns.
+    let settled!: () => void;
+    follow(new Promise<void>((resolve) => {
+      settled = resolve;
+    }));
     try {
       check();
+      // The client gave this attempt up while it waited for a place: nothing is sent or counted.
+      request.signal.throwIfAborted();
       if (++requests > limits.requests) stop("requests");
       const query = new URL(request.url).searchParams;
       if ((query.has("list-type") || query.has("versions")) && ++pages > limits.pages) stop("pages");
@@ -165,7 +176,6 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
       const copy = new Request(request, { signal });
       held.add(attempt = [request, copy]);
       const sent = inner(copy);
-      follow(sent);
       let response: Response;
       try {
         response = await unlessAborted(sent, signal);
@@ -175,18 +185,28 @@ export function budgeted(runtime: StorageRuntime, limits: Limits, closeGraceMs =
         if (late()) stop("time");
         throw error;
       }
-      if (late()) {
+      // Past the deadline, or the run was closed while the answer was on its way here.
+      if (closed || late()) {
         if (response.body) follow(response.body.cancel());
-        stop("time");
+        check();
       }
       if (!response.body) {
         done();
         return response;
       }
-      return new Response(read(response.body, signal, done), { status: response.status, headers: response.headers });
+      const counted = read(response.body, signal, done);
+      try {
+        return new Response(counted.body, { status: response.status, headers: response.headers });
+      } catch (error) {
+        // A status that cannot be handed on: its body is dropped with it.
+        counted.end();
+        throw error;
+      }
     } catch (error) {
       done();
       throw error;
+    } finally {
+      settled();
     }
   }
 
