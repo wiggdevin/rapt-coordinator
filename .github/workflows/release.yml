@@ -45,8 +45,8 @@ jobs:
         run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
-      - run: npm test -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/release-tests.json"
-      - name: Require all Postgres queue tests to pass
+      - run: npm test -- --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/release-tests.json"
+      - name: Require queue coverage and passing non-live tests
         run: node docs/ops/check-release-queue.mjs "$RUNNER_TEMP/release-tests.json"
       - run: npm run build
       - name: Pack compiled exports and checksum

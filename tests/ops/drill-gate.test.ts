@@ -42,6 +42,7 @@ function check(suite: string, success: boolean, step = "success", ref = "refs/he
   });
   expect(result.status, result.stderr).toBe(success ? 0 : 1);
   const summary = JSON.parse(readFileSync(join(cwd, "results/summary.json"), "utf8"));
+  expect(result.stdout.trimEnd().split("\n").at(-1)).toBe("deployment_gate: " + summary.deployment_gate);
   expect(summary.success).toBe(success);
   expect(summary.suite_requested).toBe(suite);
   expect(summary.commit_sha).toBe(commit);
@@ -67,6 +68,15 @@ function drill(file: string, body = pass.repeat(manifest[file]!.expected_passed)
   writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name, unresolved_guarantees: 0 }));
 }
 
+it.each(["config", "projects"])("rejects a vitest.%s override seen only by workers", async kind => {
+  const config = { test: { env: { RAPT_LIVE_STAGING: "0" } } };
+  writeFileSync(join(cwd, "vitest." + kind + ".mjs"), "export default " + JSON.stringify(kind === "projects" ? [config] : config));
+  writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header +
+    'it("sees override", () => expect(process.env.RAPT_LIVE_STAGING).toBe("0"));');
+  expect(await report("live")).toBe(0);
+  expect(check("live", false).stderr).toContain("RAPT_LIVE_STAGING");
+}, 15000);
+
 for (const suite of ["chaos", "live"]) {
   it.each([["missing", null], ["0", "0"], ["padded", " 1"]] as const)(suite + " red when flag is %s", async (_, flag) => {
     if (suite === "chaos") {
@@ -75,7 +85,7 @@ for (const suite of ["chaos", "live"]) {
       writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
     }
     expect(await report(suite, flag)).toBe(0);
-    expect(check(suite, false).stderr).toContain(suite + ": staging flag was not set");
+    expect(check(suite, false).stderr).toContain(suite + ": RAPT_LIVE_STAGING must be 1 without configuration overrides");
   }, 30000);
 }
 
@@ -84,7 +94,7 @@ it.each([["missing", undefined], ["string", "true"]] as const)("chaos red when r
   expect(await report("chaos")).toBe(0);
   const file = join(cwd, "chaos-failures.json");
   writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), staging }));
-  expect(check("chaos", false).stderr).toContain("chaos: staging flag was not set");
+  expect(check("chaos", false).stderr).toContain("chaos: RAPT_LIVE_STAGING must be 1 without configuration overrides");
 }, 30000);
 
 it.each([
@@ -216,7 +226,7 @@ it.each(["complete", "other ref", "refs/heads/x/main", "refs/heads/main2", "miss
     const ref = scenario === "other ref" ? "refs/heads/other"
       : scenario.startsWith("refs/heads/") ? scenario : "refs/heads/main";
     const { summary, stderr } = check("all", scenario === "complete" || ref !== "refs/heads/main", "success", ref);
-    if (scenario === "missing load staging flag") expect(stderr).toContain("load: staging flag was not set");
+    if (scenario === "missing load staging flag") expect(stderr).toContain("load: RAPT_LIVE_STAGING must be 1 without configuration overrides");
     expect(summary.deployment_gate).toBe(scenario === "complete");
     expect(summary.known_failures.count).toBe(scenario === "expected failure in findings" ? 1 : 0);
   }, 30000,
@@ -263,7 +273,7 @@ it("rejects a non-numeric unhandled error count in an otherwise passing report",
   const file = join(cwd, "live-failures.json");
   const metadata = JSON.parse(readFileSync(file, "utf8"));
   writeFileSync(file, JSON.stringify({ ...metadata, unhandled_errors: null }));
-  expect(check("live", false).stderr).toContain("missing or invalid report");
+  expect(check("live", false).stderr).toContain("missing or invalid report. See docs/ops/STAGING-DRILLS.md");
 });
 
 it.each(["test retry", "config retry", "ignored unhandled error"])(

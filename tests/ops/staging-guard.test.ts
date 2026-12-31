@@ -41,7 +41,7 @@ it("runs simulated suites with no settings and requires all ten storage settings
 });
 
 it("has no Vitest config that could change the suite environment", () => {
-  expect(readdirSync(".").filter(name => /^vite(st)?\.(config|workspace)\./.test(name))).toEqual([]);
+  expect(readdirSync(".").filter(name => /^vite(st)?\.(config|workspace|projects)\./.test(name))).toEqual([]);
 });
 
 it("forwards the guarded staging marker to live and generates the tenth setting per attempt", () => {
@@ -60,7 +60,6 @@ it("forwards the guarded staging marker to live and generates the tenth setting 
   const liveStep = workflow.split("id: live")[1]!.split("- name: Ten chaos")[0]!;
   expect(liveStep).toContain("env: *storage");
   expect(liveStep).toContain("export WAL_AES_GCM_KEY_HEX");
-  expect(liveStep).toContain("RAPT_LIVE_STAGING=1");
   expect(workflow.split("id: chaos")[1]!.split("id: gate")[0]).not.toMatch(/secrets\.|\*storage/);
 });
 
@@ -129,13 +128,19 @@ it("refuses continue-on-error anywhere in the workflow", () => {
 });
 
 it.each(["live", "chaos", "load"])("requires assertions and both reporters for %s", suite => {
-  const command = workflow.split("\n").find(line => line.trim().startsWith("npm run test:" + suite + " "));
-  expect(command?.trim().split(/\s+/)).toEqual(expect.arrayContaining([
+  const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
+  const folder = suite === "live" ? "storage/live" : suite;
+  expect(scripts["test:" + suite]).toBe("vitest run tests/" + folder + "/ --passWithNoTests");
+  const commands = workflow.split("\n").filter(line => line.trim().startsWith("npm run test:" + suite + " "));
+  expect(commands).toHaveLength(1);
+  const command = commands[0]!;
+  expect(command).not.toMatch(/(?:^|\s)(?:-c|--config|--workspace|-r|--root)(?:=|\s|$)/);
+  expect(command.trim().split(/\s+/)).toEqual(expect.arrayContaining([
     "--expect.requireAssertions", "--reporter=json", "--reporter=./docs/ops/known-failures.mjs",
   ]));
 });
 
-it.each(["chaos", "load"])("exports the staging flag before running %s", suite => {
+it.each(["live", "chaos", "load"])("exports the staging flag before running %s", suite => {
   const step = workflow.split("\n      - ").find(block => block.includes("id: " + suite))!;
   const beforeRun = step.split("npm run test:" + suite + " ")[0]!;
   expect(beforeRun).toMatch(/^ +export RAPT_LIVE_STAGING=1(?: |$)/m);

@@ -1,24 +1,61 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 
-it.each(["passed", "missing", "empty", "pending", "todo", "failed"])("checks release queue results — %s", status => {
-  const cwd = mkdtempSync(resolve("node_modules/.release-"));
+const workflow = readFileSync(".github/workflows/release.yml", "utf8");
+const verify = workflow.split("\n  verify:\n")[1]!.split("\n  publish:")[0]!;
+
+it("runs release verification with disposable Postgres and both database URLs", () => {
+  expect(verify).toMatch(/^    services:\n      postgres:\n        image: postgres:16\./m);
+  for (const key of ["DATABASE_URL", "DATABASE_DIRECT_URL"]) {
+    expect(verify.split("\n")).toContain("      " + key + ": postgresql://postgres@localhost:5432/print_test");
+  }
+});
+
+it("requires the release JSON report and checks it before packaging", () => {
+  const lines = verify.split("\n");
+  const test = lines.indexOf('      - run: npm test -- --reporter=default --reporter=github-actions --reporter=json --outputFile.json="$RUNNER_TEMP/release-tests.json"');
+  const check = lines.indexOf('        run: node docs/ops/check-release-queue.mjs "$RUNNER_TEMP/release-tests.json"');
+  expect(test).toBeGreaterThan(-1);
+  expect(check).toBeGreaterThan(test);
+  expect(lines.indexOf("      - run: npm run build")).toBeGreaterThan(check);
+  expect(workflow).not.toContain("continue-on-error");
+});
+
+const queue = ["queue/postgres", "queue/rate", "queue/recovery"];
+it.each(["passed", "empty", "pending", "todo", "failed", "file failure", "report failure", "duplicate",
+  "missing queue/postgres", "missing queue/rate", "missing queue/recovery", "no queue", "new queue file",
+  "extra pending queue", "outside database skip"])("checks release queue results — %s", scenario => {
+  // Child processes resolve symlinked node_modules in scratch checkouts.
+  const cwd = realpathSync(mkdtempSync(resolve("node_modules/.release-")));
   try {
-    const testResults = ["queue/postgres", "queue/rate", "queue/recovery", "storage/live/staging"].map(file => ({
-      name: join(cwd, "tests", file + ".test.ts"),
-      assertionResults: [{ status: file.startsWith("queue/") ? "passed" : "pending" }],
-    }));
-    if (status === "missing") testResults.shift();
-    else if (status === "empty") testResults[0]!.assertionResults = [];
-    else testResults[0]!.assertionResults.push({ status });
-    writeFileSync(join(cwd, "report.json"), JSON.stringify({ testResults }));
+    const path = (file: string) => join(cwd, "tests", file + ".test.ts");
+    mkdirSync(join(cwd, "tests/queue"), { recursive: true });
+    const files = scenario === "no queue" ? [] : queue;
+    for (const file of files) writeFileSync(path(file), "");
+    if (scenario === "new queue file") writeFileSync(path("queue/extra"), "");
+
+    const resultFor = (file: string, status = "passed") => ({
+      name: path(file), status: "passed", assertionResults: [{ status }],
+    });
+    const testResults = files.filter(file => scenario !== "missing " + file).map(file => resultFor(file));
+    testResults.push(resultFor("storage/live/staging", "pending"));
+    const first = testResults[0]!;
+    if (scenario === "empty") first.assertionResults = [];
+    if (["pending", "todo", "failed"].includes(scenario)) first.assertionResults.push({ status: scenario });
+    if (scenario === "file failure") first.status = "failed";
+    if (scenario === "duplicate") testResults.push(first);
+    if (scenario === "extra pending queue") testResults.push(resultFor("queue/extra", "pending"));
+    if (scenario === "outside database skip") testResults.push(resultFor("database/orders", "pending"));
+
+    writeFileSync(join(cwd, "report.json"), JSON.stringify({ success: scenario !== "report failure", testResults }));
     const result = spawnSync(process.execPath, [resolve("docs/ops/check-release-queue.mjs"), "report.json"], {
       cwd, encoding: "utf8", env: {},
     });
-    expect(result.status, result.stderr).toBe(status === "passed" ? 0 : 1);
-    if (status !== "passed") expect(result.stderr).toContain("tests/queue/postgres.test.ts");
+    expect(result.status, result.stderr).toBe(scenario === "passed" ? 0 : 1);
+    if (scenario.startsWith("missing ")) expect(result.stderr).toContain("tests/" + scenario.slice(8) + ".test.ts");
+    if (scenario === "new queue file") expect(result.stderr).toContain("tests/queue/extra.test.ts");
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
