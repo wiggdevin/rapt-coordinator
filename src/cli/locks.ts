@@ -54,8 +54,6 @@ export async function readShellLock(logA: ConditionalObjectStore, out: Collector
     const generation = releasedGeneration(body);
     if (generation !== null) return { state: "released", generation, body };
     const lease = ExternalShellLeaseSchema.parse(JSON.parse(body));
-    // Printed, so they must be integers that read back exactly.
-    if (![lease.lease_generation, lease.intent.expected_epoch].every(Number.isSafeInteger)) throw new Error();
     return { state: "held", lease, body };
   } catch {
     return { state: "malformed", body };

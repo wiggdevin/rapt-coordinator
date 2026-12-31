@@ -113,9 +113,10 @@ export async function healthy() {
 }
 
 export function lease(overrides: Record<string, unknown> = {}, intent: Record<string, unknown> = {}) {
+  const acquired = String(overrides.acquired_at ?? minutesAgo(10));
   return JSON.stringify({
-    lease_generation: 3, holder_id: "HOLDER-NAME", token_id: "TOKEN-NAME", acquired_at: minutesAgo(10),
-    expires_at: minutesAgo(5),
+    lease_generation: 3, holder_id: "HOLDER-NAME", token_id: "TOKEN-NAME", acquired_at: acquired,
+    expires_at: new Date(Date.parse(acquired) + 5 * 60_000).toISOString(),
     intent: {
       intent_id: "INTENT-NAME", op_id: "publish-9", publication_rev: 9, expected_epoch: 1, action: "PROMOTE",
       prev_deployment_id: "dpl_previous", target_deployment_id: "dpl_target",

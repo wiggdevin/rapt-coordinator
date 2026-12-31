@@ -370,7 +370,7 @@ describe("a publication that rolled itself back", () => {
         deployment_id: "dpl_new", env_config_digest: sha256Hex("env"), bundle_sha256: sha256Hex("bundle-2"),
         release_rev: 1, rights_rev: 1, receipt_id: "receipt-2", proposer_id: "proposer", approver_id: "approver",
         pre_signed_rollback_targets: ["dpl_old"], nonce: "nonce", signature: "signature",
-        expires_at: new Date(NOW.getTime() + 3_600_000).toISOString(),
+        issued_at: NOW.toISOString(), expires_at: new Date(NOW.getTime() + 3_600_000).toISOString(),
       },
     });
     await expect(publication).rejects.toThrow(SettlementFreezeError);

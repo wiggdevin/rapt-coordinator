@@ -110,7 +110,7 @@ const DAMAGE: Array<[string, (w: World) => unknown, string]> = [
     w.set(decisionKey("publish-1"), canonicalJson({ ...decision, decided_at: "2020-01-01T00:00:00.000Z" }));
   }, "decision_mismatch"],
   ["an unreadable decision object", (w) => w.set("decisions/other.json", "{}"), "decision_invalid"],
-  ["a commit that names another proposal", (w) => w.rewrite(2, { ref_seq: 3 }), "decision_bad_proposal"],
+  ["a commit that names a later entry", (w) => w.rewrite(2, { ref_seq: 3 }), "log_invalid_entry"],
   ["a broken chain", (w) => w.rewrite(3, { prev_hash: "f".repeat(64) }), "log_chain_break"],
   ["a first entry with a predecessor", (w) => w.rewrite(1, { prev_hash: "f".repeat(64) }), "log_chain_break"],
   ["a blank identifier", (w) => w.rewrite(3, { op_id: "   " }), "log_invalid_entry"],

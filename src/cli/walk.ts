@@ -123,18 +123,12 @@ export async function readWitness(witnessB: WitnessStore, out: Collector): Promi
   }
 }
 
-/** The schema accepts integers too large to be read back exactly. They are refused: they are printed. */
-function checkIntegers(...values: Array<number | undefined>) {
-  if (values.some((value) => value !== undefined && !Number.isSafeInteger(value))) throw new Error();
-}
-
 /** Reports why an entry is not usable and returns undefined for it. */
 export function judgeEntry({ body }: ReadObject, seq: number, out: Collector) {
   let entry: LogAEntry;
   try {
     if (body === null) throw new Error();
     entry = LogAEntrySchema.parse(JSON.parse(body));
-    checkIntegers(entry.seq, entry.epoch, entry.ref_seq);
     checkIds(entry);
     checkEpoch(entry);
     if (entry.kind === "RESTRICT") {
@@ -171,11 +165,7 @@ function parseDecision({ body }: ReadObject): Decision | undefined {
   try {
     if (body === null) return undefined;
     const parsed = DecisionMutexSchema.parse(JSON.parse(body));
-    checkIntegers(parsed.ref_seq);
     checkIds(parsed);
-    if ((parsed.decision === "COMMIT" && !parsed.ref_seq) || Boolean(parsed.ref_seq) === Boolean(parsed.ref_intent_id)) {
-      return undefined;
-    }
     return { record: parsed, hash: sha256Hex(body) };
   } catch {
     return undefined;
@@ -311,16 +301,11 @@ export async function walkLedger(stores: LedgerStores, out: Collector, range: Ra
       }
     }
     if (!isDecision(entry)) continue;
-    if (Boolean(entry.ref_seq) === Boolean(entry.ref_intent_id) || (entry.kind === "COMMIT" && !entry.ref_seq)) {
+    // The schema has checked the reference itself. A proposal that could not be used is already reported.
+    const proposal = entry.ref_seq ? entries.get(entry.ref_seq) : undefined;
+    if (proposal && (proposal.kind !== "PROPOSE" || proposal.op_id !== entry.op_id ||
+        (entry.kind === "COMMIT" && entry.epoch < proposal.epoch))) {
       out.finding("decision_bad_proposal", entry.seq);
-    } else if (entry.ref_seq) {
-      const proposal = entries.get(entry.ref_seq);
-      // A proposal that could not be used is already reported.
-      const unusable = !proposal && entry.ref_seq < entry.seq;
-      if (!unusable && (proposal?.kind !== "PROPOSE" || proposal.op_id !== entry.op_id ||
-          entry.ref_seq >= entry.seq || (entry.kind === "COMMIT" && entry.epoch < proposal.epoch))) {
-        out.finding("decision_bad_proposal", entry.seq);
-      }
     }
     if (unread.has(entry.op_id)) continue;
     const decision = decisions.get(entry.op_id);
