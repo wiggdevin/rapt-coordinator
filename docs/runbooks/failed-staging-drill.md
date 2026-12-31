@@ -5,22 +5,20 @@ The drill workflow and the live storage tests are on `main`. The `chaos` and
 
 ## Known problems at the heads checked
 
-Checked with `main` `ef5476e`, PR 7 `b1a0174` and PR 9 `9df9aad`.
+Checked with `main` `2e1e823` and PR 7 `8b8dbad`.
 
 - Until PR 7 merges, `main` has no `chaos` or `load` tests. Those suites, and
   `all`, are red: the gate says `no tests found (or all skipped)` and
   `Missing <path>`.
-- PR 7 records guarantees that `src/` does not meet. In Actions each unmet one
-  runs as a failing test, and its drill says
-  `unresolved_guarantees must be numeric zero`. PR 7's description lists them.
-  Read it before you blame `src/` for a red run.
+- In Actions, a PR 7 drill can fail with
+  `unresolved_guarantees must be numeric zero`. Keep the gate failed and
+  escalate.
 - `drill-manifest.json` holds expected pass counts. PR 7's counts match its
   tests, so `expected N passes, got M` comes with a failing test in the same file.
-- Once #9 lands, `live` and `all` are red. `staging` then needs
-  `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, and the
-  workflow passes neither. The gate shows only
-  `tests/storage/live/staging.test.ts test #N failed`. The workflow needs a
-  change.
+- `live` and `all` are red. Both live tests fail before any request, and the
+  gate shows `tests/storage/live/staging.test.ts test #N failed`. `staging`
+  needs `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`. The
+  workflow needs a change to pass them.
 
 ## Start a drill
 
@@ -33,14 +31,14 @@ gh workflow run staging-drills.yml --ref main -f suite=chaos
 The suites are `live`, `chaos`, `load` and `all`. Only `all` on `main` counts as
 the gate; single suites are for diagnosis. `chaos` and `load` need no settings or
 secrets. Use `live` or `all` only once the staging keys are confirmed to reach
-staging only, and the witness endpoint, region and bucket are checked by hand (no
-guard checks where the endpoint points). The full contract is
-`docs/ops/STAGING-DRILLS.md`.
+staging only, and the witness endpoint, region and bucket are confirmed to be
+staging's.
+The full contract is `docs/ops/STAGING-DRILLS.md`.
 
 ## How you notice
 
-A red run. Or nothing ran at all: a dispatch from another branch skips the job
-without an error. Find the red step:
+A red run, or a run whose job was skipped. A skipped job is not a pass: run the
+drill from `main`. For a red run, find the red step:
 
 | Step | How to read it |
 | --- | --- |
@@ -52,20 +50,21 @@ without an error. Find the red step:
 Target checks (`live` and `all` only): `RAPT_ENVIRONMENT` is `staging`, and
 `R2_BUCKET_WAL` and `WITNESS_B_BUCKET` end in `-staging-` plus at least six
 lowercase hex digits. The storage config also refuses a staging bucket name with
-`prod`, `prd` or `live` in it (`Environment mismatch`, hidden in the live step).
+`prod`, `prd` or `live` in it (`Environment mismatch`). If a live test fails,
+check these names by hand.
 
 | Gate message | Meaning |
 | --- | --- |
 | `Missing or invalid commit SHA` | The run has no 40-character commit. |
 | `<suite>: test step did not succeed` | The test command failed. |
-| `<suite>: staging flag was not set` | `chaos` or `load` ran without `RAPT_LIVE_STAGING=1`, so unmet guarantees were not tested as requirements. |
+| `<suite>: staging flag was not set` | `chaos` or `load` ran without `RAPT_LIVE_STAGING=1`. The run does not count. |
 | `<suite>: unhandled error` | The test run had an error outside any test. |
 | `<path> failed`, `<path> test #N failed` | Test number N in that file, counting from 1. |
 | `<path> test #N retried` | A test needed a retry. |
 | `<path> test #N unexpected skip/todo` | A skip that is not on the allow list. |
 | `<path> test #N marked as expected failure` | A test marked `it.fails`. Always red. Full names are in `summary.json` under `known_failures.names`. |
 | `<path> expected N passes, got M` | `chaos` and `load`: the passes differ from `drill-manifest.json`, more or fewer. Skips, retried tests and `it.fails` tests do not count. |
-| `<path> unresolved_guarantees must be numeric zero` | The drill's evidence does not hold the number 0. It counts every `unresolved()` registration, so a fixed guarantee stays counted until the harness changes too (confirm after merge: PR 7). |
+| `<path> unresolved_guarantees must be numeric zero` | The drill's evidence does not hold the number 0. After a fix, update the drill harness as well (confirm after merge: PR 7). |
 | `Missing <path>` | A file in the manifest is not in the report. |
 | `<path> unexpected or duplicate drill` | A `chaos` or `load` test file that the manifest does not list. |
 | `<path> missing or invalid evidence` | `drill-NN-<name>.json` is absent, or its `drill` field does not match. |
@@ -85,15 +84,11 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
 
 1. Reproduce `chaos` or `load` on your machine. They use simulated providers and
    need no credentials, and you see test names and stack traces. Use a shell that
-   holds no live or staging settings. Each has two modes (confirm after merge:
-   PR 7):
+   holds no live or staging settings. Actions runs them with
+   `RAPT_LIVE_STAGING=1`, which names requirement tests `guarantee:` (confirm
+   after merge: PR 7). A pass without it does not count.
 
-   | Mode | A guarantee that `src/` does not meet |
-   | --- | --- |
-   | `RAPT_LIVE_STAGING=1`, as Actions runs them | Runs as the requirement, named `guarantee:`, and fails. |
-   | Unset | Checks today's behaviour, named `today, unresolved:`, and passes. |
-
-   To reproduce Actions, set it on these two commands only:
+   To reproduce Actions, set `RAPT_LIVE_STAGING=1` on these two commands only:
 
    ```sh
    d="$(mktemp -d)"; echo "$d"
@@ -104,9 +99,8 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
    ```
 
 2. A failed scan uploads nothing. The log names the setting that matched, in
-   plain or encoded form. Only `live` and `all` runs load settings, so a `chaos`
-   or `load` scan fails only on a missing, unexpected or invalid file. Never
-   print the value to look for it.
+   plain or encoded form. For a failed `chaos` or `load` scan, look for a
+   missing, unexpected or invalid file. Never print the value to look for it.
 3. Run `chaos` and `load` again as often as you like. A failed or interrupted
    `live` run can leave objects and witness versions under its
    `drills/<run-id>-<attempt>/`. No protected workflow lists or clears them yet,
@@ -116,11 +110,8 @@ and escalate. See [who runs live operations](README.md#who-runs-live-operations)
 
 ## Never safe
 
-- Adding to `allowed-skips.json`, renaming the two burst tests, loosening
-  `load-thresholds.json` or lowering `drill-manifest.json` to get a green run.
-- Hiding a guarantee whose defect is not fixed: removing its `unresolved()`
-  registration, skipping it, marking it `.fails`, running the gate without
-  `RAPT_LIVE_STAGING=1` or editing its evidence.
+- Changing a test, its evidence, a limit, an allow list or how the gate is run
+  to get a green run.
 - Running the live suite on your machine, or putting live or staging credentials
   there. Owner approval does not change this.
 - Setting `RAPT_LIVE_STAGING=1` on `npm test`, on any command that includes
