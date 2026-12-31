@@ -1,8 +1,9 @@
 # Edge manifest key rotation and recovery
 
-**Everything about the new publisher applies once `rapt-private` #5 lands.**
-Checked at its `3eccc4e`: check this page again after it merges. No publisher
-host, scheduled publish or player exists yet.
+**`rapt-private` #5 closed without merging. Its publisher, settings and signed
+media links are not on `main`.** This page was written from its `3eccc4e`: do
+not rely on it for what `main` does. No publisher host, scheduled publish or
+player exists yet.
 
 | Setting | What it does |
 | --- | --- |

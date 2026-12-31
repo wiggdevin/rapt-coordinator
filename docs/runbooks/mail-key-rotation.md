@@ -1,6 +1,7 @@
 # Mail provider key and webhook secret rotation
 
-For Resend. **Applies once `rapt-private` #5 lands** (checked at its `3eccc4e`).
+For Resend. `rapt-private` `main` has the webhook handler
+(`ResendWebhookHandler`) and the suppression list, and nothing that sends mail.
 No mail host exists yet.
 
 | Setting | Notes |
@@ -63,7 +64,7 @@ Do not change the sender name, domain or reply-to address in the same release.
    [API keys](https://resend.com/api-keys) page, then the key's More options,
    **Remove API key**. It takes effect at once.
 2. **Prove it:** the key is no longer listed, a send with it is refused (HTTP
-   401, or `api_key_rejected`), and a send with the new key and the same
+   401, or 400 "API key is invalid"), and a send with the new key and the same
    settings succeeds. Keep the old secret saved until both have run. No workflow
    runs these checks yet, so record the revocation as not proven. Also check
    Logs for later successful requests, if the filter still offers the key.
@@ -117,7 +118,6 @@ verifies. Never set a leaked value again.
 - A test mail is accepted and shows in the Resend logs.
 - A webhook delivery succeeds.
 - The old key is gone in Resend.
-- No mail failed with `expired_in_outbox` or `outcome_unknown` during the change.
 
 A rejected key sends nothing, so it causes no duplicate. A retried mail with an
 unknown first result could go out twice with a new key: Resend does not say

@@ -14,10 +14,12 @@ nothing can be published.
     `... repeatedly returned 409. Locks retained.`,
     `Reversion rollback failed (...). Lease retained.`,
     `Post-PROPOSE reversion rollback failed (...). Lease retained.`,
+    `Rejected promotion left an unexpected live deployment. Lease retained.`,
     `COMMIT ... reached Log A but Witness B lagged; lease retained ...`, or
     `Primary activation unconfirmed. Lease retained.` from a publication, where
     the `COMMIT` is written, or
-    `COMMIT not confirmed for this pointer. Lease retained.` from a takeover
+    `COMMIT not confirmed for this pointer. Lease retained.` or
+    `COMMIT raced the epoch fence. Original lease retained.` from a takeover
   - `RevokedTokenError` (401, or 403 `invalidToken`),
     `Vercel PROMOTE rejected (status)`, or a ledger or primary adapter error
     part way through.
@@ -52,8 +54,9 @@ Then, with no live credentials:
 6. If you are authorised to read the Vercel console, note the production
    deployment and the last promote or rollback with its status. Only read. Do not
    promote, roll back or change anything there.
-7. Send the error text, its time, the holder's state and what you saw with your
-   escalation.
+7. With your escalation, send the error name or a sanitized classification, its
+   time, the incident reference, the holder's state and what you saw. Do not
+   send raw error text.
 
 Reading the real lease and ledger needs live credentials. The planned route is
 the read-only operator CLI in PR #10. It is not available yet. See
@@ -73,12 +76,14 @@ body.
    needs a full `audit()` from a fresh reader. If either fails, go to
    [witness fork or gap](witness-fork-or-gap.md). Finish both, and compare with
    your last record, before any takeover.
-3. The evidence for `intent.op_id`:
-   `(await ledger.getDecision(intent.op_id))?.record.decision`, the proposal from
-   `findProposalForOp`, the sequenced decision from
-   `findSequencedDecisionForOp`, whether its `seq` is at or below
-   `witnessedSeq`, and whether `(await ledger.reconstruct()).pendingLogACommits`
-   holds the `op_id`.
+3. The evidence for `intent.op_id`: the `status` from
+   `ledger.getDecisionOutcome(intent.op_id)`, with `decision.record.decision`
+   when it is `pending` or `sequenced`, the proposal from `findProposalForOp`,
+   the sequenced decision from `findSequencedDecisionForOp`, whether its `seq`
+   is at or below `witnessedSeq`, and whether
+   `(await ledger.reconstruct()).pendingLogACommits` holds the `op_id`. Only
+   `absent` means that no decision is stored. On `invalid` or `superseded`, keep
+   the locks and escalate.
 4. The settlement, by `getSettlementInfo(projectId, token)` (a GET) with the
    current authorized identity. A request **matches** the intent when it is newer
    than `prev_last_alias_request` and has the same type, from and to. It is
@@ -101,14 +106,14 @@ escalate.
 | Matching request still pending | The job is running | Wait, read again. Elapsed time settles nothing. |
 | `COMMIT` decision, primary not activated | Published in the ledger only | [Complete it](#a-commit-the-primary-has-not-activated) before any rollback or release. |
 | `COMMIT` witnessed, primary activated, production on the target | Published. Only the release was lost | If the release is good, no takeover, which would roll it back: only the [release](#manual-release-last-resort). If it is bad, do not release: keep the lease for [emergency rollback](emergency-rollback.md). |
-| A rollback that succeeded but kept its lease | Only the release was lost | No second takeover. Only the [release](#manual-release-last-resort). |
-| Matching promote succeeded, no `COMMIT` | An unpublished shell is live | The takeover in [emergency rollback](emergency-rollback.md). If the publication failed with `Stale epoch`, do not run it: keep frozen and escalate. |
+| `ROLLBACK` intent, matching rollback succeeded, production on its target | Only the release was lost | The [emergency rollback](emergency-rollback.md) takeover with `intent.target_deployment_id` as the target, after all its checks. It releases the lease and sends no second rollback. A different target sends a new rollback. Then [confirm](emergency-rollback.md#confirm-recovery). |
+| Matching promote succeeded, no `COMMIT` | An unpublished shell is live | The takeover in [emergency rollback](emergency-rollback.md). If the publication failed with `Stale epoch` or `SupersededByEpochError`, do not run it: keep frozen and escalate. |
 | Matching promote failed or was skipped, production still on `prev_deployment_id`, no `COMMIT` | Nothing changed in production | Seal and verify the `ABORT`, then the [release](#manual-release-last-resort). |
 | Matching rollback failed or was skipped | The takeover did not roll back | The [emergency rollback](emergency-rollback.md) takeover again, once production is confirmed unchanged. |
 | No matching request: never accepted, repeated 409, rejected, crash before the call, or a reversion inside the publication | The intent cannot be settled | **Do not clear this yourself.** Keep the locks. Human verification. No resend and no release. |
 
 A takeover (`recoverOrEmergencyRollback`) is a production rollback. Never run
-one only to clear a lease.
+one only to clear a lease. The one exception is the succeeded `ROLLBACK` row.
 
 ### A COMMIT the primary has not activated
 
@@ -164,7 +169,7 @@ intent) stay held until the last step.
    - For a `COMMIT`,
      [complete it](#a-commit-the-primary-has-not-activated) first. No rollback and
      no release before that.
-   - For a `PROMOTE` intent with no decision, seal an `ABORT` with
+   - For a `PROMOTE` intent with decision status `absent`, seal an `ABORT` with
      `ledger.abortGrant`. Pass
      `op_id: intent.op_id`, the larger of the ledger epoch and
      `intent.expected_epoch` as `epoch`, and `ref_seq` (the proposal's `seq`) if
@@ -192,12 +197,16 @@ A later publication needs a **new** `opId` and `intentId`. Never reuse an
 aborted `opId`.
 
 A `PreconditionFailedError` has several possible causes. From `abortGrant`:
-`ABORT proposal mismatch`, a different decision already stored, `Stale epoch`,
+`ABORT proposal mismatch`, `Decision proposal mismatch`,
+`Decision reference mismatch`, `Already committed`,
+`Log A contains a COMMIT entry`, `Decision name occupied without valid proof`,
 `Conflicting operation retry`, or a storage precondition error such as
-`S3 precondition failed` after repeated retries. A decision that matches yours
-does not fail: it resumes. From the release: the lease is not the one that was
-read, or the storage condition failed. In each case stop, read everything again
-from the start, and change nothing until you know why.
+`S3 precondition failed`, also when a different decision is already stored.
+`abortGrant` can also throw `SupersededByEpochError`. A decision that matches
+yours resumes, unless a later epoch has superseded it. From the release: the
+lease is not the one that was read, or the storage condition failed. In each
+case stop, read everything again from the start, and change nothing until you
+know why.
 
 ## The reconcile lock
 
@@ -227,7 +236,8 @@ exists yet: keep frozen and escalate.
 - Rolling back before the decision is sealed and verified.
 - Undoing or releasing over a `COMMIT` that the primary has not activated. A
   withdrawal or a missing lease does not change this.
-- Running `recoverOrEmergencyRollback` only to clear a lease.
+- Running `recoverOrEmergencyRollback` only to clear a lease, except for the
+  succeeded `ROLLBACK` row under [find your row](#find-your-row).
 - Promoting or rolling back from the Vercel console, CLI or API.
 - Starting a takeover while Witness B is flaky or slow, or with a token that
   may be revoked mid-run.

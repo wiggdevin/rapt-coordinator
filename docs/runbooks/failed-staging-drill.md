@@ -5,20 +5,21 @@ The drill workflow and the live storage tests are on `main`. The `chaos` and
 
 ## Known problems at the heads checked
 
-Checked with `main` `2e1e823` and PR 7 `8b8dbad`.
+Checked with `main` `7df7d2d`. The PR 7 notes were checked at PR 7 `8b8dbad`.
 
 - Until PR 7 merges, `main` has no `chaos` or `load` tests. Those suites, and
   `all`, are red: the gate says `no tests found (or all skipped)` and
   `Missing <path>`.
+- `all` stays red until a provider step exists. None does yet. The gate says
+  `Incomplete provider evidence. See summary.json`.
 - In Actions, a PR 7 drill can fail with
   `unresolved_guarantees must be numeric zero`. Keep the gate failed and
   escalate.
 - `drill-manifest.json` holds expected pass counts. PR 7's counts match its
   tests, so `expected N passes, got M` comes with a failing test in the same file.
-- `live` and `all` are red. Both live tests fail before any request, and the
-  gate shows `tests/storage/live/staging.test.ts test #N failed`. `staging`
-  needs `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`. The
-  workflow needs a change to pass them.
+- `live` passed once on `main`, at `749ef44`. That is not proof for a later
+  commit. The workflow makes the checkpoint settings for each run. Do not add
+  them to `staging` by hand.
 
 ## Start a drill
 
@@ -57,7 +58,7 @@ check these names by hand.
 | --- | --- |
 | `Missing or invalid commit SHA` | The run has no 40-character commit. |
 | `<suite>: test step did not succeed` | The test command failed. |
-| `<suite>: staging flag was not set` | `chaos` or `load` ran without `RAPT_LIVE_STAGING=1`. The run does not count. |
+| `<suite>: RAPT_LIVE_STAGING must be 1 without configuration overrides` | A suite ran without the flag or with changed test settings. A reason in brackets may follow. The run does not count. |
 | `<suite>: unhandled error` | The test run had an error outside any test. |
 | `<path> failed`, `<path> test #N failed` | Test number N in that file, counting from 1. |
 | `<path> test #N retried` | A test needed a retry. |
@@ -73,6 +74,7 @@ check these names by hand.
 | `<suite>: missing or invalid report` | No report, a crash, or a test file in an unexpected place. |
 | `Load budget missed: <key>` | A number in `load-thresholds.json` was not met. |
 | `Missing or invalid load metrics` | The ten numbers were not written correctly. |
+| `Incomplete provider evidence. See summary.json` | `all` only. `provider_proofs.issues` in `summary.json` lists why. Every `all` run prints it until a provider step exists. Keep the gate failed. |
 
 A line ending `allowed skip` is not a failure.
 
@@ -136,7 +138,9 @@ Only an `all` run on `main` can pass the gate. Check every line:
 - `live`, `chaos` and `load` under `suites` each have `step: "success"`, `passed`
   above 0, `failed` 0 and `unhandled_errors` 0. The only skips are the two allowed
   burst tests in `load`.
-- Each of the ten drill files has `unresolved_guarantees` as the number 0.
+- Each of the ten chaos files (not `-provider.json`) has
+  `unresolved_guarantees` as the number 0.
+- `provider_proofs` in `summary.json` has ten `accepted` and no `issues`.
 - You read `load-metrics.json`. The summary still says
   `launch_load_target_proven: false`: the load is simulated and is not proof of
   launch capacity.

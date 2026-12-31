@@ -4,13 +4,14 @@ For the first runs of the "Staging drills" workflow. The full rules are in
 [Staging drills](../ops/STAGING-DRILLS.md). For a red step, use
 [A failed staging drill](failed-staging-drill.md).
 
-Checked on 2026-12-31 against `main` `2e1e823`, PR 7 `d7afeb1` and PR 13
-`d381f21`. The red output below comes from running the simulated suites locally.
-No live suite was run and nothing was dispatched.
+Checked on 2026-12-31 against `main` `7df7d2d`. The PR 7 rows in section 4 come
+from PR 7 `d7afeb1` on `main` `2e1e823`. The red output below comes from running
+the simulated suites locally.
 
-**Expect red today.** No suite can pass on `main`. `live` waits for PR 13.
+**Expect red today** from `chaos`, `load` and `all`. `live` passed once on
+`main`, at `749ef44`. That is not proof for a later commit.
 `chaos` and `load` wait for PR 7, and some of its tests still fail (section 4).
-`all` needs both (confirm after merge: PR 7, PR 13).
+`all` needs both, plus a provider step that does not exist yet.
 
 ## 1. Before the first dispatch
 
@@ -36,7 +37,7 @@ without an error.
 | Order | Suite | What it tells you | Today |
 | --- | --- | --- | --- |
 | 1 | `chaos` | The workflow and artifact upload work. Uses no secrets. | Red |
-| 2 | `live` | The storage checks pass on the real staging providers. | Red until PR 13 |
+| 2 | `live` | The storage checks pass on the real staging providers. | Passed once, at `749ef44` |
 | 3 | `load` | The simulated customer day. Uses no secrets. | Red |
 | 4 | `all` | The gate. Only this can count (section 3). | Red |
 
@@ -53,8 +54,8 @@ before the next `live` or `all` run.
 ## 3. A green gate
 
 **A green run is not yet a staging drill.** `chaos` and `load` run on in-memory
-stores today. A run counts only when the gate reports provider-backed evidence,
-and that needs a gate change that is not on `main` yet.
+stores today. A run counts only when the gate reports provider-backed evidence.
+The gate now requires it, but no provider step exists yet.
 
 A green gate is an `all` run on `main` with every line true:
 
@@ -69,7 +70,9 @@ A green gate is an `all` run on `main` with every line true:
 - [ ] `passed` is 2 for `live`. For `chaos` and `load` it is the sum of
   `expected_passed` in [drill-manifest.json](../ops/drill-manifest.json):
   319 and 7 on `main` today, 352 and 11 once PR 7 merges.
-- [ ] All ten `drill-NN-*.json` files have `unresolved_guarantees: 0`.
+- [ ] All ten chaos files (`drill-NN-<name>.json`, not `-provider.json`) have
+  `unresolved_guarantees: 0`, and `provider_proofs` has ten `accepted` and no
+  `issues`.
 - [ ] `load-metrics.json` is within
   [load-thresholds.json](../ops/load-thresholds.json).
 
@@ -85,9 +88,10 @@ budgets": `gh run view <run-id> --attempt <attempt> --log-failed`
 | `main` holds | `chaos` and `load` print |
 | --- | --- |
 | No PR 7 | `Missing <path>` for every drill and load file, and `no tests found (or all skipped)`. `load` adds `Missing or invalid load metrics`. The test steps themselves pass. |
-| PR 7 (confirm after merge: PR 7) | The 14 failed tests below, and `expected N passes, got M` for drills 1, 2, 4 and `findings`. |
+| PR 7 (confirm after merge: PR 7) | Treat every failed test as new and escalate it. |
 
-The 14, by file and test number:
+The list below is from older code (PR 7 `d7afeb1`). Do not take it as proof
+that a failure is expected:
 
 | File | Failed test numbers | Also prints |
 | --- | --- | --- |
@@ -99,15 +103,15 @@ The 14, by file and test number:
 A suite with failed tests also prints `test step did not succeed`,
 `<path> failed` and `unsuccessful or inconsistent report`.
 
-**Until PR 13 merges**, `live` and `all` also print
-`tests/storage/live/staging.test.ts test #1 failed` and `test #2 failed`,
-because the workflow does not pass the checkpoint ledger ID and public key yet.
-Do not add them by hand: PR 13 makes new ones for each run (confirm after merge:
-PR 13).
+The workflow makes new checkpoint settings for each `live` and `all` run. Do not
+add them to `staging` by hand.
+
+Until the provider step exists, `all` also prints
+`Incomplete provider evidence. See summary.json`.
 
 **Anything else is new.** That includes another file or test number,
 `unhandled error`, `retried`, `unexpected skip/todo`,
-`marked as expected failure`, `Load budget missed`, any other `live` failure, or
+`marked as expected failure`, `Load budget missed`, any `live` failure, or
 a red settings or sensitive-value step. Test numbers move when the tests change.
 Never loosen the manifest, the skip list or the thresholds to get green.
 

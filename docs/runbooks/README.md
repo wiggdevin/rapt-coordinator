@@ -7,21 +7,22 @@ Written against Target Architecture v2.7 and checked on 2026-12-31:
 
 | Source | State | Checked at |
 | --- | --- | --- |
-| `main`, with PR 4 (real R2 and B2 stores), PR 5 (contract and staging drill workflow), PR 6 (print queue) and PR 9 (bounded reads and signed checkpoints) | Merged | `2e1e823` |
-| PR 7, simulated drills | Open | `8b8dbad` |
-| PR 10 (design) and PR 11 (code), read-only operator CLI | Open | `11a7b56`, `9f03b40` |
+| `main`, with everything merged up to PR 27 (provider proof for drills), then PRs 28 and 29 (shell rollback) | Merged | `7df7d2d` |
+| PR 7, simulated drills | Open | `776f002` |
+| PR 11 (code), read-only operator CLI. Its design, PR 10, is on `main` | Open | `7350212` |
 
 "PR 4" means a pull request in this repository. Pull requests in `rapt-private`
 are named as such. A step marked **confirm after merge** depends on an open pull
 request. Check that the pull request merged, then check the step, before you rely
 on it.
 
-There are two kinds of checkpoint. Every `staging` and `production` ledger uses
-signed checkpoints, with its own ledger ID and Ed25519 keys, and the stores do
-not start without `WAL_CHECKPOINT_LEDGER_ID` and
-`WAL_CHECKPOINT_PUBLIC_KEY_PEM`. On a signed ledger, do not take a passing
-`reconstruct()` as proof that the history is intact. That also needs a full
-`audit()`. Only `local` ledgers may use the other kind.
+There are two kinds of checkpoint. Every ledger that the storage settings open,
+`local` included, uses signed checkpoints, with its own ledger ID and Ed25519
+keys, and the stores do not start without `WAL_CHECKPOINT_LEDGER_ID` and
+`WAL_CHECKPOINT_PUBLIC_KEY_PEM`. The same pair signs every COMMIT and ABORT. On
+a signed ledger, do not take a passing `reconstruct()` as proof that the history
+is intact. That also needs a full `audit()`. Only a disposable test ledger,
+built in code without those settings, may use the other kind.
 
 ## What you have today
 
@@ -139,10 +140,11 @@ resets them at the provider. Record that as not proven and escalate.
    ([the ledger keys](#the-ledger-keys)). Also never change
    `WAL_CHECKPOINT_LEDGER_ID` or the checkpoint keys of an existing ledger.
    Before any write, compare these settings with their recorded values. On
-   `Invalid signed checkpoint` or `Full audit required after ...`, keep the
-   checkpoint job stopped, keep publishing and every other new grant frozen in
-   every process, keep every withdrawal and deletion, and escalate. No protected
-   workflow restores grants yet, so do not try to.
+   `Invalid signed checkpoint`, `Atomic decision mutex mismatch for ...` or
+   `Full audit required after ...`, keep the checkpoint job stopped, keep
+   publishing and every other new grant frozen in every process, keep every
+   withdrawal and deletion, and escalate. No protected workflow restores grants
+   yet, so do not try to.
 7. Keep credentials, bucket names, account IDs and customer data out of tickets,
    pull requests and chat.
 8. Before you reopen, verify every pending restriction, its primary finalization,
@@ -162,10 +164,10 @@ resets them at the provider. Record that as not proven and escalate.
 | A storage key is leaked, expiring or rejected | [Storage credential rotation](storage-credential-rotation.md) |
 | A secret was printed into a log, commit, chat or screen | [A secret was printed into a log](leaked-secret.md) |
 | `Payload authentication failed`, or the payload key leaked, is lost or is due | [Ledger payload key](payload-key-rotation.md) |
-| A checkpoint signing key question, or `Full audit required after ...` after a settings change | [Checkpoint signing key](checkpoint-key-rotation.md) |
+| A checkpoint signing key question, `Decision signing key required`, or `Full audit required after ...` after a settings change | [Checkpoint signing key](checkpoint-key-rotation.md) |
 | An edge manifest key or the edge R2 token (`rapt-private` #5) | [Edge manifest keys](edge-manifest-key-rotation.md) |
 | A Stripe API key or webhook secret | [Payment keys](payment-key-rotation.md) |
-| A Resend API key or webhook secret (`rapt-private` #5) | [Mail keys](mail-key-rotation.md) |
+| A Resend API key or webhook secret | [Mail keys](mail-key-rotation.md) |
 | A red "Staging drills" run | [A failed staging drill](failed-staging-drill.md) |
 | The staging drills are about to run for the first time | [First staging drill day](first-staging-drill-day.md) |
 
@@ -198,8 +200,9 @@ writes. It must:
    verification key (never the signing key) and run `await ledger.audit()` from
    a fresh reader. Require full-history success before incident repair,
    takeover, key cutover or reopening. A reader built without those settings
-   fails on a signed checkpoint with `Invalid baseline checkpoint`, which by
-   itself does not prove damage. If a read-only inspection of a signed ledger throws
+   can fail on a signed ledger with `Invalid baseline checkpoint` or
+   `Atomic decision mutex mismatch for ...`. Neither proves damage by itself. If
+   a read-only inspection of a signed ledger throws
    `StorageAuthError`, treat it as possible damage, not as a key fault.
 6. Report a lock only after validating it. Read the shell lease with
    `coordinator.readLease()`: `null` means that no lease is held, and it throws
@@ -207,7 +210,8 @@ writes. It must:
    lock only by that validation. Never write or copy a lock by hand. Never print
    a raw lock body, or infer from one that a lock is valid or free.
 7. Report `witnessedSeq`, `logASeq`, and whether `pendingLogACommits` or
-   `orphanedDecisions` hold anything. Compare each withdrawal and deletion inside
+   `orphanedDecisions` hold anything. Report every `decision-proof` event from
+   `onCacheEvent` too. Compare each withdrawal and deletion inside
    protected storage. Set sizes are not enough.
 8. Keep payloads, raw object bodies and identifiers that could name a customer or
    an order out of its output. Exit nonzero if anything could not be checked.

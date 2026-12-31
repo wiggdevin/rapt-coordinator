@@ -2,15 +2,18 @@
 
 ## What exists
 
-Neither repository has a webhook endpoint, inbox, webhook queue or backlog metric
-on `main`. Today a backlog waits at the provider.
+`rapt-private` `main` has Stripe webhook code in `src/stripe`, and nothing in
+either repository serves it. Neither has a database inbox, a webhook queue or a
+backlog metric. Today a backlog waits at the provider.
 
-- **Stripe:** `rapt-private` has `verifyStripeWebhookSignature` only. No handler
-  exists yet. A handler must take the same event twice with one effect.
+- **Stripe:** `createStripeWebhookHandler` checks the signature, stores the
+  event, with a pending hold for a refund or dispute, then answers 200.
+  `StripeInboxProcessor.drain()` acts on it later. Its inbox and order store
+  have in-memory versions only. The same event delivered twice is stored once.
 - **Prodigi:** `verifyWebhook` checks the callback `token`. No endpoint calls it
   yet. Cardly callbacks are disabled.
 
-A Stripe inbox is planned. Revise this page when it lands.
+Revise this page when a database inbox or an endpoint is on `main`.
 
 ## How you notice
 
@@ -24,6 +27,12 @@ A Stripe inbox is planned. Revise this page when it lands.
 | `Missing Stripe-Signature header`, `Malformed Stripe-Signature header` | What is calling the endpoint, or a proxy dropping headers. |
 | `Stripe webhook timestamp outside tolerance` | Server clock, or an old request replayed. The limit is 300 seconds. |
 | `Invalid Stripe webhook signature` | Wrong secret, or the body changed before the check. |
+
+The handler on `main` replies with a short code, not these messages:
+`missing_header`, `malformed_header`, `timestamp_outside_tolerance`,
+`signature_mismatch` or `invalid_payload`. `wrong_mode` means live and test are
+mixed. `not_stored` and `unexpected_event_shape` are 500 replies: do not take
+the event as kept.
 
 ## Safe to do
 
@@ -73,9 +82,7 @@ stops polling that order: see
 [redrive](print-vendor-outage.md#queue-redrive). Reading an order by hand needs
 the live key, so escalate.
 
-**Confirm after merge: `rapt-private` PR 4.** `runStripeEventOnce` answers
-`processed`, `ignored` or `duplicate`. Count a backlog in Stripe, not in
-`stripe_events`. Delay is `processed_at` minus `stripe_created_at`.
+Count a Stripe backlog in Stripe.
 
 ## Never safe
 
@@ -87,7 +94,7 @@ the live key, so escalate.
 - Using `WITHDRAW_EDITION` for a refund or dispute. It blocks every buyer.
 - Raising `toleranceSeconds`, or replaying a saved request by hand.
 - Resending an event by hand. No protected resend exists yet.
-- Answering 2xx before the hold and the effects are saved. Stripe then stops
+- Answering 2xx before the event and any hold are saved. Stripe then stops
   retrying.
 - Disabling or deleting the Stripe endpoint to quiet it. Retries due in that time
   are dropped. Stripe may disable a long-failing endpoint itself.
@@ -98,12 +105,14 @@ the live key, so escalate.
   expires it at once, [by hand](README.md#revoking-a-secret-by-hand). Then hold
   fulfilment and escalate until the new one is deployed. Until then, confirm each
   event in Stripe before you act on it.
-- **Confirm after merge: `rapt-private` PR 4.** Recording an event type you do not
-  handle yet as ignored. Do not count on a redelivery to process it.
+- Subscribing the endpoint to types outside `HANDLED_EVENT_TYPES`, or counting
+  on a redelivery to process an event that was stored as ignored.
 
 ## Confirm recovery
 
 - The Stripe endpoint is enabled, with no failing deliveries for the period.
+  Do not take that as proof that an event was processed. Check that none is
+  still waiting and that every `needs_review` event is handled.
   Everything that `delivery_success=false` still returns is accounted for. Only
   a protected operation may run that list.
 - Each paid checkout session has exactly one paid order.
