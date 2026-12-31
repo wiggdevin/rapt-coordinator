@@ -46,7 +46,7 @@ export class PostgresPrintQueue implements QueuePort {
     const direct = process.env.DATABASE_DIRECT_URL?.trim();
     const connectionString = direct || process.env.DATABASE_URL?.trim();
     const url = URL.parse(connectionString ?? "");
-    const poolPort = (value: string) => ["6432", "6543"].includes(value);
+    const poolPort = (value: string) => value.split(",").some(port => ["6432", "6543"].includes(port.trim()));
     if (!url || !["postgres:", "postgresql:"].includes(url.protocol) ||
         (!direct && process.env.NODE_ENV === "production") || poolPort(url.port) || /-pooler\./i.test(url.hostname) ||
         [...url.searchParams].some(([name, value]) =>

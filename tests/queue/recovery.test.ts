@@ -608,6 +608,20 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it("retries an unreadable reference lookup after an uncertain create without a second POST", async () => {
+    await open();
+    const { store, fetchImpl, work } = setup(false);
+    fetchImpl.mockResolvedValueOnce(new Response("<html>"))
+      .mockResolvedValueOnce(json({ outcome: "Ok" }))
+      .mockResolvedValueOnce(json({ outcome: "Ok", orders: [wire] }));
+    await queue.enqueue(task);
+    await sql(`UPDATE ${schema}.job SET retry_delay=0,retry_backoff=false`);
+    await work();
+    await vi.waitFor(async () => expect(await store.order(task, new AbortController().signal)).toBeTruthy(), wait);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "GET", "GET"]);
+    expect(alerts).toEqual([]);
+  });
+
   it.each([true, false])("recovers an unreadable create after lookup, found=%s", async found => {
     await open();
     const { store, fetchImpl, work } = setup(false);

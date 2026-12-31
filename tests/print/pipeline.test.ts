@@ -255,6 +255,18 @@ describe("generation-fenced print worker", () => {
     expect(store.recordCancellation).not.toHaveBeenCalled();
   });
 
+  it("refuses expired artwork before reserving a request", async () => {
+    const { store, router, queue } = setup();
+    store.loadForSubmission = async () => ({ job, artworkExpiresAt: new Date(0) });
+    const beforeRequest = vi.fn();
+    vi.stubEnv("PRINT_ASSET_ALLOWED_HOSTS", "example.invalid/print/");
+    try {
+      await expect(printHandler(router, store, queue)(task, printKey(task), new AbortController().signal,
+        { replay: false, beforeRequest })).rejects.toThrow("artwork_expiring");
+      expect(beforeRequest).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("checks 24 hours of artwork access again after the rate wait", async () => {
     const { store, router, queue, fetchImpl } = setup();
     const input = submission();
@@ -322,7 +334,34 @@ describe("generation-fenced print worker", () => {
     await expect(run("print.cancel")).rejects.toMatchObject({ status: 404 });
   });
 
-  it.each(["unknown detail", "temporary issue", "null reference", "HTML 404"])("persists and alerts once for %s polls then recovers", async scenario => {
+  it("retains the hold and schedules a poll on a still-invisible submit redrive", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    await store.recordOrder(task, { ...order, attention: "on_hold" });
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "EntityNotFound" }, 404));
+    await expect(printHandler(router, store, queue)(task, printKey(task), new AbortController().signal,
+      { replay: true, redriven: true, beforeRequest: vi.fn() })).rejects.toThrow("vendor_attention");
+    expect((await queue.stats()).pending).toBe(1);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET"]);
+  });
+
+  it("reports NotDownloaded only once across repeated polls", async () => {
+    const { store, router, queue, fetchImpl } = setup();
+    const poll = { ...task, type: "print.reconcile" as const };
+    const reportWarning = vi.fn();
+    await store.recordOrder(task, order);
+    fetchImpl.mockImplementation(async () => json({ outcome: "Ok", order: {
+      id: order.vendorOrderId, merchantReference: order.clientOrderId, status: { stage: "InProgress" },
+      issues: [{ errorCode: "order.items.assets.NotDownloaded" }],
+    } }));
+    for (let i = 0; i < 2; i++) {
+      const next = await printHandler(router, store, queue)(poll, printKey(poll), new AbortController().signal,
+        { replay: false, beforeRequest: vi.fn(), reportWarning });
+      expect(next).toBeInstanceOf(Date);
+    }
+    expect(reportWarning).toHaveBeenCalledOnce();
+  });
+
+  it.each(["unknown detail", "temporary issue", "null reference", "HTTP 404", "HTTP 400", "HTTP 403", "oversized"])("persists and alerts once for %s polls then recovers", async scenario => {
     const { store, router, queue, fetchImpl } = setup();
     const current = { ...task, type: "print.reconcile" as const };
     const reportWarning = vi.fn();
@@ -333,7 +372,8 @@ describe("generation-fenced print worker", () => {
     const patch = scenario === "temporary issue" ? { issues: [{ errorCode: "ItemUnavailable" }] }
       : scenario === "null reference" ? { merchantReference: null } : { status: { ...wire.status, details: { shipping: "New" } } };
     for (let i = 0; i < 2; i++) {
-      fetchImpl.mockResolvedValueOnce(scenario === "HTML 404" ? new Response("<html>", { status: 404 })
+      fetchImpl.mockResolvedValueOnce(scenario.startsWith("HTTP ") ? new Response("<html>", { status: Number(scenario.slice(5)) })
+        : scenario === "oversized" ? new Response("x".repeat(1048577))
         : json({ outcome: "Ok", order: { ...wire, ...patch } }));
       expect(await run()).toBeInstanceOf(Date);
       expect((await store.order(task, new AbortController().signal))?.order.attention)

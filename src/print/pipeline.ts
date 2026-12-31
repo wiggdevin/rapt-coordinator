@@ -2,7 +2,7 @@ import type { PrintJob } from "../contract/jan-v1-contract.js";
 import type { PrintHandler, PrintTask, QueuePort, Vendor } from "../queue/port.js";
 import type { PrintCancelResult, PrintFulfillmentAdapter, PrintOrderResult, PrintVendorDeletionResult } from "./adapter.js";
 
-import { PrintFailure, PrintHttpError, SubmissionRefused } from "./http.js";
+import { PrintFailure, PrintHttpError, SubmissionRefused, unreadableReply } from "./http.js";
 import { prepareProdigi } from "./prodigi.js";
 
 export class PrintRouter {
@@ -106,16 +106,16 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
         current = adapter.lookupByVendorId
           ? await adapter.lookupByVendorId(id, clientOrderId, context) : await adapter.lookup(clientOrderId, context);
       } catch (error) {
-        const missing = error instanceof PrintHttpError && error.status === 404;
-        const unreadable = error instanceof PrintFailure &&
-          ["invalid_response", "unknown_status", "response_too_large"].includes(error.code);
-        if (task.type !== "print.reconcile" || (!missing && !unreadable)) throw error;
-        current = missing ? null : { ...previous, attention: "unknown_status" };
+        if (error instanceof PrintHttpError && error.status === 404) {
+          current = null;
+        } else {
+          const rejected = error instanceof PrintHttpError && [400, 403].includes(error.status);
+          if (task.type !== "print.reconcile" || (!rejected && !unreadableReply(error))) throw error;
+          current = { ...previous, attention: "unknown_status" };
+        }
       }
-      if (!current && task.type === "print.reconcile") {
-        if (awaitingVisibility(previous)) return binding;
-        current = { ...previous, attention: "unknown_status" };
-      }
+      if (!current && awaitingVisibility(previous)) return binding;
+      if (!current && task.type === "print.reconcile") current = { ...previous, attention: "unknown_status" };
       if (!current || current.vendorOrderId !== id) throw new PrintFailure("order_mismatch");
       return store.recordOrder(task, current);
     };
@@ -131,7 +131,11 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
     if (!saved && (task.type !== "print.submit" || attempt.replay)) {
       const ref = await store.clientOrderId(task, signal);
       signal.throwIfAborted();
-      const found = await adapter.lookup(ref, context);
+      const found = await adapter.lookup(ref, context).catch(error => {
+        // An unreadable search is not evidence that the original create failed.
+        if (unreadableReply(error)) throw new PrintFailure("uncertain_create");
+        throw error;
+      });
       if (found) saved = await store.recordOrder(task, found);
     }
     if (task.type === "print.submit") {

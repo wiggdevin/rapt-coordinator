@@ -82,11 +82,12 @@ Serialize poll and callback writes under that same lock. Persist a separate
 callback watermark per binding and deduplicate event IDs. Reject callbacks
 older than the watermark. Apply the same forward-only transitions and
 same-status metadata rules to both paths. A poll has no vendor timestamp,
-so never advance the callback watermark from the local poll time. Have the
-private worker capture the binding revision before the GET. If a concurrent
-callback changed it, discard stale poll metadata and fetch again before
-overwriting it. If an incoming callback conflicts with newer polled metadata,
-reconcile by fresh GET before committing conflicting changes. Preserve
+so never advance the callback watermark from the local poll time.
+`printHandler` reads the binding, fetches the vendor order once and calls
+`recordOrder(task, order)`. It passes no expected revision and cannot detect
+a callback that committed during that GET. Row locking alone cannot order
+the two observations. Preserve the current record on conflicting evidence
+and arrange a fresh reconciliation in the private store integration. Preserve
 terminal states and escalate conflicting terminal evidence.
 
 An external vendor can start printing before
@@ -113,7 +114,9 @@ before any submit. Cleanup does the same. A not-yet-visible acceptance
 defers cleanup with increasing waits for up to eight hours, then escalates
 as `unresolved_acceptance`. For `on_hold` and `unknown_status`, both polls
 and cancellation treat a 404 as temporarily invisible until 21 days from
-original acceptance. An odd poll response saves attention and alerts once
+original acceptance. A submit redrive that still cannot see a held order
+retains the ID and attention, keeps the poll scheduled and alerts again.
+Unreadable polls and HTTP 400 or 403 save attention and alert once
 when the flag changes. Pending orders keep their next poll. Reconciliation stops on terminal results or
 after 21 days with `reconcile_horizon_exceeded`.
 
@@ -142,6 +145,8 @@ Retry-After, capped at one hour. Fractional seconds round up and past
 HTTP dates give zero delay. Negative, missing or malformed values use 60
 seconds. A 429 consumes no retry budget. A create with an unreadable success body retries as `uncertain_create`.
 Both paths look up prior acceptance before another POST with the same key.
+An unreadable reference lookup also retries as `uncertain_create` without
+placing another order.
 Timeouts, network failures, 409 InProgress and 5xx back off with jitter from
 two seconds up to one hour. Twenty retries give a minimum nominal
 36,494 seconds of delay. Non-JSON 500 gets only one retry. Other HTTP
@@ -224,7 +229,8 @@ sandbox setting. Set `PRINT_ASSET_ALLOWED_HOSTS` to comma-separated
 `host/path-prefix/` entries, such as `example.invalid/print/`. Each entry must
 cover print files only. Use the exact HTTPS host including any non-default
 port and a non-root, case-sensitive directory prefix. Host-only entries,
-private paths outside the prefix and empty configuration refuse submission. The default
+private paths outside the prefix, invalid UTF-8, dot segments with path
+parameters and empty configuration refuse submission. The default
 `PRODIGI_DEFAULT_SKU` is GLOBAL-GRE-MOH-7X5-BLA for blank envelopes.
 Only GB with GLOBAL-GRE-MOH-7X5-DIR qualifies for Prodigi direct mail.
 Only the US sales-tax warning is tolerated on quotes. Non-zero tax, branding or

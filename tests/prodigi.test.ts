@@ -163,7 +163,7 @@ describe("Prodigi REST v4", () => {
     expect(fetchImpl.mock.calls[0]![0]).toMatch(/^https:\/\/api\.prodigi\.com\/v4.0\//);
   });
 
-  it.each(["a%5C..%5Cprivate", "a%252Fb"])("rejects encoded artwork path %s", async path => {
+  it.each(["a%5C..%5Cprivate", "a%252Fb", "..;/private/a", "..%3B/private/a", "%c0%ae%c0%ae/private"])("rejects encoded artwork path %s", async path => {
     const { adapter, fetchImpl } = setup();
     const artwork_url = "https://example.invalid/print/" + path;
     await expect(adapter.submit({ ...job, artwork_url }, randomUUID(), ctx)).rejects.toThrow("validation");
@@ -198,6 +198,12 @@ describe("Prodigi REST v4", () => {
     const r = JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body)).recipient;
     expect(r).toMatchObject({ name: "fixture", address: { countryCode: "US" } });
     expect(r.phoneNumber).toBeUndefined();
+  });
+
+  it("preserves lowercase onhold with only a vendor id", async () => {
+    const { adapter, fetchImpl } = setup();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "onhold", order: { id: order.id } }));
+    await expect(adapter.submit(job, randomUUID(), ctx)).resolves.toMatchObject({ vendorOrderId: order.id, attention: "on_hold" });
   });
 
   it("flags OnHold and CreatedWithIssues and refuses tax, currency and availability surprises", async () => {

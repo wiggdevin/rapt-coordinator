@@ -127,6 +127,10 @@ export function prepareProdigi(job: PrintJob) {
 function permittedAsset(asset: URL) {
   if (asset.protocol !== "https:" || asset.username || asset.password || /%(?:2f|5c|25)/i.test(asset.pathname))
     return false;
+  // Reject invalid UTF-8 and dot segments hidden by path parameters.
+  try {
+    if (/\/\.{1,2};/.test(decodeURIComponent(asset.pathname))) return false;
+  } catch { return false; }
   return process.env.PRINT_ASSET_ALLOWED_HOSTS?.split(",").some(entry => {
     const rule = entry.trim();
     const slash = rule.indexOf("/");

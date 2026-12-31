@@ -290,6 +290,7 @@ it("rejects livelocking limits, transaction poolers and production fallback", as
       await expect.soft(PostgresPrintQueue.open(options)).rejects.toThrow(/Invalid print worker/);
     for (const host of ["localhost/db?POOL_MODE=transaction", "localhost/db?PgBouncer=true",
       "localhost:6432/db", "localhost/db?PORT=6432", "localhost/db?HOST=db-pooler.example.invalid",
+      "localhost/db?port=5432,6432", "localhost/db?Port=6543%2C5432",
       "db-pooler.example.invalid/db", "localhost/db?pool_mode=TRANSACTION", "localhost:6543/db", "localhost/db?pgbouncer=true"]) {
       vi.stubEnv("DATABASE_DIRECT_URL", "postgresql://" + host);
       await expect(PostgresPrintQueue.open()).rejects.toThrow(/Direct Postgres/);
