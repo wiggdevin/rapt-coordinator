@@ -6,8 +6,11 @@
 // proposals do not pile up as the ledger grows.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { generateKeyPairSync } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
 import type { GrantingOpType, LogAEntry } from "../../src/contract/jan-v1-contract.js";
+import { DecisionProof } from "../../src/ledger/decision.js";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
 import { canonicalJson, decisionKey, sha256Hex, TwoPhaseLedger, type CheckpointKeys } from "../../src/ledger/wal.js";
 import { fakeStores, runtime } from "./fakes.js";
@@ -63,10 +66,13 @@ export async function seededLedger(size: number) {
     put(payload_blob_key, body);
     return append({ kind: "PROPOSE", op_id, op_type, payload_sha256, payload_blob_key });
   };
-  const decide = (op_id: string, kind: "COMMIT" | "ABORT", ref: { ref_seq: number } | { ref_intent_id: string }) => {
-    const body = canonicalJson({ op_id, decision: kind, ...ref, decided_at: now });
+  // The ledger accepts only decisions that carry its proof of origin.
+  const proof = new DecisionProof(checkpoints);
+  const decide = (op_id: string, kind: "COMMIT" | "ABORT", ref: LogAEntry | { ref_intent_id: string }) => {
+    const [target, proposalHash] = "entry_hash" in ref ? [{ ref_seq: ref.seq }, ref.entry_hash] : [ref, undefined];
+    const body = proof.seal({ record: { op_id, decision: kind, ...target, decided_at: now }, epoch: 1, proposalHash });
     put(decisionKey(op_id), body);
-    return append({ kind, op_id, ...ref, decision_hash: sha256Hex(body) });
+    return append({ kind, op_id, ...target, decision_hash: sha256Hex(body) });
   };
   // One proposal that stays open sits far below the checkpoint, at sequence 1.
   propose(OPEN_PROPOSAL, "REINSTATE_COPY", { copy_id: uuid("copy0.1") });
@@ -76,7 +82,7 @@ export async function seededLedger(size: number) {
     const proposal = i % 2
       ? propose(grant, "REINSTATE_COPY", { copy_id: uuid(`copy${i - 1}.0`) })
       : propose(grant, "CREDENTIAL_MAPPED", { credential_hash: sha256Hex("credential" + i), copy_id: uuid("mapped" + i) });
-    decide(grant, "COMMIT", { ref_seq: proposal.seq });
+    decide(grant, "COMMIT", proposal);
     for (const half of [0, 1]) {
       append({ kind: "RESTRICT", op_id: uuid(`withdraw${i}.${half}`), op_type: "WITHDRAW_COPY", payload: { copy_id: uuid(`copy${i}.${half}`) } });
     }
@@ -89,6 +95,19 @@ export async function seededLedger(size: number) {
   const tag = new AsyncLocalStorage<string>();
   const calls: Call[] = [];
   const net: { silentWitness: boolean; hold?: Hold } = { silentWitness: false };
+  /** Store calls, noted as the ledger makes them: before the client signs a request. */
+  const started: Array<{ operation: string; done: Promise<unknown> }> = [];
+  const counted = <T extends object>(store: T) => new Proxy(store, {
+    get(target, property) {
+      const member: unknown = Reflect.get(target, property);
+      if (typeof member !== "function") return member;
+      return (...args: unknown[]) => {
+        const done: unknown = member.apply(target, args);
+        if (done instanceof Promise) started.push({ operation: tag.getStore() ?? "", done });
+        return done;
+      };
+    },
+  });
   const fetch = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const list = url.searchParams.has("list-type") || url.searchParams.has("versions");
@@ -110,6 +129,8 @@ export async function seededLedger(size: number) {
         const fail = () => reject(request.signal.reason);
         if (request.signal.aborted) fail();
         else request.signal.addEventListener("abort", fail, { once: true });
+        // The deadline passes only after the request arrives, however long signing took.
+        setImmediate(() => vi.advanceTimersByTime(1000));
       });
     }
     return fake.fetch(request);
@@ -117,7 +138,7 @@ export async function seededLedger(size: number) {
   /** A new instance: nothing cached, nothing recovered. */
   const instance = () => {
     const stores = createStoresFromEnv(env, { ...runtime, fetch });
-    return new TwoPhaseLedger(stores.logA, stores.witnessB, { cipher: stores.cipher, checkpoints });
+    return new TwoPhaseLedger(counted(stores.logA), counted(stores.witnessB), { cipher: stores.cipher, checkpoints });
   };
 
   // Checkpoint the history, then add a short fixed suffix of three entries.
@@ -148,20 +169,26 @@ export async function seededLedger(size: number) {
       fake.versions.length = 0;
       for (const version of saved.versions) fake.versions.push(version);
       calls.length = 0;
+      started.length = 0;
       net.silentWitness = false;
       net.hold = undefined;
     },
     /** Returns only the requests sent by `work`, even while other work runs. */
     async measure(work: () => Promise<unknown>) {
       const operation = "measured-" + ++operations;
-      await tag.run(operation, work);
-      const sent = () => calls.filter(call => call.operation === operation);
-      // A request that `work` did not await is still being signed when it returns.
-      for (let seen = -1; seen !== sent().length;) {
-        seen = sent().length;
-        await new Promise(resolve => setTimeout(resolve, 50));
+      const made = () => started.filter(call => call.operation === operation).map(call => call.done);
+      try {
+        await tag.run(operation, work);
+        // A call that `work` did not await may not have sent its request yet.
+        for (let seen = -1; seen !== made().length;) {
+          seen = made().length;
+          await Promise.allSettled(made());
+          await sleep(50);
+        }
+      } finally {
+        vi.useRealTimers();
       }
-      return sent();
+      return calls.filter(call => call.operation === operation);
     },
     /** Runs `work` and pauses it at its first request matching `at`. */
     async startPaused<T>(at: (call: Call) => boolean, work: () => Promise<T>) {
@@ -173,7 +200,11 @@ export async function seededLedger(size: number) {
       await Promise.race([reached.promise, done.then(() => { throw new Error("Work finished without pausing"); })]);
       return { done, resume: released.resolve };
     },
-    silenceWitness() { net.silentWitness = true; },
+    /** The witness stops answering. Until the next measured work ends, deadlines run on a fake clock. */
+    silenceWitness() {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+      net.silentWitness = true;
+    },
   };
 }
 

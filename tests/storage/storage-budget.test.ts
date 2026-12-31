@@ -5,9 +5,11 @@
 // number of checkpoint downloads times the number of segments. The ledger has one
 // checkpoint and one open proposal at every size.
 //
-// Runs at 2,500 and 10,000 entries. STORAGE_BUDGET_LARGE=1 adds 50,000.
+// Runs at 2,500 and 10,000 entries. STORAGE_BUDGET_LARGE=1 adds 50,000. A size
+// counts history entries: with the open proposal, the checkpoint's two entries
+// and a suffix of three, Log A holds six more.
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { sha256Hex, type TwoPhaseLedger } from "../../src/ledger/wal.js";
+import { sha256Hex, type ReconstructedLedgerState, type TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { OPEN_PROPOSAL, seededLedger, uuid, type Call, type SeededLedger } from "./storage-budget.fixture.js";
 
 interface Budget {
@@ -81,19 +83,24 @@ const budgets: Budget[] = [
     requests: 59, loads: 2,
     async run(f) {
       const ledger = await recovered(f);
-      return f.measure(async () => {
+      let after: ReconstructedLedgerState | undefined;
+      const calls = await f.measure(async () => {
         const { entry } = await ledger.proposeGrant(publication);
         await ledger.reconstruct();
         const commit = await ledger.commitGrant({ epoch: 1, op_id: publication.op_id, ref_seq: entry.seq });
         expect(commit.witnessed).toBe(true);
         // The coordinator reads the ledger again before it activates the edition.
-        await ledger.reconstruct();
+        after = await ledger.reconstruct();
       });
+      const { edition_id } = publication.payload;
+      expect(after?.editions.get(edition_id)).toEqual(publication.payload);
+      expect(after?.withdrawnEditions.has(edition_id)).toBe(false);
+      return calls;
     },
   },
   {
     operation: "abort of a new proposal on a recovered instance",
-    requests: 17, loads: 0,
+    requests: 16, loads: 0,
     async run(f) {
       const { entry } = await f.instance().proposeGrant(grant);
       const ledger = await recovered(f);
@@ -110,12 +117,12 @@ const budgets: Budget[] = [
   },
   {
     operation: "first restriction on a new instance, healthy witness",
-    requests: 34, loads: 1,
+    requests: 32, loads: 1,
     run: f => f.measure(() => withdraw(f.instance(), true)),
   },
   {
     operation: "first proposal on a new instance, healthy witness",
-    requests: 37, loads: 1,
+    requests: 38, loads: 1,
     run: f => f.measure(() => f.instance().proposeGrant(grant)),
   },
   {
@@ -136,12 +143,12 @@ const budgets: Budget[] = [
   {
     // The audit has read nothing the restriction can reuse: the dearest case.
     operation: "restriction during an audit paused at its witness read, new instance",
-    requests: 34, loads: 1,
+    requests: 32, loads: 1,
     run: f => withdrawDuringAudit(f, f.instance(), atWitnessRead),
   },
   {
     operation: "restriction during an audit paused at its log listing, new instance",
-    requests: 27, loads: 1,
+    requests: 25, loads: 1,
     run: f => withdrawDuringAudit(f, f.instance(), atLogListing),
   },
   {
