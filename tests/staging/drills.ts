@@ -57,7 +57,7 @@ async function verifyHead(drill: string, seq: number, kind: string) {
 async function recover() {
   assert(requests.logA < 1400 && requests.witnessB < 1400);
   const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, "writer"], {
-    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("VERCEL_"))),
+    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(VERCEL_|PRINT_|PRODIGI_|R2_BUCKET_MEDIA$)/.test(key))),
     stdio: ["ignore", "pipe", "ignore", 2], timeout: 180_000, killSignal: "SIGKILL",
   });
   let valid = true;

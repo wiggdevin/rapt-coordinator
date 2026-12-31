@@ -111,6 +111,9 @@ jobs:
           VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
           VERCEL_PRODUCTION_PROJECT_ID: ${{ secrets.VERCEL_PRODUCTION_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          R2_BUCKET_MEDIA: ${{ secrets.R2_BUCKET_MEDIA }}
+          PRINT_ASSET_ALLOWED_HOSTS: ${{ secrets.PRINT_ASSET_ALLOWED_HOSTS }}
+          PRODIGI_API_KEY: ${{ secrets.PRODIGI_API_KEY }}
         run: |
           export RAPT_LIVE_STAGING=1
           source docs/ops/live-settings.sh load

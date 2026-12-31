@@ -7,6 +7,8 @@ import { StorageAuthError, StorageResponseError, StorageUnavailableError, Recove
 import { failedResponse, resetResponse } from "./stores.js";
 import { cleanup, guard, removed, requests, started } from "./stores.js";
 import { databaseDrills, guardPostgres } from "./postgres.js";
+import { callDeletion } from "./private.js";
+import { workerDrills } from "./worker.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
@@ -27,7 +29,8 @@ async function run() {
   mkdirSync(dir);
   const proofs = [];
   try {
-    for (const [drill, execute] of Object.entries({ ...drills, ...databaseDrills })) {
+    const deletion = env.GITHUB_ACTIONS === "true" ? workerDrills(callDeletion) : {};
+    for (const [drill, execute] of Object.entries({ ...drills, ...databaseDrills, ...deletion })) {
       stage = drill;
       resetResponse();
       const started_at = new Date().toISOString();
