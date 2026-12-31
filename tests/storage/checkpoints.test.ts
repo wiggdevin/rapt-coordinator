@@ -26,8 +26,9 @@ function setup() {
   return { ...open(), open, checkpoints, fake, events };
 }
 
-it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", async n => {
-  const { fake, ledger, open, checkpoints } = setup();
+function seeded(n: number) {
+  const fixture = setup();
+  const { fake } = fixture;
   fake.pageSize = 1000;
   let prev_hash = "0".repeat(64);
   for (let seq = 1; seq <= n; seq++) {
@@ -45,6 +46,11 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
     fake.addVersion("run/witness/" + String(seq).padStart(20, "0") + ".json", canonicalJson(toWitness(entry)));
     prev_hash = entry.entry_hash;
   }
+  return fixture;
+}
+
+it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", async n => {
+  const { fake, ledger, open, checkpoints } = seeded(n);
   expect((await ledger.audit()).withdrawnCopies.size).toBe(n * 4 / 5);
   fake.requests.length = 0;
   await ledger.proposeGrant({ ...grant, payload: { copy_id: "1" } });
@@ -868,4 +874,53 @@ it("checks the recorded hash of a warm pre-boundary point lookup", async () => {
   await expect(warm.findProposalForOp(grant.op_id)).rejects.toThrow(/Checkpoint operation mismatch/);
   await expect(warm.commitGrant({ op_id: grant.op_id, epoch: 1, ref_seq: entry.seq })).rejects.toThrow(/Checkpoint operation mismatch/);
   expect(await warm.getDecision(grant.op_id)).toBeNull();
+});
+
+it.each([
+  [10000, 60, 60], [10000, 100, 10], [10000, 100, 100], [50000, 60, 60], [10000, 200, 10],
+])("witnesses a first withdrawal at %i entries with %i ms R2 and %i ms B2", async (n, r2, b2) => {
+  const { ledger, fake, open } = seeded(n);
+  await ledger.writeBaselineCheckpoint(1, "cp1");
+  const segments = (await ledger.getProposalPayload("cp1"))!.chunks as string[];
+  const fetch = fake.fetch;
+  fake.requests.length = 0;
+  fake.fetch = async req => {
+    if (fake.requests.length >= 24 + segments.length) throw new Error("Unexpected full scan");
+    const ms = new URL(req.url).hostname === "witness.invalid" ? b2 : r2;
+    await new Promise(resolve => setTimeout(resolve, ms));
+    return fetch(req);
+  };
+  expect((await open().ledger.recordRestriction(restrict)).witnessed).toBe(true);
+  expect(fake.requests).toHaveLength(24 + segments.length);
+}, 120000);
+
+it.each(["new", "recovered"])("gives a silent witness one second on a %s instance", async mode => {
+  const { open, fake } = await checkpointFixture();
+  const { ledger, witnessB } = open();
+  if (mode === "recovered") await ledger.reconstruct();
+  const silent = vi.spyOn(witnessB, "getHistoryFrom").mockImplementation(() => new Promise(() => {}));
+  const start = performance.now();
+  const result = await ledger.recordRestriction({ ...restrict, op_id: "timeout" });
+  const elapsed = performance.now() - start;
+  expect(elapsed).toBeGreaterThanOrEqual(950);
+  expect(elapsed).toBeLessThan(1500);
+  expect(silent).toHaveBeenCalledTimes(1);
+  expect(result.witnessed).toBe(false);
+  expect(fake.r2.has("run/" + entryKey(4))).toBe(true);
+});
+
+it("shares the remaining second across both signed witness reads", async () => {
+  const { open } = await checkpointFixture();
+  const { ledger, witnessB } = open();
+  const range = witnessB.getHistoryFrom.bind(witnessB);
+  const reads = vi.spyOn(witnessB, "getHistoryFrom")
+    .mockImplementationOnce(async (...args) => {
+      await new Promise(resolve => setTimeout(resolve, 650));
+      return range(...args);
+    })
+    .mockImplementationOnce(() => new Promise(() => {}));
+  const start = performance.now();
+  expect((await ledger.recordRestriction({ ...restrict, op_id: "second-timeout" })).witnessed).toBe(false);
+  expect(performance.now() - start).toBeLessThan(1500);
+  expect(reads).toHaveBeenCalledTimes(2);
 });

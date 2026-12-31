@@ -26,7 +26,7 @@ import { AuditFence, AuditFencedError } from "./audit-fence.js";
 import { capture, indexEntry, type OperationIndex, serialize, Checkpoints, type Checkpoint, type CheckpointKeys } from "./checkpoint.js";
 export type { CheckpointKeys };
 import { mapReads } from "./parallel.js";
-import { RestrictPayloadSchemas, decode, atSeq, height, checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, toWitness, type Prefix } from "./protocol.js";
+import { RestrictPayloadSchemas, decode, atSeq, height, checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, WitnessBudget, toWitness, type Prefix } from "./protocol.js";
 
 export class PreconditionFailedError extends Error {
   readonly status = 412;
@@ -230,37 +230,37 @@ export class TwoPhaseLedger {
     return this.options.now?.() ?? new Date();
   }
 
-  private async preflight(opId: string, signal?: AbortSignal, ref = Infinity): Promise<Prefix> {
+  private async preflight(opId: string, budget?: WitnessBudget, ref = Infinity): Promise<Prefix> {
     await this.waitForPrime();
     const fenced = await this.fence?.read();
-    if (fenced && !signal) throw new AuditFencedError(fenced);
-    let offline = !!fenced || signal?.aborted;
+    if (fenced && !budget) throw new AuditFencedError(fenced);
+    let offline = !!fenced || budget?.expired;
     if (this.checkpoints && !this.active && !this.audited && !offline) {
       try {
-        const window = await this.signedPrefix(signal);
+        const window = await this.signedPrefix(budget);
         if (window) {
           const result = await this.replay(false, window);
           this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
-        } else if (!signal) {
+        } else if (!budget) {
           // A missing locator cannot establish that no checkpoint exists.
           return this.readLedger(true);
         }
       } catch (error) {
-        if (!signal && !canReplay(error)) throw error;
+        if (!budget && !canReplay(error)) throw error;
         this.reader.cache.missing(0);
-        if (!signal) return this.readLedger(true);
+        if (!budget) return this.readLedger(true);
         // A withdrawal needs verified chain continuity, not a working
         // accelerator or replayable grants. Let the direct read decide.
         offline = error instanceof StorageUnavailableError;
       }
     }
     const base = this.active;
-    if (!base) return this.reader.read(true, !!signal, ref, offline ? AbortSignal.abort() : signal);
+    if (!base) return this.reader.read(true, !!budget, ref, offline ? new WitnessBudget(0) : budget);
     let prefix: Prefix;
     try {
-      prefix = offline ? await this.reader.readSuffix(base.boundary) : await this.reader.suffix(base.boundary, signal);
+      prefix = offline ? await this.reader.readSuffix(base.boundary) : await this.reader.suffix(base.boundary, budget);
     } catch (error) {
-      if (!signal || offline || !(error instanceof StorageUnavailableError)) throw error;
+      if (!budget || offline || !(error instanceof StorageUnavailableError)) throw error;
       prefix = await this.reader.readSuffix(base.boundary);
     }
     // A signed index authenticates point reads even for closed operations.
@@ -312,10 +312,10 @@ export class TwoPhaseLedger {
   ) {
     const limit = this.options.maxAppendRetries ?? 32;
     // One preflight budget per restriction, even across sequence races.
-    let signal = partial.kind === "RESTRICT" ? AbortSignal.timeout(this.options.restrictionPreflightMs ?? 1000) : undefined;
+    let budget = partial.kind === "RESTRICT" ? new WitnessBudget(this.options.restrictionPreflightMs ?? 1000) : undefined;
     for (let attempt = 0; attempt < limit; attempt++) {
-      const prefix = attempt === 0 && initial ? initial : await this.preflight(partial.op_id, signal, partial.ref_seq);
-      if (prefix.unavailable) signal = AbortSignal.abort();
+      const prefix = attempt === 0 && initial ? initial : await this.preflight(partial.op_id, budget, partial.ref_seq);
+      if (prefix.unavailable) budget = new WitnessBudget(0);
       const { entries } = prefix;
       const matchesId = prefix.related?.length ? [...prefix.related, ...entries] : entries;
       if (partial.kind === "PROPOSE" && matchesId.some((e) => e.op_id === partial.op_id && e.kind === "ABORT")) {
@@ -743,7 +743,7 @@ export class TwoPhaseLedger {
     return (await this.readLedger(true)).state;
   }
 
-  private async signedPrefix(signal?: AbortSignal, reconstructing = false) {
+  private async signedPrefix(budget?: WitnessBudget, reconstructing = false) {
     const checkpoints = this.checkpoints!;
     const hint = await checkpoints.latest().catch(error => {
       // Standalone reconstruction can still discover baselines by inventory
@@ -767,7 +767,7 @@ export class TwoPhaseLedger {
     if (!boundary) throw new RecoveryFailClosedError("Missing checkpoint boundary");
     const entry = decode(boundary.body);
     if (entry.seq !== seq || entry.entry_hash !== base.head) throw new RecoveryFailClosedError("Checkpoint boundary mismatch");
-    const prefix = await this.reader.suffix(entry, signal);
+    const prefix = await this.reader.suffix(entry, budget);
     const commit = atSeq(prefix, hint.commit);
     if (atSeq(prefix, proposal.seq)?.entry_hash !== proposal.entry_hash ||
         commit?.kind !== "COMMIT" || commit.ref_seq !== proposal.seq || commit.op_id !== proposal.op_id ||
