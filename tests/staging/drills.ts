@@ -1,3 +1,4 @@
+import { offline, rollback } from "./offline.js";
 import { shell, settlement } from "./shell.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -57,7 +58,7 @@ async function verifyHead(drill: string, seq: number, kind: string) {
 async function recover() {
   assert(requests.logA < 1400 && requests.witnessB < 1400);
   const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!, "writer"], {
-    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGENT_|VERCEL_|R2_BUCKET_(MEDIA|EDGE)$)/.test(key))),
+    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGENT_|VERCEL_|EDGE_|R2_BUCKET_(MEDIA|EDGE)$)/.test(key))),
     stdio: ["ignore", "pipe", "ignore", 2], timeout: 180_000, killSignal: "SIGKILL",
   });
   let valid = true;
@@ -142,4 +143,4 @@ async function truncate() {
   return { witness_ahead: true, recovery_blocked: true, grant_blocked: true };
 }
 
-export const drills = { [shell]: settlement, [takeover]: recover, [truncated]: truncate, [aborted]: reinstate };
+export const drills = { [offline]: rollback, [shell]: settlement, [takeover]: recover, [truncated]: truncate, [aborted]: reinstate };

@@ -19,8 +19,8 @@ export type Fault = {
 export let failedResponse = "";
 export function resetResponse() { failedResponse = ""; }
 
-export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0, media: 0, edgeStorage: 0 };
-export const removed = { logA: 0, witnessB: 0, media: 0, edgeStorage: 0 };
+export const requests = { logA: 0, witnessB: 0, postgres: 0, vercel: 0, media: 0, edgeStorage: 0, edge: 0 };
+export const removed = { logA: 0, witnessB: 0, media: 0, edgeStorage: 0, edge: 0 };
 export const started = Date.now();
 const child = process.argv[2] === "writer";
 const env = process.env;
@@ -87,6 +87,21 @@ export function open(drill: string, fault?: Fault, options: {
     primaryHook: options.primaryHook, onCacheEvent: options.onCacheEvent,
   });
   return { logA, witnessB, ledger };
+}
+
+export function edgeStore(prefix: string) {
+  assert.equal(prefix, env.RAPT_STORE_PREFIX + "providers/drill-10/");
+  assert.match(prefix, /^drills\/[1-9]\d*-[1-9]\d*\/providers\/drill-10\/$/);
+  assert.match(env.R2_BUCKET_EDGE!, /-staging-[0-9a-f]{6,}$/);
+  assert.notEqual(env.R2_BUCKET_EDGE, env.R2_BUCKET_WAL);
+  assert.notEqual(env.R2_BUCKET_EDGE, env.R2_BUCKET_MEDIA);
+  const { r2 } = readStorageConfig({ ...env, RAPT_STORE_PREFIX: prefix, R2_BUCKET_WAL: env.R2_BUCKET_EDGE });
+  const runtime = transport("edge");
+  return {
+    store: new R2ObjectStore(r2, runtime),
+    fetch: runtime.fetch,
+    clear: () => emptyPrefix(new S3Client(r2, transport("edge", undefined, true)), "edge"),
+  };
 }
 
 async function clean(provider: Provider) {

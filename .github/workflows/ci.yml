@@ -35,3 +35,5 @@ jobs:
       - run: npm run typecheck -- --project tests/contract/tsconfig.json
       - run: npm test
       - run: npm run build
+      - name: Exercise timed orders against loopback
+        run: node tests/staging/capacity/orders.mjs "$RUNNER_TEMP/orders.json" --smoke
