@@ -1,0 +1,60 @@
+{
+ "captured_utc": "2026-12-30",
+ "captured_by": "Lead, Mac Studio, staging/sandbox credentials only",
+ "note": "Scrubbed: status codes, error codes and field shapes only. No ids, keys, request ids or customer data.",
+ "store": "backblaze-b2 s3 api (Witness B, staging bucket)",
+ "steps": [
+  {
+   "step": "two plain PUTs to one key",
+   "put_status": [
+    200,
+    200
+   ],
+   "put_returns_version_id": true,
+   "versions_listed": 2,
+   "list_order": "newest-first",
+   "first_write_is_latest": [
+    "false"
+   ],
+   "version_ids_sort_lexicographically_by_time": false,
+   "mtime_precision_example_len": 24
+  },
+  {
+   "step": "GET oldest version by versionId",
+   "status": 200,
+   "body_is_first": true
+  },
+  {
+   "step": "plain GET returns newest",
+   "status": 200,
+   "body_is_second": true
+  },
+  {
+   "step": "12 concurrent plain PUTs to one key",
+   "all_200": true,
+   "versions_listed_each_pass": [
+    12,
+    12,
+    12,
+    12,
+    12
+   ],
+   "oldest_by_min_version_id_stable": true,
+   "oldest_by_mtime_stable": true,
+   "min_version_id_equals_min_mtime": false,
+   "distinct_mtimes": 9
+  },
+  {
+   "step": "list immediately after PUT (8 keys)",
+   "list_misses": 0
+  },
+  {
+   "step": "delete every probe version with the staging witness key",
+   "versions_before": 22,
+   "deleted": 22,
+   "failed": 0,
+   "failure_codes": {},
+   "versions_left": 0
+  }
+ ]
+}

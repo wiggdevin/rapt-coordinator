@@ -1,0 +1,128 @@
+name: Staging drills
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        type: choice
+        description: Staging suite to run
+        required: true
+        options: [live, chaos, load, all]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-drills
+  cancel-in-progress: false
+
+jobs:
+  drills:
+    if: github.ref == 'refs/heads/main'
+    environment: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SUITE: ${{ inputs.suite }}
+      RAPT_STORE_PREFIX: drills/${{ github.run_id }}-${{ github.run_attempt }}/
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGDATABASE: drills
+      PGUSER: postgres
+    services:
+      postgres:
+        image: postgres:16@sha256:8c56a5f8982cf54400049fdfa1887ac6c3894f9a3c2e1c96646a69a7b9751084
+        env:
+          POSTGRES_DB: drills
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d drills"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22.18.0
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - name: Check settings and staging targets
+        id: guard
+        env: &storage
+          RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}
+          R2_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_ACCESS_KEY_ID || '' }}
+          R2_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_SECRET_ACCESS_KEY || '' }}
+          WITNESS_B_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_ACCESS_KEY_ID || '' }}
+          WITNESS_B_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_SECRET_ACCESS_KEY || '' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
+          R2_BUCKET_WAL: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_BUCKET_WAL || '' }}
+          WITNESS_B_ENDPOINT: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_ENDPOINT || '' }}
+          WITNESS_B_BUCKET: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_BUCKET || '' }}
+          WITNESS_B_REGION: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_REGION || '' }}
+        run: |
+          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
+            umask 077
+            openssl rand -hex 32 > "$RUNNER_TEMP/wal-key"
+            export WAL_AES_GCM_KEY_HEX
+            WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+          fi
+          node docs/ops/staging-guard.mjs preflight
+
+      - name: Live storage
+        id: live
+        if: inputs.suite == 'live' || inputs.suite == 'all'
+        env: *storage
+        run: |
+          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/live-failures.json"
+          export WAL_AES_GCM_KEY_HEX
+          WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+          npm run test:live -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/live.json" >/dev/null 2>&1
+
+      # The current chaos and load harnesses use simulated providers. Neither needs cloud credentials.
+      - name: Ten chaos drills
+        id: chaos
+        if: "!cancelled() && steps.guard.outcome == 'success' && (inputs.suite == 'chaos' || inputs.suite == 'all')"
+        env:
+          CHAOS_EVIDENCE_DIR: ${{ runner.temp }}/evidence
+        run: |
+          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/chaos-failures.json"
+          npm run test:chaos -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/chaos.json" >/dev/null 2>&1
+
+      - name: Customer day
+        id: load
+        if: "!cancelled() && steps.guard.outcome == 'success' && (inputs.suite == 'load' || inputs.suite == 'all')"
+        env:
+          CHAOS_EVIDENCE_DIR: ${{ runner.temp }}/load-reports
+          RAPT_LOAD_METRICS_FILE: ${{ runner.temp }}/load-metrics.json
+        run: |
+          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/load-failures.json"
+          npm run test:load -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/load.json" >/dev/null 2>&1
+
+      - name: Require coverage, evidence and load budgets
+        id: gate
+        if: "!cancelled() && steps.guard.outcome == 'success'"
+        env:
+          LIVE_OUTCOME: ${{ steps.live.outcome }}
+          CHAOS_OUTCOME: ${{ steps.chaos.outcome }}
+          LOAD_OUTCOME: ${{ steps.load.outcome }}
+        run: node docs/ops/drill-gate.mjs
+      - name: Check artifacts for sensitive values
+        id: scan
+        if: "!cancelled() && steps.guard.outcome == 'success'"
+        env: *storage
+        run: |
+          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
+            export WAL_AES_GCM_KEY_HEX
+            WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+            rm "$RUNNER_TEMP/wal-key"
+          fi
+          node docs/ops/staging-guard.mjs scan
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: "!cancelled() && steps.scan.outcome == 'success'"
+        with:
+          name: staging-drills-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/results/*.json
+          if-no-files-found: error
+          retention-days: 14

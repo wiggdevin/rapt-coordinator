@@ -1,0 +1,71 @@
+{
+  "provider": "cloudflare-r2",
+  "bucket_role": "log-a-staging",
+  "probe": "conditional-delete",
+  "verdict": "ENFORCED: stale If-Match on DELETE was refused and the object survived",
+  "steps": [
+    {
+      "step": "create object (plain PUT)",
+      "status": 200,
+      "s3_error": null
+    },
+    {
+      "step": "replace with If-Match current etag",
+      "status": 200,
+      "s3_error": null
+    },
+    {
+      "step": "etag changed after replace",
+      "ok": true
+    },
+    {
+      "step": "DELETE with If-Match STALE etag",
+      "status": 412,
+      "s3_error": "PreconditionFailed"
+    },
+    {
+      "step": "GET after stale conditional DELETE",
+      "status": 200,
+      "s3_error": null,
+      "note": "200 = object survived (condition enforced); 404 = object was deleted (condition ignored)"
+    },
+    {
+      "step": "DELETE with If-Match CURRENT etag",
+      "status": 204,
+      "s3_error": null
+    },
+    {
+      "step": "GET after current conditional DELETE",
+      "status": 404,
+      "s3_error": "NoSuchKey",
+      "note": "404 expected"
+    },
+    {
+      "step": "DELETE with If-Match on a key that never existed",
+      "status": 404,
+      "s3_error": "NoSuchKey"
+    },
+    {
+      "step": "create second object",
+      "status": 200,
+      "s3_error": null
+    },
+    {
+      "step": "DELETE with If-Match: *",
+      "status": 204,
+      "s3_error": null
+    },
+    {
+      "step": "GET after If-Match: * DELETE",
+      "status": 404,
+      "s3_error": "NoSuchKey"
+    },
+    {
+      "step": "cleanup",
+      "found": 0,
+      "delete_failures": 0,
+      "objects_left_under_prefix": 0,
+      "ok": true
+    }
+  ]
+}
