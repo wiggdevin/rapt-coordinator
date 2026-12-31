@@ -659,7 +659,7 @@ export class TwoPhaseLedger {
     const current = prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0;
     const prior = this.finished(prefix, params.op_id);
     if (prior) {
-      if (prior.kind === "COMMIT" && params.decision === "ABORT") throw new PreconditionFailedError("Already committed");
+      if (prior.kind === "COMMIT" && params.decision === "ABORT") throw new PreconditionFailedError("Log A contains a COMMIT entry");
       if (prior.kind !== params.decision || prior.ref_seq !== params.ref_seq ||
           prior.ref_intent_id !== params.ref_intent_id) throw new PreconditionFailedError("Decision reference mismatch");
       const stored = await this.storedDecision(params.op_id);
@@ -892,6 +892,7 @@ export class TwoPhaseLedger {
    * candidates via pending markers and open proposals after a verified prefix.
    */
   async reconcilePendingDecisions(_currentEpoch: number): Promise<{ drivenCommits: string[]; drivenAborts: string[] }> {
+    // The verified Log A epoch determines supersession. Keep the caller argument for compatibility.
     return this.withReports(() => this.reconcile());
   }
 
