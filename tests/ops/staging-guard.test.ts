@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("c05313ab36725331158a854ccd1adf9d7ab21fa706f381a08f6a27c3f91e4b8d");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("678bd08447fa615543b62e3f037988b125f8400b6509b114900965f1e6dad8ec");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -95,11 +95,11 @@ it.each([
   expect(() => checkConfiguration(names, pkg, workflow.replace(original, changed))).toThrow();
 });
 
-it("forwards only the guarded staging marker and nine storage secrets", () => {
+it("confines four shell secrets to the guarded provider step", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
   const secrets = Object.keys(storage);
-  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(9);
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(22);
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
@@ -109,7 +109,11 @@ it("forwards only the guarded staging marker and nine storage secrets", () => {
   for (const key of Object.keys(generated)) expect(workflow).not.toContain("secrets." + key);
   const liveStep = workflow.split("id: live")[1]!.split("- name: Ten chaos")[0]!;
   expect(liveStep).toContain("env: *storage");
-  expect(workflow.split("id: providers")[1]!.split("id: live")[0]).toContain("env: *storage");
+  const provider = workflow.split("id: providers")[1]!.split("id: live")[0]!;
+  for (const key of [...secrets, "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
+    expect(provider).toContain(key + ": ${{ secrets." + key + " }}");
+  }
+  expect(provider).toContain("node docs/ops/staging-guard.mjs scan-providers");
   expect(workflow.split("id: scan")[1]).toContain("env: *storage");
   expect(workflow.split("id: chaos")[1]!.split("id: gate")[0]).not.toMatch(/secrets\.|\*storage/);
 });
@@ -211,6 +215,36 @@ it("keeps the main-only job and installs without scripts", () => {
   expect(workflow).toMatch(/^      - run: npm ci --ignore-scripts$/m);
 });
 
+function privateRevision(yaml: string) {
+  const step = yaml.split("\n      - ").find(s => s.includes("repository: wiggdevin/rapt-private"));
+  return step?.match(/^          ref: ([a-f0-9]{40})$/m)?.[1];
+}
+
+it("pins every workflow action to exactly 40 hexadecimal digits", () => {
+  for (const file of readdirSync(".github/workflows").filter(name => name.endsWith(".yml"))) {
+    const yaml = readFileSync(join(".github/workflows", file), "utf8");
+    for (const line of yaml.split("\n")) {
+      if (/^\s*(?:-\s*)?["']?uses["']?\s*:/.test(line)) {
+        expect(line, file).toMatch(/:\s*["']?[^\s@]+@[a-f0-9]{40}["']?\s*(?:#.*)?$/i);
+      }
+    }
+  }
+});
+
+it("pins the second checkout to a full commit for all only", () => {
+  const revision = privateRevision(workflow);
+  expect(revision).toBeDefined();
+  for (const ref of ["main", revision!.slice(0, 7)]) {
+    expect(privateRevision(workflow.replace(revision!, ref))).toBeUndefined();
+  }
+  const steps = workflow.split("\n      - ").filter(s => s.includes("drill libraries"));
+  expect(steps).toHaveLength(2);
+  for (const step of steps) expect(step).toContain("if: inputs.suite == 'all'");
+  expect(steps[0]).toContain("persist-credentials: false");
+  expect(workflow.indexOf("Build drill libraries")).toBeLessThan(workflow.indexOf("live-settings.sh create"));
+  expect(steps[1]).toContain("npm ci --ignore-scripts\n          npm run build");
+});
+
 it("allows only the read-only workflow permissions, including quoted keys", () => {
   expect(workflow.match(/^[ \t]*(?:permissions|"permissions"|'permissions')[ \t]*:/gm)).toHaveLength(1);
   expect(workflow).toMatch(/^permissions:\n  contents: read\n\n/m);
@@ -251,7 +285,8 @@ it("runs the exact gate command and uploads only scanned result JSON", () => {
   expect(workflow.match(/uses:\s*actions\/upload-artifact/g)).toHaveLength(1);
   const uploads = steps.filter(step => step.includes("uses: actions/upload-artifact@"));
   expect(uploads).toHaveLength(1);
-  expect(uploads[0]).toMatch(/^        if: "!cancelled\(\) && steps\.scan\.outcome == 'success'"$/m);
+  expect(uploads[0]).toContain("!cancelled() && steps.scan.outcome == 'success'");
+  expect(uploads[0]).toContain("steps.providers.outputs.scanned == 'true'");
   expect(uploads[0]!.split("\n").filter(line => line.trim().startsWith("path:"))).toEqual([
     "          path: ${{ runner.temp }}/results/*.json",
   ]);
@@ -270,4 +305,12 @@ it("blocks valid JSON outside the upload filename allow-list", () => {
   run("scan", {}, true);
   writeFileSync(join(cwd, "results/unexpected.json"), "{}");
   run("scan", {}, false);
+});
+
+it("screens raw provider proofs before the uncredentialed gate reads them", () => {
+  const dir = join(cwd, "provider-proofs");
+  mkdirSync(dir);
+  const env = { SUITE: "all", VERCEL_TEAM_ID: "team_synthetic" };
+  writeFileSync(join(dir, "drill-01-vercel-settlement.json"), JSON.stringify(env));
+  expect(run("scan-providers", env, false)).toBe("VERCEL_TEAM_ID");
 });

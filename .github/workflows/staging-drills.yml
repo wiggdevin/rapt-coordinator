@@ -48,6 +48,26 @@ jobs:
           node-version: 22.18.0
           package-manager-cache: false
       - run: npm ci --ignore-scripts
+      - name: Check out drill libraries
+        if: inputs.suite == 'all'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: wiggdevin/rapt-private
+          ref: cc9eb477667b58428415af60637edd629339a958
+          path: rapt-private
+          persist-credentials: false
+      - name: Build drill libraries
+        if: inputs.suite == 'all'
+        working-directory: rapt-private
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          node --input-type=module <<'EOF'
+          import { RaceFreeDeletionFence } from "./dist/deletion/fence.js";
+          import { evaluateGenericScan } from "./dist/edge/manifest.js";
+          import { R2ObjectStore } from "./dist/edge/r2.js";
+          EOF
+
       - name: Check settings and staging targets
         id: guard
         env: &storage
@@ -76,11 +96,29 @@ jobs:
         id: providers
         if: inputs.suite == 'all'
         timeout-minutes: 10
-        env: *storage
+        env:
+          RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          WITNESS_B_ACCESS_KEY_ID: ${{ secrets.WITNESS_B_ACCESS_KEY_ID }}
+          WITNESS_B_SECRET_ACCESS_KEY: ${{ secrets.WITNESS_B_SECRET_ACCESS_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET_WAL: ${{ secrets.R2_BUCKET_WAL }}
+          WITNESS_B_ENDPOINT: ${{ secrets.WITNESS_B_ENDPOINT }}
+          WITNESS_B_BUCKET: ${{ secrets.WITNESS_B_BUCKET }}
+          WITNESS_B_REGION: ${{ secrets.WITNESS_B_REGION }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
+          VERCEL_PRODUCTION_PROJECT_ID: ${{ secrets.VERCEL_PRODUCTION_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
           export RAPT_LIVE_STAGING=1
           source docs/ops/live-settings.sh load
-          node dist/staging/tests/staging/run.js
+          status=0
+          node dist/staging/tests/staging/run.js || status=$?
+          node docs/ops/staging-guard.mjs scan-providers
+          echo "scanned=true" >> "$GITHUB_OUTPUT"
+          exit "$status"
 
       - name: Live storage
         id: live
@@ -134,7 +172,7 @@ jobs:
           fi
           node docs/ops/staging-guard.mjs scan
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        if: "!cancelled() && steps.scan.outcome == 'success'"
+        if: "!cancelled() && steps.scan.outcome == 'success' && (inputs.suite != 'all' || steps.providers.outputs.scanned == 'true')"
         with:
           name: staging-drills-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/results/*.json
