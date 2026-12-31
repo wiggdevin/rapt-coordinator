@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
@@ -57,7 +57,7 @@ afterEach(async () => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
-async function run(overrides = {}) {
+async function run(overrides = {}, scan = false) {
   const keys = generateKeyPairSync("ed25519");
   const env = {
     ...testEnv(), RAPT_LIVE_STAGING: "1", RAPT_STORE_PREFIX: "drills/123-2/",
@@ -72,6 +72,21 @@ async function run(overrides = {}) {
   };
   for (const key of ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY"] as const) {
     env[key] = "synthetic";
+  }
+  if (scan) {
+    const fixture = join(build, "tests/staging/scan-fixture.js");
+    writeFileSync(fixture, `
+      import { guard, cleanup, requests } from "./stores.js";
+      import { publishRestoredCards } from "./postgres.js";
+      guard();
+      try {
+        const result = await publishRestoredCards();
+        console.log(JSON.stringify({ result, requests }));
+      } finally { await cleanup(); }
+    `);
+    return promisify(execFile)(process.execPath, [
+      "--import", resolve("tests/staging/loopback.mjs"), fixture,
+    ], { cwd, env, timeout: 20_000 });
   }
   return promisify(execFile)(process.execPath, [
     "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging/run.js"),
@@ -179,6 +194,37 @@ if (pgPort) {
     }, () => {});
     expect(result.accepted).toEqual(expect.arrayContaining(proofs.map(proof => proof.drill)));
     for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
+  }, 30_000);
+
+  it.each([false, true])("only hands verified restored rows to the publisher (corrupt=%s)", async corrupt => {
+    mkdirSync(join(cwd, "rapt-private/dist/drills"), { recursive: true });
+    writeFileSync(join(cwd, "rapt-private/dist/drills/edge.js"), `
+      const fs = require("node:fs");
+      fs.writeFileSync("called", "");
+      const input = JSON.parse(fs.readFileSync(0, "utf8"));
+      console.log(JSON.stringify({ requests: 4, result: input }));
+    `);
+    if (corrupt) fail = "checkpoint";
+    const child = run({ ...postgres, R2_BUCKET_EDGE: "edge-staging-abcdef", EDGE_MANIFEST_SIGNING_KEY: "synthetic" }, true);
+    if (corrupt) {
+      await expect(child).rejects.toMatchObject({ code: 1 });
+      expect(readdirSync(join(cwd, "rapt-private"))).not.toContain("called");
+    } else {
+      const { stdout } = await child;
+      const { result, requests } = JSON.parse(stdout);
+      expect(result).toEqual({
+        ledger_seq: 20, release_epoch: 1,
+        cards: ["after", "before", "early", "late"].map(id => ({
+          edition_id: id, credential_hash: createHash("sha256").update("card-" + id).digest("hex"),
+          bundle_sha256: createHash("sha256").update(id).digest("hex"), withdrawn: ["early", "late"].includes(id),
+        })),
+      });
+      expect(requests.edge).toBe(4);
+      for (const key of ["logA", "witnessB", "postgres"]) expect(requests[key]).toBeGreaterThan(0);
+    }
+    expect(fake.requests.some(r => r.key.includes("drill-10-") && r.key.includes("checkpoint-segments/"))).toBe(true);
+    expect(readdirSync(cwd)).not.toContain("provider-proofs");
+    verifyCleanup();
   }, 30_000);
 
   it("withholds proof and cleans both stores after a damaged checkpoint", async () => {
