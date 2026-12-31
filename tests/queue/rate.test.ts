@@ -18,20 +18,27 @@ describe.skipIf(!connectionString)("vendor rate reservations", () => {
     const limit = { concurrency: 1, requestsPerHour };
     const queue = await PostgresPrintQueue.open({ schema, expireSeconds, limits: { prodigi: limit, cardly: limit } });
     try {
-      const calls: number[] = [];
+      const intervalMs = 3600000 / requestsPerHour;
+      const slotsUs: number[] = [];
       for (let i = 0; i < count; ++i)
         await queue.enqueue({ orderId: String(i), generation: 1, vendor: "prodigi", type: "print.submit" });
+      // Keep PostgreSQL's microsecond precision through the seed and gap calculations.
+      const { rows: [clock] } = await db.query("SELECT clock_timestamp()::text AS start");
       if (seed) await db.query(`INSERT INTO ${schema}.vendor_rate (vendor,available_at)
-        VALUES ('prodigi',clock_timestamp()+$1*interval '1 ms')`, [seed]);
-      const start = performance.now();
+        VALUES ('prodigi', $1::timestamptz + $2 * interval '1 ms')`, [clock.start, seed]);
       await queue.work(async (_, _key, _signal, attempt) => {
         await attempt.beforeRequest();
-        calls.push(performance.now());
+        // available_at is the next slot. With one worker in this schema, the row
+        // cannot advance again until this handler returns.
+        const { rows: [rate] } = await db.query(`SELECT
+          extract(epoch FROM available_at - $1 * interval '1 ms' - $2::timestamptz) * 1000000 AS slot_us
+          FROM ${schema}.vendor_rate WHERE vendor = 'prodigi'`, [intervalMs, clock.start]);
+        slotsUs.push(Number(rate.slot_us));
       });
-      await vi.waitFor(() => expect(calls.length).toBe(count), { timeout: 180000, interval: 250 });
-      const gaps = calls.slice(1).map((t, i) => t - calls[i]!);
-      expect(Math.min(...gaps)).toBeGreaterThanOrEqual(3600000 / requestsPerHour);
-      expect(calls[0]! - start).toBeGreaterThanOrEqual(seed);
+      await vi.waitFor(() => expect(slotsUs.length).toBe(count), { timeout: 180000, interval: 250 });
+      const gapsMs = slotsUs.slice(1).map((slot, i) => (slot - slotsUs[i]!) / 1000);
+      expect(Math.min(...gapsMs)).toBeGreaterThanOrEqual(intervalMs);
+      expect(slotsUs[0]! / 1000).toBeGreaterThanOrEqual(seed);
     } finally {
       await queue.stop();
       await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
