@@ -18,7 +18,7 @@ beforeEach(() => {
 afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
 // Keep the worker responsive to Vitest's task updates during nested test runs.
-async function report(suite: string, staging = true) {
+async function report(suite: string, staging: string | null = "1") {
   const folder = suite === "live" ? "storage/live" : suite;
   const child = spawn(process.execPath, [vitest, "run", "tests/" + folder + "/", "--passWithNoTests",
     "--expect.requireAssertions", "--reporter=json", "--reporter=" + reporter, "--outputFile.json=" + suite + ".json",
@@ -26,7 +26,7 @@ async function report(suite: string, staging = true) {
     cwd, stdio: "ignore",
     env: {
       PATH: process.env.PATH, RUNNER_TEMP: cwd, GITHUB_SHA: sha, RAPT_FAILURES_FILE: join(cwd, suite + "-failures.json"),
-      RAPT_LIVE_STAGING: staging ? "1" : undefined,
+      RAPT_LIVE_STAGING: staging ?? undefined,
     },
   });
   await once(child, "close");
@@ -66,6 +66,26 @@ function drill(file: string, body = pass.repeat(manifest[file]!.expected_passed)
   writeFileSync(join(cwd, file), header + body);
   writeFileSync(join(cwd, "evidence", name + ".json"), JSON.stringify({ drill: name, unresolved_guarantees: 0 }));
 }
+
+for (const suite of ["chaos", "live"]) {
+  it.each([["missing", null], ["0", "0"], ["padded", " 1"]] as const)(suite + " red when flag is %s", async (_, flag) => {
+    if (suite === "chaos") {
+      for (const file of drills) drill(file);
+    } else {
+      writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
+    }
+    expect(await report(suite, flag)).toBe(0);
+    expect(check(suite, false).stderr).toContain(suite + ": staging flag was not set");
+  }, 30000);
+}
+
+it.each([["missing", undefined], ["string", "true"]] as const)("chaos red when recorded value is %s", async (_, staging) => {
+  for (const file of drills) drill(file);
+  expect(await report("chaos")).toBe(0);
+  const file = join(cwd, "chaos-failures.json");
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), staging }));
+  expect(check("chaos", false).stderr).toContain("chaos: staging flag was not set");
+}, 30000);
 
 it.each([
   ["empty", 0, "no tests found"],
@@ -190,7 +210,7 @@ it.each(["complete", "other ref", "refs/heads/x/main", "refs/heads/main2", "miss
     }
     writeFileSync(join(cwd, "load-metrics.json"), JSON.stringify({ ...minimum, ...maximum }));
     for (const suite of ["chaos", "live", "load"]) {
-      const staging = !(suite === "load" && scenario === "missing load staging flag");
+      const staging = suite === "load" && scenario === "missing load staging flag" ? null : "1";
       expect(await report(suite, staging)).toBe(0);
     }
     const ref = scenario === "other ref" ? "refs/heads/other"

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 
@@ -38,6 +38,10 @@ it("runs simulated suites with no settings and requires all ten storage settings
     expect(run("preflight", { ...live, [key]: " " }, false)).toBe(key);
   }
   expect(run("preflight", { ...live, RAPT_ENVIRONMENT: "production" }, false)).toBe("RAPT_ENVIRONMENT");
+});
+
+it("has no Vitest config that could change the suite environment", () => {
+  expect(readdirSync(".").filter(name => /^vite(st)?\.(config|workspace)\./.test(name))).toEqual([]);
 });
 
 it("forwards the guarded staging marker to live and generates the tenth setting per attempt", () => {

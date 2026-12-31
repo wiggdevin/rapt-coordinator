@@ -51,7 +51,7 @@ function indexedTests(items) {
 function checkReport(suite, report, counts) {
   const expected = new Set(Object.keys(manifest).filter(path => path.startsWith(folders[suite])));
   const { files, unhandled_errors, staging } = json(join(temp, suite + "-failures.json"));
-  if ((suite === "chaos" || suite === "load") && staging !== true) fail(suite + ": staging flag was not set");
+  if (staging !== true) fail(suite + ": staging flag was not set");
   if (!Number.isSafeInteger(unhandled_errors) || unhandled_errors < 0) throw new Error();
   counts.unhandled_errors = unhandled_errors;
   if (unhandled_errors) fail(suite + ": unhandled error");
