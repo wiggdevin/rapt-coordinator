@@ -56,8 +56,9 @@ production outside the coordinator. Cutting off access is different:
 
 These are the payload key, `WAL_AES_GCM_KEY_HEX`, and the checkpoint signing
 key. The Lead makes each one, saves it in the owner's
-password vault first, and only then saves it in the GitHub environment. This
-setup step is the one exception to the rule above on live credentials.
+password vault first, and only then saves it in the GitHub environment. The edge
+manifest keys follow the same order ([edge keys](edge-manifest-key-rotation.md)).
+These setup steps are the only exceptions to the rule above on live credentials.
 
 - The second copy of each key lives in the owner's vault.
 - **A key that exists only in GitHub is a setup fault.** A saved GitHub secret
