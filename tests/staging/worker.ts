@@ -36,6 +36,7 @@ async function worker(callDeletion: CallDeletion) {
   assert(env.PRODIGI_API_KEY?.trim() && env.PRINT_ASSET_ALLOWED_HOSTS && !env.PRINT_CALLBACK_BASE_URL);
   assert(!env.PRODIGI_BASE_URL || env.PRODIGI_BASE_URL === sandbox + "/v4.0");
   const orderId = "drill8-" + env.GITHUB_RUN_ID + "-" + env.GITHUB_RUN_ATTEMPT;
+  assert(orderId.length <= 64);
   const identity = { orderId, generation: 1 };
   const schema = "d8_" + randomUUID().replaceAll("-", "");
   const database = "postgres://postgres@127.0.0.1:" + env.PGPORT + "/drills";
@@ -118,12 +119,12 @@ async function worker(callDeletion: CallDeletion) {
         saved = { order, acceptedAt: new Date(), disposition: "cleanup" };
         try {
           assert.equal((await workQueue.stats()).active, 1);
-          const { generation } = z.object({ generation: count.min(identity.generation) }).strict()
+          const { generation } = z.object({ generation: z.literal(identity.generation + 1) }).strict()
             .parse(await child({ ...identity, op: "begin" }));
           assert.equal((await db.query(`UPDATE ${table} SET state='DELETING', generation=$2
             WHERE id=$1 AND state='working'`, [orderId, generation])).rowCount, 1);
           const { entry, witnessed } = await open(drill).ledger.recordRestriction({
-            epoch: 1, op_id: "delete", op_type: "DELETE_ORDER", payload: { order_id: orderId },
+            epoch: 1, op_id: "delete", op_type: "DELETE_ORDER", payload: { order_id: orderId, generation },
           });
           assert(witnessed);
           const cold = open(drill);
