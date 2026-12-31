@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { appendFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "pg";
 import { z } from "zod";
@@ -128,7 +129,7 @@ async function worker(callDeletion: CallDeletion) {
           });
           assert(witnessed);
           const cold = open(drill);
-          assert.deepEqual(await cold.witnessB.getHead(), toWitness(entry));
+          assert.deepEqual(await cold.witnessB.getRecord(entry.seq), toWitness(entry));
           assert((await cold.ledger.audit()).deletedOrders.has(orderId));
           restriction = { seq: entry.seq, headHash: entry.entry_hash };
           assert.equal((await complete("completed")).rowCount, 0);
@@ -168,4 +169,12 @@ async function worker(callDeletion: CallDeletion) {
   }
 }
 
-export const workerDrills = (callDeletion: CallDeletion) => ({ [drill]: () => worker(callDeletion) });
+export const workerDrills = (callDeletion: CallDeletion) => ({
+  async [drill]() {
+    const checks = await worker(callDeletion);
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY,
+      "### Drill 08 provider checks passed\n\nlimits shortened for the drill, no upload link was issued\n\n" +
+      "The three-second window includes one second each for link lifetime, upload and transaction, with zero job time and clock difference.\n");
+    return checks;
+  },
+});

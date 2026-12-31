@@ -43,6 +43,13 @@ payload binds `order_id` to the new generation returned by `begin`.
 | delete | `vendor` set to `prodigi`, `vendorOrderId` and `ledger: {seq, headHash}` from the witnessed DELETE_ORDER | `ticketId`, positive integer `expectedCompletionDays`, `objects_and_versions_absent` and `receipt_provisional_while_vendor_outstanding` both true after fresh checks |
 | cleanup | None | `{}` after cleaning the scoped fixture on success or failure |
 
+Use the original deletion entry's sequence and hash even when later entries
+have advanced the witness. After successful checks and fixture cleanup,
+the GitHub step summary records “limits shortened for the drill, no upload link was issued”.
+The three-second window covers link lifetime, upload and transaction
+(one second each), with zero job time and clock difference. This concerns
+upload authorization. The vendor receives a separate artwork download URL.
+
 The coordinator tests a disposable generation table and two database sessions.
 The private child owns media cleanup and the provisional receipt. The loopback
 test uses synthetic child replies. The staging runner needs the workflow bridge

@@ -175,7 +175,7 @@ if (!pgPort) console.warn("Skipping loopback Postgres drills 03, 05 and 08 witho
 if (pgPort) {
   const postgres = { PGHOST: "127.0.0.1", PGPORT: pgPort, PGDATABASE: "drills", PGUSER: "postgres" };
   const worker = (settings = {}) => run({ ...postgres, PRODIGI_API_KEY: "synthetic",
-    PRINT_ASSET_ALLOWED_HOSTS: "example.invalid/print/", ...settings }, "worker-loopback");
+    PRINT_ASSET_ALLOWED_HOSTS: "example.invalid/print/", GITHUB_STEP_SUMMARY: join(cwd, "summary"), ...settings }, "worker-loopback");
   it("fences a paused submit and cancels the accepted order through pg-boss", async () => {
     const { stdout } = await worker();
     const { checks, requests, calls } = JSON.parse(stdout);
@@ -185,10 +185,17 @@ if (pgPort) {
     expect(deletionEntry).toMatchObject({ op_type: "DELETE_ORDER", payload: { order_id: "drill8-123-2", generation: 2 } });
     expect(printCalls).toEqual(["POST /v4.0/orders", "GET /v4.0/orders/fixture/actions",
       "POST /v4.0/orders/fixture/actions/cancel", "GET /v4.0/orders/fixture"]);
+    expect(readFileSync(join(cwd, "summary"), "utf8")).toContain("limits shortened for the drill, no upload link was issued");
     expect(requests.print).toBe(printCalls.length);
     expect(requests.postgres).toBeGreaterThan(50);
     expect(requests.logA).toBe(fake.requests.filter(r => !r.witness).length + 6);
     expect(requests.witnessB).toBe(fake.requests.filter(r => r.witness).length);
+    verifyCleanup();
+  }, 30_000);
+  it("reuses the witnessed deletion sequence and hash after a later ledger entry", async () => {
+    const { stdout } = await worker({ LATER_HEAD: "1" });
+    expect(JSON.parse(stdout).checks.delete_restriction_witnessed).toBe(true);
+    expect(fake.requests.some(r => r.method === "PUT" && /drill-08.*log\/seq-0+2.json/.test(r.key))).toBe(true);
     verifyCleanup();
   }, 30_000);
   it("rejects a non-sandbox endpoint before placing an order", async () => {
@@ -202,6 +209,7 @@ if (pgPort) {
         .rejects.toMatchObject({ code: 1, stdout: "" });
       const ops = readFileSync(join(cwd, "ops"), "utf8").trim().split("\n");
       expect(ops.at(-1)).toBe("cleanup");
+      expect(readdirSync(cwd)).not.toContain("summary");
       if (failure === "begin" || failure === "generation") {
         expect(fake.requests.some(r => r.method === "PUT")).toBe(false);
         expect(ops).not.toContain("delete");

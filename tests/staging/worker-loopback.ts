@@ -1,26 +1,38 @@
 import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanup, requests } from "./stores.js";
+import { cleanup, open, requests } from "./stores.js";
 import { workerDrills } from "./worker.js";
 
 // Only the local test starts this entry point. No staging bridge or secrets.
 assert(process.env.FAKE_PORT && process.env.PRODIGI_API_KEY === "synthetic");
 const calls: string[] = [];
+let original: { seq: number; headHash: string } | undefined;
 const run = workerDrills(async input => {
   assert.equal(input.orderId, "drill8-123-2");
   assert.equal(input.generation, 1);
   calls.push(input.op);
   appendFileSync(join(process.env.RUNNER_TEMP!, "ops"), input.op + "\n");
   if (input.op === process.env.FAIL_CHILD) throw new Error("Fixture failure");
+  if (input.op === "begin" && process.env.LATER_HEAD) {
+    const { ledger } = open("drill-08-deletion-active-worker");
+    const { entry } = await ledger.recordRestriction({
+      epoch: 1, op_id: "delete", op_type: "DELETE_ORDER", payload: { order_id: input.orderId, generation: 2 },
+    });
+    original = { seq: entry.seq, headHash: entry.entry_hash };
+    await ledger.recordRestriction({
+      epoch: 1, op_id: "later", op_type: "WITHDRAW_COPY", payload: { copy_id: "later" },
+    });
+  }
   if (input.op === "delete") {
+    if (original) assert.deepEqual(input.ledger, original);
     assert.equal(input.vendorOrderId, "fixture");
     assert.equal(input.ledger.seq, 1);
     assert.match(input.ledger.headHash, /^[0-9a-f]{64}$/);
   }
   const results = {
     prepare: {
-      artworkUrl: "https://example.invalid/print/test", artworkSha256: "a".repeat(64),
+      artworkUrl: "https://example.invalid/print/test.jpg", artworkSha256: "a".repeat(64),
       artworkExpiresAt: new Date(Date.now() + 172800000).toISOString(),
     },
     begin: { generation: process.env.FAIL_CHILD === "generation" ? 1 : 2 },
