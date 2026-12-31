@@ -1,8 +1,10 @@
+import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { CommandName } from "../../src/cli/index.js";
 import { entryKey } from "../../src/ledger/protocol.js";
-import { canonicalJson, decisionKey, InMemoryObjectStore, InMemoryWitnessStore, PlaintextTestCipher, TwoPhaseLedger }
-  from "../../src/ledger/wal.js";
+import {
+  AesGcmPayloadCipher, canonicalJson, decisionKey, InMemoryObjectStore, InMemoryWitnessStore, TwoPhaseLedger,
+} from "../../src/ledger/wal.js";
 import { codes, healthy, NOW, pointer, unknownCodes, world, type World } from "./helpers.js";
 import { inspect } from "../../src/cli/index.js";
 
@@ -29,7 +31,7 @@ describe("a healthy ledger", () => {
   it("works against the in-memory stores", async () => {
     const logA = new InMemoryObjectStore();
     const witnessB = new InMemoryWitnessStore();
-    const cipher = new PlaintextTestCipher();
+    const cipher = new AesGcmPayloadCipher(randomBytes(32), "staging");
     const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
     await ledger.proposeGrant(pointer(1));
     await ledger.commitGrant({ epoch: 1, op_id: "publish-1", ref_seq: 1 });

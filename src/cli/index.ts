@@ -101,6 +101,26 @@ async function checkTarget(context: Context, anchor: Anchor | null, out: Collect
   return false;
 }
 
+/**
+ * PR 9 leaves this object when a check has failed, and refuses to publish until a
+ * full audit passes. Before PR 9 it never exists.
+ */
+const AUDIT_FENCE_KEY = "audit/fence.json";
+
+async function checkFence(context: Context, out: Collector) {
+  try {
+    if (!await context.logA.get(AUDIT_FENCE_KEY)) return;
+  } catch (error) {
+    if (!isEncodingError(error)) {
+      record(out, error);
+      return;
+    }
+  }
+  out.finding("audit_fence_present");
+  out.say("The ledger is fenced: a check failed, and nothing is published until a full audit passes.");
+  out.say("See witness-fork-or-gap.md. This tool does not run the audit.");
+}
+
 export async function inspect(
   name: CommandName, stores: Stores, options: Options = {}, environment: string | null = null,
 ): Promise<Report> {
@@ -123,6 +143,7 @@ export async function inspect(
   };
   try {
     if (stores.anchor === undefined || await checkTarget(context, stores.anchor, out)) {
+      await checkFence(context, out);
       await COMMANDS[name].execute(context, options, out);
     }
   } catch (error) {

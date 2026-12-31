@@ -2,7 +2,7 @@
  * The target comes from the environment. Every message here is built from fixed
  * words and setting names, never from a value or from an exception's own text.
  */
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import {
   createStoresFromEnv, readStorageConfig, requiredStorageVariables, type StorageEnvironment,
 } from "../config/index.js";
@@ -43,14 +43,17 @@ const CREDENTIALS = [
   "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY",
 ] as const;
 const PAYLOAD_KEYS = ["WAL_AES_GCM_KEY_HEX", "WAL_AES_GCM_KEY_ID", "WAL_AES_GCM_HISTORICAL_KEYS_JSON"] as const;
+// Public values that the runtime requires outside local once PR 9 is merged. Before that they are ignored.
+const CHECKPOINT = ["WAL_CHECKPOINT_LEDGER_ID", "WAL_CHECKPOINT_PUBLIC_KEY_PEM"] as const;
+const SIGNING_KEY = "WAL_CHECKPOINT_PRIVATE_KEY_PEM";
 /** Local mode refuses all of these, so a live setting is never half used. */
 const LIVE_SETTINGS = [
   ...TARGETS, ...CREDENTIALS, ...CREDENTIALS.map((name) => `RAPT_OPS_${name}`), ...PAYLOAD_KEYS,
-  "RAPT_STORE_PREFIX", "RAPT_OPS_PREFIX_IS_ROOT", "RAPT_OPS_LEDGER_ANCHOR",
+  "RAPT_STORE_PREFIX", "RAPT_OPS_PREFIX_IS_ROOT", "RAPT_OPS_LEDGER_ANCHOR", ...CHECKPOINT, SIGNING_KEY,
 ];
 // Literal addresses only: a host name can be pointed anywhere.
 const LOOPBACK = new Set(["127.0.0.1", "[::1]"]);
-const KNOWN = new Set<string>([...requiredStorageVariables, "RAPT_STORE_PREFIX", ...PAYLOAD_KEYS]);
+const KNOWN = new Set<string>([...requiredStorageVariables, "RAPT_STORE_PREFIX", ...PAYLOAD_KEYS, ...CHECKPOINT]);
 
 export function environmentName(env: Env): EnvironmentName | null {
   const name = env.RAPT_ENVIRONMENT;
@@ -71,8 +74,12 @@ function required(env: Env, name: string): string {
 /** The runtime's message, rebuilt from its fixed words and a setting name this file knows. */
 function settingsError(error: unknown, rename: (name: string) => string) {
   const match = error instanceof Error
-    ? /^(Missing|Invalid|Environment mismatch for) ([A-Z0-9_]+)$/.exec(error.message) : null;
-  return new UsageError(match && KNOWN.has(match[2]!) ? `${match[1]} ${rename(match[2]!)}` : "Invalid storage settings");
+    // PR 9 ends a bucket mismatch with the word it found in the name. That part is not repeated.
+    ? /^(Missing|Invalid|Environment mismatch for) ([A-Z0-9_]+(?: and [A-Z0-9_]+)?)(?: contains [a-z]+)?$/
+      .exec(error.message) : null;
+  const names = match?.[2]!.split(" and ") ?? [];
+  return new UsageError(match && names.every((name) => KNOWN.has(name))
+    ? `${match[1]} ${names.map(rename).join(" and ")}` : "Invalid storage settings");
 }
 
 /**
@@ -80,12 +87,15 @@ function settingsError(error: unknown, rename: (name: string) => string) {
  * the runtime reads them; the other values only satisfy its parser.
  */
 function localCipher(env: Env): PayloadCipher {
-  const unused = "local-staging";
-  const settings: StorageEnvironment = {
+  const unused = "unused-staging";
+  const settings: StorageEnvironment & Record<string, string> = {
     RAPT_ENVIRONMENT: "staging", CLOUDFLARE_ACCOUNT_ID: unused, R2_BUCKET_WAL: unused, WITNESS_B_BUCKET: unused,
     WITNESS_B_ENDPOINT: "https://unused.invalid", WITNESS_B_REGION: unused,
     R2_ACCESS_KEY_ID: unused, R2_SECRET_ACCESS_KEY: unused,
     WITNESS_B_ACCESS_KEY_ID: unused, WITNESS_B_SECRET_ACCESS_KEY: unused,
+    WAL_CHECKPOINT_LEDGER_ID: unused,
+    WAL_CHECKPOINT_PUBLIC_KEY_PEM: generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" })
+      .toString(),
     WAL_AES_GCM_KEY_HEX: required(env, "RAPT_OPS_LOCAL_WAL_KEY_HEX"),
     WAL_AES_GCM_KEY_ID: env.RAPT_OPS_LOCAL_WAL_KEY_ID ?? "",
     WAL_AES_GCM_HISTORICAL_KEYS_JSON: env.RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON ?? "",
@@ -158,6 +168,7 @@ function liveTarget(env: Env, environment: "staging" | "production", runtime: St
   for (const name of PAYLOAD_KEYS) {
     if (env[name]?.trim()) throw new UsageError(`Unset ${name}: the CLI takes no payload key in staging or production`);
   }
+  if (env[SIGNING_KEY]?.trim()) throw new UsageError(`Unset ${SIGNING_KEY}: the CLI takes no signing key`);
   // A workflow turns an unset variable into an empty string, so an empty prefix has to be said twice.
   const prefix = env.RAPT_STORE_PREFIX;
   if (prefix === undefined || (prefix === "") !== (env.RAPT_OPS_PREFIX_IS_ROOT === "true")) {
@@ -170,8 +181,11 @@ function liveTarget(env: Env, environment: "staging" | "production", runtime: St
     if (!anchor) throw new UsageError("RAPT_OPS_LEDGER_ANCHOR takes SEQ:HASH, as `ledger head` prints it");
   }
   // Built from named settings only. Nothing else in the environment reaches the parser.
-  const mapped: StorageEnvironment = { RAPT_ENVIRONMENT: environment, RAPT_STORE_PREFIX: prefix };
+  const mapped: StorageEnvironment & Record<string, string> = {
+    RAPT_ENVIRONMENT: environment, RAPT_STORE_PREFIX: prefix,
+  };
   for (const name of TARGETS) mapped[name] = required(env, name);
+  for (const name of CHECKPOINT) if (env[name]?.trim()) mapped[name] = env[name];
   for (const name of CREDENTIALS) mapped[name] = required(env, `RAPT_OPS_${name}`);
   // readStorageConfig requires a payload key. A random one can decrypt nothing.
   mapped.WAL_AES_GCM_KEY_HEX = randomBytes(32).toString("hex");

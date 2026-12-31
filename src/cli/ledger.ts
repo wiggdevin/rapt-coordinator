@@ -3,7 +3,7 @@ import type { LogAEntry, WitnessHead } from "../contract/jan-v1-contract.js";
 import type { PayloadCipher } from "../ledger/cipher.js";
 import { entryKey } from "../ledger/protocol.js";
 import { TwoPhaseLedger } from "../ledger/wal.js";
-import { record } from "./classify.js";
+import { classify, record } from "./classify.js";
 import { Reads } from "./reads.js";
 import { Collector, rows } from "./report.js";
 import { timestamp } from "./safe.js";
@@ -80,8 +80,23 @@ export async function replay(ctx: Context, out: Collector) {
     out.unchecked.delete(notReplayed(ctx));
     out.say(again ? "replay: passed on a second try" : "replay: passed");
   } catch (error) {
-    record(out, error, "replay_");
     out.data.replay = null;
+    if (classify(error).code === "checkpoint_invalid") {
+      try {
+        // PR 9 writes these before it commits a signed checkpoint.
+        if ((await ctx.logA.list("checkpoint-segments/")).length) {
+          out.unknown("replay_signed_checkpoint");
+          out.say("replay: not possible here, the ledger has signed checkpoints and this tool takes no key for them");
+          return;
+        }
+      } catch (unlisted) {
+        // Damage or a signed ledger: without the listing it cannot be told which.
+        record(out, unlisted, "replay_");
+        out.say("replay: failed");
+        return;
+      }
+    }
+    record(out, error, "replay_");
     out.say("replay: failed");
   }
 }
