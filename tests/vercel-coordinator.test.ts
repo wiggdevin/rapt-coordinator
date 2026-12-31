@@ -875,3 +875,109 @@ it("skips a late ABORT between the mutex and sequence reads", async () => {
   expect((await recover()).status).toBe("rolled_back");
   expect(repeated).not.toHaveBeenCalled();
 });
+
+describe("epoch fence for an unsealed ABORT", () => {
+  async function stranded() {
+    const f = publication();
+    const commit = f.ledger.commitGrant.bind(f.ledger);
+    f.ledger.commitGrant = async () => { throw new Error("stranded proposal"); };
+    await expect(f.forward()).rejects.toThrow("stranded proposal");
+    const revert = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback");
+    const epoch = vi.spyOn(f.ledger, "recordRestriction");
+    const tryAbortGrant = vi.fn();
+    const getDecisionOutcome = vi.fn();
+    // Leave ordinary decision reads on the underlying ledger. Inject the
+    // competing outcome only for the explicit post-fence lookup.
+    Object.assign(f.ledger, {
+      tryAbortGrant: async (request: unknown) => {
+        const result = await tryAbortGrant(request);
+        Object.assign(f.ledger, {
+          getDecisionOutcome: (op: string) => {
+            Reflect.deleteProperty(f.ledger, "getDecisionOutcome");
+            return getDecisionOutcome(op);
+          },
+        });
+        return result;
+      },
+    });
+    return { ...f, epoch, revert, tryAbortGrant, getDecisionOutcome, commit };
+  }
+
+  it.each([
+    ["no_signing_key", "absent", 2],
+    ["occupied_without_valid_proof", "invalid", 2],
+    ["superseded", "superseded", 3],
+  ] as const)("continues after %s only once the epoch is witnessed", async (reason, status, epoch) => {
+    const f = await stranded();
+    f.tryAbortGrant.mockResolvedValue({ sealed: false, reason, epoch });
+    f.getDecisionOutcome.mockImplementation(async (op: string) => {
+      expect(op).toBe("forward");
+      const state = await f.ledger.reconstruct();
+      expect(state.epoch).toBe(epoch);
+      expect(state.witnessedSeq).toBe(state.logASeq);
+      expect(f.revert).not.toHaveBeenCalled();
+      expect(f.provider.rollbackCalls).toEqual([]);
+      return { status, epoch };
+    });
+    await expect(f.recover(f.primary)).resolves.toMatchObject({ status: "rolled_back", newEpoch: epoch });
+    expect(f.tryAbortGrant).toHaveBeenCalledWith(expect.objectContaining({ op_id: "forward", ref_seq: 1 }));
+    expect(f.getDecisionOutcome).toHaveBeenCalled();
+    expect(f.revert).toHaveBeenCalledWith(epoch);
+    expect(f.provider.rollbackCalls).toEqual(["dpl-A"]);
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("preserves the original grant across a failed epoch witness", async () => {
+    const f = await stranded();
+    f.tryAbortGrant.mockResolvedValue({ sealed: false, reason: "no_signing_key" });
+    f.epoch.mockRestore();
+    const append = f.ledger.recordRestriction.bind(f.ledger);
+    vi.spyOn(f.ledger, "recordRestriction").mockImplementationOnce(async request => {
+      const result = await append(request);
+      return { ...result, witnessed: false as const };
+    });
+    await expect(f.recover(f.primary)).rejects.toThrow(/NOT confirmed/);
+    expect((await f.coord.readLease())?.lease.intent.op_id).toBe("forward");
+    expect(f.getDecisionOutcome).not.toHaveBeenCalled();
+    expect(f.revert).not.toHaveBeenCalled();
+    expect(f.provider.rollbackCalls).toEqual([]);
+    Reflect.deleteProperty(f.ledger, "getDecisionOutcome");
+    f.getDecisionOutcome.mockResolvedValue({ status: "absent" });
+    await expect(f.recover(f.primary)).resolves.toMatchObject({ status: "rolled_back", newEpoch: 2 });
+    expect((await f.ledger.reconstruct()).logASeq).toBe(2);
+  });
+
+  it("blocks a sequenced COMMIT arriving before the epoch and retries through activation", async () => {
+    const f = await stranded();
+    f.tryAbortGrant.mockImplementation(async () => {
+      await f.commit({ epoch: 1, op_id: "forward", ref_seq: 1 });
+      return { sealed: false, reason: "no_signing_key" };
+    });
+    f.getDecisionOutcome.mockResolvedValue({ status: "invalid" });
+    await expect(f.recover(f.primary)).rejects.toThrow(/COMMIT raced/);
+    expect((await f.coord.readLease())?.lease.intent.op_id).toBe("forward");
+    expect(f.provider.rollbackCalls).toEqual([]);
+    expect(f.revert).not.toHaveBeenCalled();
+    expect((await f.recover(f.primary)).status).toBe("blocked_pending_primary_activation");
+    f.primary.isPointerActivatedAndApprovalConsumed = async id => id === "approval";
+    expect((await f.recover(f.primary)).status).toBe("rolled_back");
+  });
+
+  it.each(["pending", "sequenced"])("retains the grant on a %s COMMIT proof", async status => {
+    const f = await stranded();
+    f.tryAbortGrant.mockResolvedValue({ sealed: false, reason: "no_signing_key" });
+    f.getDecisionOutcome.mockResolvedValue({ status, decision: { record: { decision: "COMMIT" } } });
+    await expect(f.recover(f.primary)).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(f.revert).not.toHaveBeenCalled();
+    expect(f.provider.rollbackCalls).toEqual([]);
+    expect((await f.coord.readLease())?.lease.intent.op_id).toBe("forward");
+  });
+
+  it("propagates uncertain storage failures without advancing the epoch", async () => {
+    const f = await stranded();
+    f.tryAbortGrant.mockRejectedValue(new StorageUnavailableError("unavailable"));
+    await expect(f.recover(f.primary)).rejects.toBeInstanceOf(StorageUnavailableError);
+    expect(f.epoch).not.toHaveBeenCalled();
+    expect(f.provider.rollbackCalls).toEqual([]);
+  });
+});
