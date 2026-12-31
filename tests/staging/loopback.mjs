@@ -15,5 +15,11 @@ globalThis.fetch = (req, init) => {
   const path = url.pathname + url.search;
   return send("http://127.0.0.1:" + process.env.FAKE_PORT + path, {
     method: req.method, headers, body: req.body, duplex: "half", signal: init?.signal ?? req.signal, redirect: "error",
+  }).then(response => {
+    if (response.headers.has("x-fixture-timeout")) {
+      const now = Date.now;
+      Date.now = () => now() + 360_000;
+    }
+    return response;
   });
 };

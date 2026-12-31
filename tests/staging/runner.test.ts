@@ -25,6 +25,7 @@ let shell: FakeShell;
 let disconnect: (() => Promise<void>) | undefined;
 const prefix = "drills/123-2/providers/";
 let fail: "storage" | "checkpoint" | "abort" | "cleanup" | "both" | "slow" | "tail" | "version" | undefined;
+let outageUntil = 0;
 const server = createServer(async (req, res) => {
   if (req.headers["x-fixture-host"]) return shell.handle(req, res);
   const witness = req.url!.startsWith("/history-staging-abcdef");
@@ -40,6 +41,10 @@ const server = createServer(async (req, res) => {
   if (req.method === "DELETE" && ((fail === "tail" && path.includes("drill-07")) || (fail === "version" && witness))) {
     fail = undefined;
     return res.writeHead(503).end();
+  }
+  if (!witness && req.method === "DELETE" && outageUntil) {
+    if (outageUntil === -1) outageUntil = Date.now() + 5000;
+    if (Date.now() < outageUntil) return res.writeHead(503).end();
   }
   const reject = (fail === "storage" && req.method === "PUT" && /drill-01.*(forward\/log|restore)/.test(path)) ||
     ((fail === "abort" || fail === "both") && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
@@ -64,6 +69,7 @@ beforeEach(async () => {
   shell = new FakeShell();
   disconnect = undefined;
   fail = undefined;
+  outageUntil = 0;
   fake.r2.set("drills/123-1/providers/keep", { body: "", etag: '"keep"' });
   fake.addVersion("drills/123-2/storage-drill/keep", "");
   server.listen(0, "127.0.0.1");
@@ -171,6 +177,27 @@ it("restores a without storage when forward and restore writes fail", async () =
   expect(shell.served).toBe("a");
   expect(shell.target).toBe("a");
   expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+  verifyCleanup();
+}, 30_000);
+
+it.each(["reads", "promotes", "deadline"])("retries the direct restore within its budget (%s)", async fault => {
+  fail = "storage";
+  shell.failAfterPromote = true;
+  shell.failedReads = fault === "reads" ? 4 : 0;
+  shell.failedPromotes = fault === "deadline" ? Infinity : fault === "promotes" ? 4 : 0;
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(shell.target).toBe(fault === "deadline" ? "b" : "a");
+  if (fault !== "deadline") expect(shell.served).toBe("a");
+  expect(shell.calls).toBeLessThan(500);
+  expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+  verifyCleanup();
+}, 30_000);
+
+it("clears R2 after a five second cleanup outage", async () => {
+  fail = "storage";
+  outageUntil = -1;
+  await expect(run()).rejects.toMatchObject({ code: 1 });
+  expect(outageUntil).toBeGreaterThan(0);
   verifyCleanup();
 }, 30_000);
 

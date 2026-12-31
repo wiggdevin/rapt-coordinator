@@ -197,19 +197,19 @@ export async function settlement() {
     } catch (restoreError) {
       // Storage can be unavailable after the forward POST. Only restore
       // this staging project's known baseline. A rescue never earns proof.
-      try {
-        const baseline = ids.get("a")!;
-        if ((await info()).productionDeploymentId !== baseline) {
-          for (let attempt = 0; attempt < 5; attempt++) {
+      const baseline = ids.get("a")!;
+      while (Date.now() < started + 360_000 && requests.vercel < 500) {
+        try {
+          const state = await info();
+          if (state.productionDeploymentId !== baseline) {
             const { status } = await provider.promote(project, baseline, token);
-            if (status !== 409 || attempt === 4) break;
-            await sleep(250);
-          }
-        }
-        assert.equal(await live(), "a");
-      } finally {
-        throw failure ?? restoreError;
+            if (status === 201 && await live() === "a") break;
+          } else if (await live() === "a") break;
+        } catch { /* Re-read the target after a failed read or uncertain POST. */ }
+        const remaining = started + 360_000 - Date.now();
+        if (remaining > 0) await sleep(Math.min(500, remaining));
       }
+      throw failure ?? restoreError;
     }
   }
   return { alias_settled: true, conflict_frozen: true, invalid_token_refused: true };

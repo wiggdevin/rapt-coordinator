@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
 import { writeSync } from "node:fs";
 import { readStorageConfig } from "../../src/config/index.js";
 import { TwoPhaseLedger, StorageUnavailableError, type CacheEvent, type PrimaryDurableHook } from "../../src/ledger/wal.js";
@@ -93,18 +94,34 @@ async function clean(provider: Provider) {
   const versions = provider === "witnessB";
   const client = new S3Client(versions ? b2 : r2, transport(provider, undefined, true));
   let lastError: unknown;
-  for (let pass = 0; pass < 3; pass++) {
-    const objects = await client.list("", versions);
-    if (!objects.length) return;
-    for (const { key, versionId } of objects) {
-      if (versions && !versionId) throw new Error("Missing version");
-      try {
-        await client.request("DELETE", key, { query: versionId ? { versionId } : {} });
-        removed[provider]++;
-      } catch (error) { lastError = error; }
+  let remaining: number | undefined;
+  while (Date.now() < started + 570_000 && requests[provider] < 1999) {
+    try {
+      const objects = await client.list("", versions);
+      remaining = objects.length;
+      if (!remaining) return;
+      let permanent = false;
+      for (const { key, versionId } of objects) {
+        if (versions && !versionId) throw new Error("Missing version");
+        try {
+          await client.request("DELETE", key, { query: versionId ? { versionId } : {} });
+          removed[provider]++;
+          remaining--;
+        } catch (error) {
+          lastError = error;
+          if (!(error instanceof StorageUnavailableError)) permanent = true;
+        }
+      }
+      if (permanent) break;
+      if (!remaining) continue;
+    } catch (error) {
+      lastError = error;
+      if (!(error instanceof StorageUnavailableError)) break;
     }
+    await sleep(Math.min(1000, Math.max(0, started + 570_000 - Date.now())));
   }
-  if ((await client.list("", versions)).length) throw lastError ?? new StorageUnavailableError();
+  console.log(JSON.stringify({ provider, unconfirmed: remaining ?? "unknown" }));
+  throw lastError ?? new StorageUnavailableError();
 }
 
 export async function cleanup() {
