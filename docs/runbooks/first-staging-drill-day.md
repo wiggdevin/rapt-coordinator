@@ -4,13 +4,13 @@ For the first runs of the "Staging drills" workflow. The full rules are in
 [Staging drills](../ops/STAGING-DRILLS.md). For a red step, use
 [A failed staging drill](failed-staging-drill.md).
 
-Checked on 2026-12-31 against `main` `ef5476e` and PR 7 `b1a0174`. The red
-output below comes from running the simulated suites locally. No live suite was
-run and nothing was dispatched.
+Checked on 2026-12-31 against `main` `ef5476e`, PR 7 `b1a0174` and PR 9
+`9df9aad`. The red output below comes from running the simulated suites locally.
+No live suite was run and nothing was dispatched.
 
 **Expect red today.** Only a `live` run can pass. `chaos`, `load` and `all` stay
 red until PR 7 merges and its unmet guarantees are fixed (confirm after merge:
-PR 7).
+PR 7). Once #9 lands, `live` turns red too (section 4).
 
 ## 1. Before the first dispatch
 
@@ -39,7 +39,7 @@ without an error.
 | Order | Suite | What it tells you | Today |
 | --- | --- | --- | --- |
 | 1 | `chaos` | The workflow and artifact upload work. Uses no secrets. | Red |
-| 2 | `live` | The storage checks pass on the real staging providers. | Can pass |
+| 2 | `live` | The storage checks pass on the real staging providers. | Can pass until #9 lands |
 | 3 | `load` | The simulated customer day. Uses no secrets. | Red |
 | 4 | `all` | The gate. Only this counts. | Red |
 
@@ -99,11 +99,20 @@ each needs.
 A suite with failed tests also prints `test step did not succeed`,
 `<path> failed` and `unsuccessful or inconsistent report`.
 
+**Once #9 lands** there is more red:
+
+- `live` and `all` print `tests/storage/live/staging.test.ts test #1 failed` and
+  `test #2 failed`. `staging` then needs `WAL_CHECKPOINT_LEDGER_ID` and
+  `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, and the workflow passes neither. The workflow
+  needs a change.
+- Unless PR 7's imports are updated, `drill-10` test 4 and `load/findings` test 3
+  fail too, with their count lines. #9 moves a test cipher that PR 7 imports.
+
 **Anything else is new.** That includes another file or test number,
 `unhandled error`, `retried`, `unexpected skip/todo`,
-`marked as expected failure`, `Load budget missed`, any `live` failure, or a red
-settings or sensitive-value step. Test numbers move when the tests change. Never
-loosen the manifest, the skip list or the thresholds to get green.
+`marked as expected failure`, `Load budget missed`, any other `live` failure, or
+a red settings or sensitive-value step. Test numbers move when the tests change.
+Never loosen the manifest, the skip list or the thresholds to get green.
 
 ## 5. Copy into the status file
 
