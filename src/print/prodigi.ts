@@ -3,7 +3,7 @@ import { z } from "zod";
 import { PrintEventSchema, type PrintJob } from "../contract/jan-v1-contract.js";
 import type { PrintFulfillmentAdapter, PrintOrderResult, PrintQuote, PrintVendorDeletionResult, Shipment } from "./adapter.js";
 import { normalize } from "./address.js";
-import { parse, PrintFailure, PrintHttpError, requestJson, type PrintRequest, type Transport } from "./http.js";
+import { parse, PrintFailure, PrintHttpError, requestJson, UncertainCancel, unreadableReply, type PrintRequest, type Transport } from "./http.js";
 
 export const PRODIGI_SKU_US_BLANK_ENVELOPE = "GLOBAL-GRE-MOH-7X5-BLA";
 const LIVE = "https://api.prodigi.com/v4.0";
@@ -18,8 +18,8 @@ export interface ProdigiAdapterConfig extends Transport {
   webhookSecret?: string;
   previousWebhookSecret?: string;
   callbackBaseUrl?: string;
-  /** Resolve only from the local order store, never via the vendor API. */
-  callbackBinding?(clientOrderId: string): Promise<{ generation: number; vendorOrderId: string } | null>;
+  /** Resolve locally. A known generation awaiting acceptance has a null vendorOrderId. */
+  callbackBinding?(clientOrderId: string): Promise<{ generation: number; vendorOrderId: string | null } | null>;
   /** Atomic, shared per-order rate gate. False means retry the callback later. */
   claimCallback?(vendorOrderId: string): Promise<boolean>;
   sandbox?: boolean;
@@ -28,7 +28,7 @@ export interface ProdigiAdapterConfig extends Transport {
 }
 
 const money = z.object({ amount: z.string(), currency: z.literal("USD") });
-const issues = z.array(z.object({ errorCode: z.string() })).optional();
+const issues = z.array(z.object({ errorCode: z.string() })).nullish();
 const ok = z.string().toLowerCase().pipe(z.literal("ok"));
 const quoteResponse = z.object({
   outcome: z.string().toLowerCase().pipe(z.enum(["created", "createdwithissues", "ok"])), issues,
@@ -104,7 +104,7 @@ function recover(order: z.infer<typeof identity>, ref: string, envelope?: unknow
     return { ...accepted, attention: "on_hold" };
   try {
     if (envelope && !response.success) throw new PrintFailure("invalid_response");
-    return result(parse(orderSchema, order), ref, response.data?.issues,
+    return result(parse(orderSchema, order), ref, response.data?.issues ?? [],
       response.success && !["created", "alreadyexists"].includes(response.data.outcome.toLowerCase()));
   } catch (error) {
     if (!(error instanceof PrintFailure)) throw error;
@@ -127,12 +127,18 @@ export function prepareProdigi(job: PrintJob) {
 function permittedAsset(asset: URL) {
   if (asset.protocol !== "https:" || asset.username || asset.password || /%(?:2f|5c|25)/i.test(asset.pathname))
     return false;
+  // Reject invalid UTF-8 and dot segments hidden by path parameters.
+  try {
+    const path = decodeURIComponent(asset.pathname);
+    if (/\p{Cc}/u.test(path) || /\/\.{1,2};/.test(path)) return false;
+  } catch { return false; }
   return process.env.PRINT_ASSET_ALLOWED_HOSTS?.split(",").some(entry => {
     const rule = entry.trim();
     const slash = rule.indexOf("/");
     if (slash <= 0 || rule.slice(0, slash).toLowerCase() !== asset.host) return false;
     const prefix = rule.slice(slash).replace(/\/+$/, "");
-    return prefix.length > 0 && asset.pathname.startsWith(prefix + "/");
+    if (!prefix || !asset.pathname.startsWith(prefix + "/")) return false;
+    return /[^\s/\p{Default_Ignorable_Code_Point}]/u.test(decodeURIComponent(asset.pathname.slice(prefix.length + 1)));
   });
 }
 
@@ -252,19 +258,36 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   }
 
   async cancel(id: string, context?: PrintRequest) {
+    try {
+      return await this.cancelAndConfirm(id, context);
+    } catch (error) {
+      if (unreadableReply(error)) throw new PrintFailure("uncertain_cancel");
+      throw error;
+    }
+  }
+
+  private async cancelAndConfirm(id: string, context?: PrintRequest) {
     const path = "/orders/" + validId(id) + "/actions";
-    const actions = parse(z.object({ outcome: ok, cancel: z.object({ isAvailable: z.unknown() }) }),
+    const actions = parse(z.object({ outcome: ok, cancel: z.object({ isAvailable: z.string().regex(/\S/) }) }),
       await this.request(path, undefined, context));
     let lostReply: unknown;
     if (actions.cancel.isAvailable !== "No") {
-      try { await this.request(path + "/cancel", {}, context); }
-      catch (error) {
-        const unreadable = error instanceof PrintFailure && ["invalid_response", "response_too_large"].includes(error.code);
-        if (!unreadable && (!(error instanceof PrintHttpError) || error.status === 429)) throw error;
-        if (!unreadable) lostReply = error;
+      try {
+        parse(z.object({ outcome: z.string().trim().min(1) }), await this.request(path + "/cancel", {}, context));
+      } catch (error) {
+        if (unreadableReply(error)) lostReply = new PrintFailure("uncertain_cancel");
+        else if (!(error instanceof PrintHttpError) || error.status === 429) throw error;
+        else lostReply = error;
       }
     }
-    const current = await this.fetchOrder(id, context);
+    const current = await this.fetchOrder(id, context).catch(error => {
+      const ambiguous = lostReply instanceof PrintFailure ||
+        (lostReply instanceof PrintHttpError && (lostReply.status === 0 || lostReply.status >= 500));
+      // An unsuccessful read cannot settle the POST. Retain the original cooldown on 4xx.
+      if (ambiguous && error instanceof PrintHttpError && error.status !== 429 &&
+          (!error.retryAfterMs || (error.status >= 400 && error.status < 500))) throw new UncertainCancel(error);
+      throw error;
+    });
     if (current && prodigiStatus(current.status) === "cancelled") return { cancelled: true };
     if (lostReply) throw lostReply;
     if (!current) throw new PrintHttpError(404, undefined, false, true);
@@ -276,17 +299,19 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     if (!callbackToken || !/^[a-f0-9]{64}$/.test(callbackToken)) throw new PrintFailure("invalid_callback");
     let body: unknown;
     try { body = JSON.parse(rawBody); } catch { throw new PrintFailure("invalid_callback"); }
-    const payload = parse(z.object({ data: z.object({ order: z.object({
+    const payload = z.object({ data: z.object({ order: z.object({
       id: z.string().min(1), merchantReference: z.string().min(1),
-    }) }) }), body);
-    const { id, merchantReference: ref } = payload.data.order;
+    }) }) }).safeParse(body);
+    if (!payload.success) throw new PrintFailure("invalid_callback");
+    const { id, merchantReference: ref } = payload.data.data.order;
     const secrets = [this.secret(), this.config.previousWebhookSecret || process.env.PRINT_CALLBACK_TOKEN_SECRET_PREVIOUS];
     const binding = await this.config.callbackBinding?.(ref);
-    if (binding === null) throw new PrintFailure("callback_pending");
-    if (!binding || binding.vendorOrderId !== id) throw new PrintFailure("invalid_callback");
+    // Do the same HMAC work for unknown references, but never authenticate them.
     const matches = secrets.map(secret => secret &&
-      timingSafeEqual(Buffer.from(token(secret, ref, binding.generation)), Buffer.from(callbackToken)));
-    if (!matches.some(Boolean)) throw new PrintFailure("invalid_callback");
+      timingSafeEqual(Buffer.from(token(secret, ref, binding ? binding.generation : 1)), Buffer.from(callbackToken)));
+    if (!binding || !matches.some(Boolean)) throw new PrintFailure("invalid_callback");
+    if (binding.vendorOrderId === null) throw new PrintFailure("callback_pending");
+    if (binding.vendorOrderId !== id) throw new PrintFailure("invalid_callback");
     if (!await this.config.claimCallback?.(id)) throw new PrintFailure("callback_throttled");
     const order = await this.fetchOrder(id);
     if (!order) throw new PrintFailure("order_mismatch");
