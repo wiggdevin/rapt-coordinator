@@ -5,7 +5,7 @@ import requirements from "./provider-manifest.json" with { type: "json" };
 
 const adapters = {
   logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel",
-  print: "prodigi-sandbox", edge: "edge-delivery",
+  print: "prodigi-sandbox", edge: "edge-delivery", media: "r2-media", edgeStorage: "r2-edge",
 };
 const fields = [
   "drill", "run_id", "attempt", "commit_sha", "adapters", "requests", "checks", "started_at", "ended_at",

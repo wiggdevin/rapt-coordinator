@@ -44,8 +44,7 @@ async function version(host: string): Promise<Version> {
 }
 
 async function checkRefusal(response: Response) {
-  if (response.status === 401) return response.body?.cancel();
-  assert.equal(response.status, 403);
+  assert(response.status === 401 || response.status === 403);
   assert((await response.json())?.error?.invalidToken === true);
 }
 
