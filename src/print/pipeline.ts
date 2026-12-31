@@ -2,7 +2,7 @@ import type { PrintJob } from "../contract/jan-v1-contract.js";
 import type { PrintHandler, PrintTask, QueuePort, Vendor } from "../queue/port.js";
 import type { PrintCancelResult, PrintFulfillmentAdapter, PrintOrderResult, PrintVendorDeletionResult } from "./adapter.js";
 
-import { PrintFailure, PrintHttpError, SubmissionRefused } from "./http.js";
+import { PrintFailure, PrintHttpError, SubmissionRefused, UncertainCancel, unreadableReply } from "./http.js";
 import { prepareProdigi } from "./prodigi.js";
 
 export class PrintRouter {
@@ -88,7 +88,7 @@ function checkLifetime(expiry: Date) {
 }
 
 export class AcceptancePending extends Error {
-  constructor(readonly deadline?: number) { super("unresolved_acceptance"); }
+  constructor(readonly deadline?: number, readonly uncertainCancel?: UncertainCancel) { super("unresolved_acceptance"); }
 }
 
 export function printHandler(router: PrintRouter, store: PrintStore, queue: QueuePort): PrintHandler {
@@ -107,15 +107,13 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
           ? await adapter.lookupByVendorId(id, clientOrderId, context) : await adapter.lookup(clientOrderId, context);
       } catch (error) {
         const missing = error instanceof PrintHttpError && error.status === 404;
-        const unreadable = error instanceof PrintFailure &&
-          ["invalid_response", "unknown_status", "response_too_large"].includes(error.code);
-        if (task.type !== "print.reconcile" || (!missing && !unreadable)) throw error;
-        current = missing ? null : { ...previous, attention: "unknown_status" };
+        const rejected = error instanceof PrintHttpError && [400, 403].includes(error.status);
+        if (!missing && (task.type !== "print.reconcile" || (!rejected && !unreadableReply(error)))) throw error;
+        current = null;
       }
-      if (!current && task.type === "print.reconcile") {
-        if (awaitingVisibility(previous)) return binding;
-        current = { ...previous, attention: "unknown_status" };
-      }
+      if (!current && awaitingVisibility(previous)) return binding;
+      if (!current && task.type === "print.reconcile")
+        current = { ...previous, attention: previous.attention ?? "unknown_status" };
       if (!current || current.vendorOrderId !== id) throw new PrintFailure("order_mismatch");
       return store.recordOrder(task, current);
     };
@@ -131,7 +129,11 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
     if (!saved && (task.type !== "print.submit" || attempt.replay)) {
       const ref = await store.clientOrderId(task, signal);
       signal.throwIfAborted();
-      const found = await adapter.lookup(ref, context);
+      const found = await adapter.lookup(ref, context).catch(error => {
+        // An unreadable search is not evidence that the original create failed.
+        if (unreadableReply(error)) throw new PrintFailure("uncertain_create");
+        throw error;
+      });
       if (found) saved = await store.recordOrder(task, found);
     }
     if (task.type === "print.submit") {
@@ -195,10 +197,12 @@ export function printHandler(router: PrintRouter, store: PrintStore, queue: Queu
         try {
           result = order.status === "cancelled" ? { cancelled: true } : await adapter.cancel(id, context);
         } catch (error) {
-          if (!(error instanceof PrintHttpError && error.status === 404 && awaitingVisibility(order))) throw error;
+          const uncertain = error instanceof UncertainCancel ? error : undefined;
+          const response = uncertain?.confirmation ?? error;
+          if (!(response instanceof PrintHttpError && response.status === 404 && awaitingVisibility(order))) throw error;
           const deadline = saved.acceptedAt.getTime() + HORIZON;
           if (!(Date.now() < deadline)) throw new PrintFailure("reconcile_horizon_exceeded");
-          throw new AcceptancePending(deadline);
+          throw new AcceptancePending(deadline, uncertain);
         }
         await store.recordCancellation(task, result);
         return;
