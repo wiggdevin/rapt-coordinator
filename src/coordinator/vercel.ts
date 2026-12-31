@@ -132,7 +132,7 @@ function validShellVersion(version: string): boolean {
 }
 
 function precedenceParts(version: string) {
-  const [value = ""] = version.split("+", 1);
+  const [value = ""] = version.replace(/^\s*\+(?=\d)/, "").split("+", 1);
   const dash = value.indexOf("-");
   const core = dash < 0 ? value : value.slice(0, dash);
   const parts = core.split(".").map(part => /^[0-9]+/.exec(part.trimStart())?.[0] ?? "0");
