@@ -6,10 +6,9 @@ Neither repository has a webhook endpoint, inbox, webhook queue or backlog metri
 on `main`. Today a backlog waits at the provider.
 
 - **Stripe:** `rapt-private` has `verifyStripeWebhookSignature` only. No handler
-  and no event de-duplication yet.
-- **Prodigi:** `verifyWebhook` checks a `token` query parameter, because Prodigi
-  callbacks carry no signature header. No endpoint calls it yet. Cardly callbacks
-  are disabled.
+  exists yet. A handler must take the same event twice with one effect.
+- **Prodigi:** `verifyWebhook` checks the callback `token`. No endpoint calls it
+  yet. Cardly callbacks are disabled.
 
 A Stripe inbox is planned. Revise this page when it lands.
 
@@ -37,13 +36,13 @@ fulfilment for the affected orders frozen and escalate. See
    verify the payment's identity and real state while the hold stands. If you
    cannot tell which orders are affected, hold every one that might be. Keep the
    hold and a retry record durably, through duplicate, delayed and out-of-order
-   events. Neither repository can hold playback or fulfilment yet, so escalate at
+   events. Do not assume that a hold is in force: check it, and escalate at
    once. For print jobs, see
    [print vendor outage](print-vendor-outage.md#safe-to-do).
 2. **Restrict the affected copies.** This is a requirement on a protected
    operation that does not exist yet. It must call `recordRestriction` with
-   `WITHDRAW_COPY` for each card, on a ledger built with a durable `primaryHook`,
-   which is also not written. A restriction is done only when the result says
+   `WITHDRAW_COPY` for each card, on a ledger built with a durable
+   `primaryHook`. A restriction is done only when the result says
    `witnessed: true` and the primary shows it finalized. A retry keeps the same
    `op_id` and payload. If ledger integrity is uncertain, do not write: keep the
    hold and the retry record, and follow
@@ -69,16 +68,14 @@ fulfilment for the affected orders frozen and escalate. See
 
 **Prodigi:** while a print worker runs, polling covers missed callbacks for an
 accepted or in-production order: about 1 and 5 hours after acceptance, then every
-12 hours, for 21 days. Callbacks are checked with the `token` and allow one read
-per order per 30 seconds. `event_id` is a hash of the order state read from
-Prodigi, so de-duplicate on it. A dead `print.reconcile` job stops polling that
-order: see [redrive](print-vendor-outage.md#queue-redrive). Reading an order by
-hand needs the live key, so escalate.
+12 hours, for 21 days. De-duplicate on `event_id`. A dead `print.reconcile` job
+stops polling that order: see
+[redrive](print-vendor-outage.md#queue-redrive). Reading an order by hand needs
+the live key, so escalate.
 
-**Confirm after merge: `rapt-private` PR 4.** `runStripeEventOnce` saves the
-event ID and its effects in one transaction and answers `processed`, `ignored` or
-`duplicate`. `stripe_events` holds successes only, so count a backlog in Stripe,
-not in that table. Delay is `processed_at` minus `stripe_created_at`.
+**Confirm after merge: `rapt-private` PR 4.** `runStripeEventOnce` answers
+`processed`, `ignored` or `duplicate`. Count a backlog in Stripe, not in
+`stripe_events`. Delay is `processed_at` minus `stripe_created_at`.
 
 ## Never safe
 
@@ -91,18 +88,18 @@ not in that table. Delay is `processed_at` minus `stripe_created_at`.
 - Raising `toleranceSeconds`, or replaying a saved request by hand.
 - Resending an event by hand. No protected resend exists yet.
 - Answering 2xx before the hold and the effects are saved. Stripe then stops
-  retrying, and nothing here keeps a copy.
+  retrying.
 - Disabling or deleting the Stripe endpoint to quiet it. Retries due in that time
   are dropped. Stripe may disable a long-failing endpoint itself.
-- Starting the handler without its webhook secret set. Check the setting is
-  present first.
+- Starting the handler before its whole configuration is checked in the
+  protected environment.
 - In a planned rotation, expiring the old signing secret before the service has
   the new one. A leaked secret is the other way round: the Lead or the owner
-  expires it at once, [by hand](README.md#revoking-a-secret-by-hand). Until the
-  new one is deployed, the service still accepts the old one and refuses every
-  genuine event, so hold fulfilment and escalate.
+  expires it at once, [by hand](README.md#revoking-a-secret-by-hand). Then hold
+  fulfilment and escalate until the new one is deployed. Until then, confirm each
+  event in Stripe before you act on it.
 - **Confirm after merge: `rapt-private` PR 4.** Recording an event type you do not
-  handle yet as ignored. Later deliveries answer `duplicate` for good.
+  handle yet as ignored. Do not count on a redelivery to process it.
 
 ## Confirm recovery
 
