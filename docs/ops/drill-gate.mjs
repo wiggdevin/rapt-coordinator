@@ -1,6 +1,7 @@
 // Run without provider credentials. Never log reporter messages, test names or evidence values.
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
+import manifest from "./drill-manifest.json" with { type: "json" };
 import skips from "./allowed-skips.json" with { type: "json" };
 import limits from "./load-thresholds.json" with { type: "json" };
 
@@ -9,7 +10,18 @@ const folders = { live: "tests/storage/live/", chaos: "tests/chaos/", load: "tes
 const selected = SUITE === "all" ? Object.keys(folders) : [SUITE];
 const results = join(temp, "results");
 mkdirSync(results);
-const summary = { success: true, suites: {} };
+const summary = {
+  success: true,
+  commit_sha: process.env.GITHUB_SHA,
+  suite_requested: SUITE,
+  known_failures: { count: 0, names: [] },
+  suites: {},
+};
+if (!/^[0-9a-f]{40}$/.test(summary.commit_sha)) fail("Missing or invalid commit SHA");
+if (selected.includes("load")) {
+  summary.scope = limits.scope;
+  summary.launch_load_target_proven = false;
+}
 
 function fail(reason) {
   console.error("::error::" + reason);
@@ -29,21 +41,37 @@ function retain(name, value) {
 }
 
 function checkReport(suite, report, counts) {
-  const drills = new Set();
+  const expected = new Set(Object.keys(manifest).filter(path => path.startsWith(folders[suite])));
+  const { files } = json(join(temp, suite + "-failures.json"));
+  const byFile = new Map(files.map(file => [file.file, file]));
+  if (byFile.size !== files.length) throw new Error();
+  let reportedPasses = 0;
   for (const file of report.testResults) {
     const path = relative(process.cwd(), file.name);
     if (!path.startsWith(folders[suite]) || !/^[\w./-]+$/.test(path)) throw new Error();
+    const metadata = byFile.get(file.name);
+    if (!byFile.delete(file.name) || metadata.count !== file.assertionResults.length) throw new Error();
+    const failures = new Map(metadata.failures.map(item => [item.index, item.name]));
+    if (failures.size !== metadata.failures.length) throw new Error();
     if (file.status === "failed") fail(path + " failed");
     const allowed = new Set(skips[path]);
     let passed = 0;
     for (const [index, test] of file.assertionResults.entries()) {
-      if (test.status === "passed") {
-        passed++;
-        counts.passed++;
-        continue;
-      }
       const label = path + " test #" + (index + 1);
-      if (["skipped", "pending", "todo"].includes(test.status)) {
+      const known = failures.get(index);
+      if (failures.delete(index)) {
+        if (typeof known !== "string" || known !== [...test.ancestorTitles, test.title].join(" > ")) throw new Error();
+        summary.known_failures.names.push(known);
+        summary.known_failures.count++;
+        fail(label + " marked as expected failure");
+      }
+      if (test.status === "passed") {
+        reportedPasses++;
+        if (known === undefined) {
+          passed++;
+          counts.passed++;
+        }
+      } else if (["skipped", "pending", "todo"].includes(test.status)) {
         counts.skipped++;
         if (allowed.delete(test.fullName)) {
           console.log(label + " allowed skip");
@@ -55,13 +83,18 @@ function checkReport(suite, report, counts) {
         fail(label + " failed");
       }
     }
-
+    if (failures.size) throw new Error();
+    if (suite === "live") continue;
+    // The harness also ships regression tests. Check them above, but never
+    // let their passes satisfy a drill or the customer day.
+    if (path === "tests/load/findings.test.ts") continue;
+    if (!expected.delete(path)) {
+      fail(path + " unexpected or duplicate drill");
+      continue;
+    }
+    if (passed < manifest[path].min_passed) fail(path + " below minimum passing tests");
     if (suite !== "chaos") continue;
-    const match = /^tests\/chaos\/(drill-(0[1-9]|10)-[\w-]+)\.test\.ts$/.exec(path);
-    if (!match) continue;
-    const [, name, number] = match;
-    if (!passed) fail(path + " has no passing tests");
-    else drills.add(number);
+    const name = path.slice(folders.chaos.length, -".test.ts".length);
     try {
       const evidence = json(join(temp, "evidence", name + ".json"));
       if (evidence.drill !== name) throw new Error();
@@ -70,17 +103,13 @@ function checkReport(suite, report, counts) {
       fail(path + " missing or invalid evidence");
     }
   }
-  if (suite === "chaos") {
-    for (let i = 1; i <= 10; i++) {
-      const number = String(i).padStart(2, "0");
-      if (!drills.has(number)) fail("Missing passing drill-" + number);
-    }
-  }
-  if (!counts.passed && !counts.failed) fail(suite + ": no tests found (or all skipped)");
+  if (byFile.size) throw new Error();
+  for (const path of expected) fail("Missing " + path);
+  if (!reportedPasses && !counts.failed) fail(suite + ": no tests found (or all skipped)");
   if (report.success !== true || report.numFailedTestSuites !== 0 ||
-      counts.passed !== report.numPassedTests || counts.failed !== report.numFailedTests ||
+      reportedPasses !== report.numPassedTests || counts.failed !== report.numFailedTests ||
       counts.skipped !== report.numPendingTests + report.numTodoTests ||
-      counts.passed + counts.skipped + counts.failed !== report.numTotalTests) {
+      reportedPasses + counts.skipped + counts.failed !== report.numTotalTests) {
     fail(suite + ": unsuccessful or inconsistent report");
   }
 }
@@ -102,7 +131,7 @@ function checkLoad() {
 for (const suite of selected) {
   if (!Object.hasOwn(folders, suite)) throw new Error("Invalid suite");
   const step = process.env[suite.toUpperCase() + "_OUTCOME"];
-  const counts = { step, passed: 0, failed: 0, skipped: 0 };
+  const counts = { mode: suite === "live" ? "live" : "simulated", step, passed: 0, failed: 0, skipped: 0 };
   summary.suites[suite] = counts;
   if (step !== "success") fail(suite + ": test step did not succeed");
   try {

@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      RAPT_LIVE_STAGING: '1'
+      SUITE: ${{ inputs.suite }}
       RAPT_STORE_PREFIX: drills/${{ github.run_id }}-${{ github.run_attempt }}/
       PGHOST: 127.0.0.1
       PGPORT: '5432'
@@ -50,51 +50,35 @@ jobs:
       - run: npm ci --ignore-scripts
       - name: Check settings and staging targets
         id: guard
-        env: &settings
+        env: &storage
           RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}
-          VERCEL_PRODUCTION_PROJECT_ID: ${{ secrets.VERCEL_PRODUCTION_PROJECT_ID }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          WITNESS_B_ACCESS_KEY_ID: ${{ secrets.WITNESS_B_ACCESS_KEY_ID }}
-          WITNESS_B_SECRET_ACCESS_KEY: ${{ secrets.WITNESS_B_SECRET_ACCESS_KEY }}
-          WAL_AES_GCM_KEY_HEX: ${{ secrets.WAL_AES_GCM_KEY_HEX }}
-          EDGE_MANIFEST_SIGNING_KEY: ${{ secrets.EDGE_MANIFEST_SIGNING_KEY }}
-          PRODIGI_API_KEY: ${{ secrets.PRODIGI_API_KEY }}
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          DATABASE_DIRECT_URL: ${{ secrets.DATABASE_DIRECT_URL }}
-          PRINT_CALLBACK_TOKEN_SECRET: ${{ secrets.PRINT_CALLBACK_TOKEN_SECRET }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          R2_BUCKET_WAL: ${{ secrets.R2_BUCKET_WAL }}
-          R2_BUCKET_EDGE: ${{ secrets.R2_BUCKET_EDGE }}
-          R2_BUCKET_MEDIA: ${{ secrets.R2_BUCKET_MEDIA }}
-          WITNESS_B_ENDPOINT: ${{ secrets.WITNESS_B_ENDPOINT }}
-          WITNESS_B_BUCKET: ${{ secrets.WITNESS_B_BUCKET }}
-          WITNESS_B_REGION: ${{ secrets.WITNESS_B_REGION }}
-          PRODIGI_BASE_URL: ${{ vars.PRODIGI_BASE_URL }}
-          PRODIGI_DEFAULT_SKU: ${{ vars.PRODIGI_DEFAULT_SKU }}
-          RESEND_FROM_DOMAIN: ${{ vars.RESEND_FROM_DOMAIN }}
-          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-          VERCEL_TEAM_ID: ${{ secrets.VERCEL_TEAM_ID }}
-          PRINT_CALLBACK_BASE_URL: ${{ secrets.PRINT_CALLBACK_BASE_URL }}
-        run: node docs/ops/staging-guard.mjs preflight
+          R2_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_ACCESS_KEY_ID || '' }}
+          R2_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_SECRET_ACCESS_KEY || '' }}
+          WITNESS_B_ACCESS_KEY_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_ACCESS_KEY_ID || '' }}
+          WITNESS_B_SECRET_ACCESS_KEY: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_SECRET_ACCESS_KEY || '' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
+          R2_BUCKET_WAL: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.R2_BUCKET_WAL || '' }}
+          WITNESS_B_ENDPOINT: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_ENDPOINT || '' }}
+          WITNESS_B_BUCKET: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_BUCKET || '' }}
+          WITNESS_B_REGION: ${{ (inputs.suite == 'live' || inputs.suite == 'all') && secrets.WITNESS_B_REGION || '' }}
+        run: |
+          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
+            umask 077
+            openssl rand -hex 32 > "$RUNNER_TEMP/wal-key"
+            export WAL_AES_GCM_KEY_HEX
+            WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+          fi
+          node docs/ops/staging-guard.mjs preflight
 
       - name: Live storage
         id: live
         if: inputs.suite == 'live' || inputs.suite == 'all'
-        env:
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          WITNESS_B_ACCESS_KEY_ID: ${{ secrets.WITNESS_B_ACCESS_KEY_ID }}
-          WITNESS_B_SECRET_ACCESS_KEY: ${{ secrets.WITNESS_B_SECRET_ACCESS_KEY }}
-          WAL_AES_GCM_KEY_HEX: ${{ secrets.WAL_AES_GCM_KEY_HEX }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          R2_BUCKET_WAL: ${{ secrets.R2_BUCKET_WAL }}
-          WITNESS_B_ENDPOINT: ${{ secrets.WITNESS_B_ENDPOINT }}
-          WITNESS_B_BUCKET: ${{ secrets.WITNESS_B_BUCKET }}
-          WITNESS_B_REGION: ${{ secrets.WITNESS_B_REGION }}
+        env: *storage
         run: |
-          npm run test:live -- --expect.requireAssertions --reporter=json --outputFile="$RUNNER_TEMP/live.json" >/dev/null 2>&1
+          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/live-failures.json"
+          export WAL_AES_GCM_KEY_HEX
+          WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+          npm run test:live -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/live.json" >/dev/null 2>&1
 
       # The current chaos and load harnesses use simulated providers. Neither needs cloud credentials.
       - name: Ten chaos drills
@@ -103,7 +87,8 @@ jobs:
         env:
           CHAOS_EVIDENCE_DIR: ${{ runner.temp }}/evidence
         run: |
-          npm run test:chaos -- --expect.requireAssertions --reporter=json --outputFile="$RUNNER_TEMP/chaos.json" >/dev/null 2>&1
+          export RAPT_FAILURES_FILE="$RUNNER_TEMP/chaos-failures.json"
+          npm run test:chaos -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/chaos.json" >/dev/null 2>&1
 
       - name: Customer day
         id: load
@@ -112,13 +97,13 @@ jobs:
           CHAOS_EVIDENCE_DIR: ${{ runner.temp }}/load-reports
           RAPT_LOAD_METRICS_FILE: ${{ runner.temp }}/load-metrics.json
         run: |
-          npm run test:load -- --expect.requireAssertions --reporter=json --outputFile="$RUNNER_TEMP/load.json" >/dev/null 2>&1
+          export RAPT_FAILURES_FILE="$RUNNER_TEMP/load-failures.json"
+          npm run test:load -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/load.json" >/dev/null 2>&1
 
       - name: Require coverage, evidence and load budgets
         id: gate
         if: "!cancelled() && steps.guard.outcome == 'success'"
         env:
-          SUITE: ${{ inputs.suite }}
           LIVE_OUTCOME: ${{ steps.live.outcome }}
           CHAOS_OUTCOME: ${{ steps.chaos.outcome }}
           LOAD_OUTCOME: ${{ steps.load.outcome }}
@@ -126,8 +111,14 @@ jobs:
       - name: Check artifacts for sensitive values
         id: scan
         if: "!cancelled() && steps.guard.outcome == 'success'"
-        env: *settings
-        run: node docs/ops/staging-guard.mjs scan >/dev/null 2>&1
+        env: *storage
+        run: |
+          if [[ "$SUITE" == live || "$SUITE" == all ]]; then
+            export WAL_AES_GCM_KEY_HEX
+            WAL_AES_GCM_KEY_HEX=$(<"$RUNNER_TEMP/wal-key")
+            rm "$RUNNER_TEMP/wal-key"
+          fi
+          node docs/ops/staging-guard.mjs scan
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: "!cancelled() && steps.scan.outcome == 'success'"
         with:

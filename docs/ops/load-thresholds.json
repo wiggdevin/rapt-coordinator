@@ -1,7 +1,8 @@
 {
+  "scope": "simulated, in-memory; not the launch load target",
   "minimum": {
     "customers": 1000,
-    "peak_orders_per_hour": 42
+    "synthetic_orders_per_hour": 42
   },
   "maximum": {
     "invariant_violations": 0,
