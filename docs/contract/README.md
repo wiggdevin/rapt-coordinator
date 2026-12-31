@@ -8,7 +8,7 @@ for the following core records, including the fields and enums they use.
 
 - `LogAEntry`, `DecisionMutex`, `WitnessHead`, `WitnessRecord`
 - `ApprovalEnvelope`, `ExternalShellLease`, `DeletionReceipt`
-- `BundleEnvelope`, `SignedEdgeManifest`, `PlayEntitlementResponse`
+- `BundleEnvelope`, `PlayEntitlementResponse`
 - `PrintJob`, `PrintEvent`, `PrintAddress`
 
 **Breaking changes require a new major version.** This includes rejecting
@@ -16,18 +16,26 @@ previously valid records, widening output types incompatibly, changing units
 or changing protocol semantics. Standalone helpers outside these records and
 the root `.` export (including adapters) are outside this promise.
 
+## Provisional schemas
+
 Import new provider wire schemas and their types from
 `@rapt/coordinator/contract/provisional`. They remain **unverified-live
 (provisional)** and outside semver until staging confirms them and a release
 explicitly promotes them. The legacy `VercelAliasRequestSchema` stays on
 `./contract` to read persisted shell intents.
 
+The flat `SignedEdgeManifestSchema` and `SignedEdgeManifest` type are available
+only from `./contract/provisional`. Each flat manifest key must match its
+entry's `edition_id`. The publisher in `rapt-private` owns the edge manifest
+wire format, which uses a signed head and content-addressed shards. That wire
+format will enter the core in a later minor version.
+
 ## Core validation
 
 Use UTC timestamps ending in Z. Only print event occurrence and delivery
 deadline also accept offsets. Send uppercase country codes and HTTPS URLs
 without raw whitespace or control characters. Use nonempty payload keys at
-every depth. Each manifest key must match the entry's `edition_id`.
+every depth.
 A denied entitlement carries neither a bundle URL nor a media token.
 A supplied token must contain a non-whitespace character.
 

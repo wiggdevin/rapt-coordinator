@@ -62,16 +62,11 @@ it("binds operation classes, encrypted blobs, decision hashes and earlier sequen
   ]) expect(core.LogAEntrySchema.safeParse(value).success).toBe(false);
 });
 
-const manifest = {
-  manifest_version: 1, ledger_seq: 1, release_epoch: 1, generated_at: now, editions: {},
-  tombstoned_editions: [], tombstoned_bundles: [], signature_kid: "key", signature_hex: hash,
-};
 it.each(["__proto__", "prototype", "constructor"])("rejects %s before key stripping and inside arrays", key => {
   const bad = { [key]: "value" };
   for (const payload of [{ ...restriction.payload, ...bad }, { ...restriction.payload, nested: [bad] }]) {
     expect(core.LogAEntrySchema.safeParse({ ...restriction, payload }).success).toBe(false);
   }
-  expect(core.SignedEdgeManifestSchema.safeParse({ ...manifest, editions: bad }).success).toBe(false);
 });
 
 it("enforces the four-hour approval window and distinct signers", () => {
@@ -117,14 +112,12 @@ it("ties deletion finalization to every external copy", () => {
   }
 });
 
-it("validates lease intervals, manifest signatures, grants and witness bounds", () => {
+it("validates lease intervals, grants and witness bounds", () => {
   const intent = { intent_id: "intent", op_id: "op", action: "PROMOTE", publication_rev: 1, expected_epoch: 1,
     prev_deployment_id: "old", target_deployment_id: "next", prev_last_alias_request: null, started_at: now };
   const lease = { intent, lease_generation: 1, holder_id: "holder", token_id: "token", acquired_at: now, expires_at: later };
   expect(core.ExternalShellLeaseSchema.parse(lease)).toEqual(lease);
   expect(core.ExternalShellLeaseSchema.safeParse({ ...lease, expires_at: now }).success).toBe(false);
-  expect(core.SignedEdgeManifestSchema.parse(manifest)).toEqual(manifest);
-  expect(core.SignedEdgeManifestSchema.safeParse({ ...manifest, signature_hex: "g".repeat(64) }).success).toBe(false);
   expect(core.PlayEntitlementResponseSchema.safeParse({ allowed: true, reason: "withdrawn_copy" }).success).toBe(false);
   const head = { epoch: 1, seq: 1, head_hash: hash, updated_at: now };
   for (const fields of [{ epoch: unsafe }, { seq: unsafe }, { head_hash: "GENESIS" }, { updated_at: offset }]) {
@@ -159,14 +152,10 @@ it("rejects whitespace and controls in raw HTTPS URLs", () => {
   }
 });
 
-it("bounds URLs, identifiers and tombstone lists", () => {
+it("bounds URLs and identifiers", () => {
   const url = "https://example.invalid/";
   expect(core.EditionPointerSchema.shape.bundle_url.safeParse(url.padEnd(8193, "a")).success).toBe(false);
   expect(core.NonEmptyString.safeParse("a".repeat(513)).success).toBe(false);
-  for (const fields of [
-    { tombstoned_editions: Array(100001).fill("edition") },
-    { tombstoned_bundles: Array(100001).fill(hash) },
-  ]) expect(core.SignedEdgeManifestSchema.safeParse({ ...manifest, ...fields }).success).toBe(false);
 });
 
 it("bounds nested payload depth, strings, numbers, arrays and objects", () => {
@@ -188,18 +177,6 @@ it("rejects empty keys at every payload depth", () => {
     const payload = { ...restriction.payload, ...extra };
     expect(core.LogAEntrySchema.safeParse({ ...restriction, payload }).success).toBe(false);
   }
-});
-
-it("binds every manifest key to the edition it describes", () => {
-  const pointer = {
-    edition_id: "edition", design_id: "design", bundle_sha256: hash, bundle_url: "https://example.invalid/",
-    min_shell_version: "1", generic_public: true, status: "active", publication_rev: 1, release_epoch: 1, updated_at: now,
-  };
-  const accepts = (key: string) => core.SignedEdgeManifestSchema.safeParse({
-    ...manifest, editions: { [key]: pointer },
-  }).success;
-  expect(accepts(pointer.edition_id)).toBe(true);
-  expect(accepts("other")).toBe(false);
 });
 
 it("withholds playback URLs and tokens on denial and rejects blank tokens", () => {

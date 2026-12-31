@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { boundedRecord, Payload } from "./validation.js";
+import { Payload } from "./validation.js";
 
 /**
  * Locked January v1 shared contract (jan-v1-contract).
@@ -39,21 +39,6 @@ export const EditionPointerSchema = z.object({
   updated_at: Timestamp,
 });
 export type EditionPointer = z.infer<typeof EditionPointerSchema>;
-
-/** Edge-published signed entitlement & tombstone manifest (keeps Plane C off public scan hot path). */
-export const SignedEdgeManifestSchema = z.object({
-  manifest_version: z.literal(1),
-  ledger_seq: z.number().int().safe().nonnegative(),
-  release_epoch: z.number().int().safe().nonnegative(),
-  generated_at: Timestamp,
-  editions: boundedRecord(EditionPointerSchema, 100000),
-  tombstoned_editions: z.array(NonEmptyString).max(100000),
-  tombstoned_bundles: z.array(Sha256Hex).max(100000),
-  signature_kid: NonEmptyString,
-  signature_hex: z.string().max(1024).regex(/^(?:[a-f0-9]{2}){16,}$/i),
-}).refine(manifest => Object.entries(manifest.editions).every(([key, entry]) => key === entry.edition_id),
-  "Edition key must match edition_id");
-export type SignedEdgeManifest = z.infer<typeof SignedEdgeManifestSchema>;
 
 export const PlayEntitlementResponseSchema = z.object({
   allowed: z.boolean(),
