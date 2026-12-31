@@ -1079,7 +1079,7 @@ it.each([2500, 10000])("bounds identical retries before and after a checkpoint a
       // A fresh instance loads this one-segment checkpoint and six-entry
       // suffix. Only a pre-checkpoint version still needs a pinned GET and relist.
       const uncached = mode !== "warm" && side === "before" ? 2 : 0;
-      const expected = { RESTRICT: 5, PROPOSE: 9, COMMIT: 13, ABORT: 13 };
+      const expected = { RESTRICT: 5, PROPOSE: 9, COMMIT: 8, ABORT: 8 };
       for (const { retry, result } of cases) {
         const instance = mode === "warm" ? ledger : open().ledger;
         if (mode === "recovered") await instance.reconstruct();

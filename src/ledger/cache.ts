@@ -38,7 +38,11 @@ export class LedgerCache {
     try { void Promise.resolve(this.onEvent?.(event)).catch(() => {}); } catch {}
   }
 
-  get verifyingBundle() { return !!this.#anchor; }
+  readonly #imported = new WeakSet<StoredObject>();
+
+  fromBundle(obj: StoredObject) {
+    return !!this.#anchor && this.#imported.has(obj);
+  }
 
   accept() {
     this.#anchor = undefined;
@@ -116,7 +120,10 @@ export class LedgerCache {
       const data = cipher.decrypt(obj.body, { op_id: hash, op_type: "CACHE", epoch: sequence });
       const bundle = bundleSchema.parse(JSON.parse(data));
       this.#anchor = { seq: sequence, hash, size };
-      for (const [k, v] of bundle.objects) this.remember(k, v);
+      for (const [k, v] of bundle.objects) {
+        this.#objects.set(k, v);
+        this.#imported.add(v);
+      }
       this.witness.primeVersions(bundle.versions);
     } catch {
       if (!this.discard()) this.report({ kind: "read", sequence, size });

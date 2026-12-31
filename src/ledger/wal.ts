@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
@@ -21,7 +22,7 @@ import { acquireReconcileLock } from "./lease.js";
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
 import type { CacheEvent } from "./cache.js";
 export type { CacheEvent, SerializedBaselineSnapshot };
-import { DecisionProof, type VerifiedDecision } from "./decision.js";
+import { DecisionProof, DecisionSigningKeyError, type VerifiedDecision } from "./decision.js";
 import { VersionedWitnessStore } from "./witness.js";
 import { AuditFence, AuditFencedError } from "./audit-fence.js";
 import { capture, indexEntry, type OperationIndex, serialize, Checkpoints, type Checkpoint, type CheckpointKeys } from "./checkpoint.js";
@@ -39,6 +40,25 @@ export class PreconditionFailedError extends Error {
 
 export * from "./cipher.js";
 export * from "./errors.js";
+
+export class SupersededByEpochError extends PreconditionFailedError {
+  override name = "SupersededByEpochError";
+  constructor(readonly epoch: number) { super(`Operation superseded by epoch ${epoch}`); }
+}
+
+class OccupiedDecisionError extends PreconditionFailedError {}
+class DecisionMismatch extends LedgerIntegrityError {}
+
+type AbortRequest = { epoch: number; op_id: string; ref_seq?: number; ref_intent_id?: string };
+export type AbortOutcome =
+  | { sealed: true; entry: LogAEntry; witnessHead: WitnessHead }
+  | { sealed: false; reason: "occupied_without_valid_proof" | "no_signing_key" }
+  | { sealed: false; reason: "superseded"; epoch: number };
+
+export type DecisionOutcome =
+  | { status: "absent" | "invalid" }
+  | { status: "superseded"; epoch: number }
+  | { status: "sequenced" | "pending"; decision: VerifiedDecision };
 
 export interface StoredObject {
   body: string;
@@ -188,6 +208,15 @@ export interface ReconstructedLedgerState {
 export class TwoPhaseLedger {
   private readonly reader: LogReader;
   private readonly decisions: DecisionProof;
+  // Nested verification passes share diagnostics, concurrent callers do not.
+  private readonly reported = new AsyncLocalStorage<Set<string>>();
+
+  private reportDecision(key: string, sequence = 0, size = 0) {
+    const seen = this.reported.getStore();
+    if (seen?.has(key)) return;
+    seen?.add(key);
+    this.reader.cache.report({ kind: "decision-proof", sequence, size });
+  }
   private readonly checkpoints?: Checkpoints;
   private readonly fence?: AuditFence;
   private payloadFailure?: PayloadDecryptionError;
@@ -380,7 +409,11 @@ export class TwoPhaseLedger {
         }
       }
       const prev = entries.at(-1) ?? prefix.boundary;
-      if (prev && partial.epoch < prev.epoch) throw new PreconditionFailedError("Stale epoch");
+      if (prev && partial.epoch < prev.epoch) {
+        if (!isDecision) throw new PreconditionFailedError("Stale epoch");
+        this.reportDecision(decisionKey(partial.op_id), partial.ref_seq);
+        throw new SupersededByEpochError(prev.epoch);
+      }
       const seq = (prev?.seq ?? 0) + 1;
       const fields = { ...partial, seq, prev_hash: prev?.entry_hash ?? GENESIS_HASH, ts: this.now().toISOString() };
       const entry = LogAEntrySchema.parse({ ...fields, entry_hash: sha256Hex(canonicalJson(fields)) });
@@ -426,7 +459,7 @@ export class TwoPhaseLedger {
       if (next.kind === "COMMIT" || next.kind === "ABORT") {
         const hash = next.ref_seq ? atSeq(prefix, next.ref_seq)?.entry_hash ??
           this.active?.operations.proposed.get(next.op_id)?.hash : undefined;
-        this.checkDecision(next, await this.getDecision(next.op_id), hash);
+        this.checkDecision(next, await this.storedDecision(next.op_id), hash);
       }
     }
     const pending = entries.slice(height(history) - offset, entry.seq - offset);
@@ -468,7 +501,7 @@ export class TwoPhaseLedger {
     if (!stored || canonicalJson(stored) !== canonicalJson(entry)) throw new RecoveryFailClosedError("Witness target mismatch");
     if (stored.kind === "PROPOSE") await this.payload(stored);
     if (stored.kind === "COMMIT" || stored.kind === "ABORT") this.checkDecision(stored,
-      await this.getDecision(stored.op_id), stored.ref_seq ? atSeq(prefix, stored.ref_seq)?.entry_hash : undefined);
+      await this.storedDecision(stored.op_id), stored.ref_seq ? atSeq(prefix, stored.ref_seq)?.entry_hash : undefined);
     return this.cover(stored, prefix);
   }
 
@@ -480,24 +513,62 @@ export class TwoPhaseLedger {
       this.advanceVerified(prefix, entry.seq);
       return { entry: structuredClone(entry), witnessed: true, witnessHead };
     } catch (error) {
-      if (!(error instanceof StorageUnavailableError) && !(entry.kind === "RESTRICT" && (error instanceof AuditFencedError || error instanceof PayloadDecryptionError))) throw error;
+      if (!(error instanceof StorageUnavailableError) && !(entry.kind === "RESTRICT" && (error instanceof AuditFencedError || error instanceof PayloadDecryptionError || error instanceof DecisionMismatch))) throw error;
       return { entry: structuredClone(entry), witnessed: false };
     }
   }
 
-  private readDecision(key: string, body: string) {
-    const decision = this.decisions.read(key, body);
+  private readDecision(key: string, obj: StoredObject) {
+    const decision = this.decisions.read(key, obj.body);
     if (!decision) {
-      if (this.reader.cache.verifyingBundle) throw new LedgerIntegrityError("Invalid cached decision");
-      this.reader.cache.report({ kind: "decision-proof", sequence: 0, size: Buffer.byteLength(body) });
+      if (this.reader.cache.fromBundle(obj)) throw new LedgerIntegrityError("Invalid cached decision");
+      this.reportDecision(key, 0, Buffer.byteLength(obj.body));
     }
     return decision;
   }
 
-  async getDecision(opId: string) {
+  private async storedDecision(opId: string) {
     const key = decisionKey(opId);
     const obj = await this.logA.get(key);
-    return obj ? this.readDecision(key, obj.body) : null;
+    return obj ? this.readDecision(key, obj) : null;
+  }
+
+  async getDecisionOutcome(opId: string): Promise<DecisionOutcome> {
+    const key = decisionKey(opId);
+    const obj = await this.logA.get(key);
+    if (!obj) return { status: "absent" };
+    const decision = this.readDecision(key, obj);
+    if (!decision) return { status: "invalid" };
+    const { record, epoch, proposalHash } = decision;
+    // A cold lookup needs the verified chain, without discovering other mutexes.
+    await this.waitForPrime();
+    const prefix = this.active ? await this.preflight(opId) : await this.reader.read();
+    const prior = this.finished(prefix, opId);
+    const prop = record.ref_seq && atSeq(prefix, record.ref_seq);
+    if ((record.ref_seq && (!prop || prop.kind !== "PROPOSE" || prop.op_id !== opId ||
+        prop.entry_hash !== proposalHash || prop.epoch > epoch ||
+        (record.decision === "COMMIT" && prop.seq > height(prefix.history)))) ||
+        (prior && (prior.decision_hash !== decision.hash || prior.kind !== record.decision ||
+          prior.epoch !== epoch || prior.ref_seq !== record.ref_seq || prior.ref_intent_id !== record.ref_intent_id))) {
+      this.reportDecision(key, record.ref_seq);
+      return { status: "invalid" };
+    }
+    const current = prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0;
+    if (!prior && epoch < current) {
+      this.reportDecision(key, record.ref_seq);
+      return { status: "superseded", epoch: current };
+    }
+    return { status: prior ? "sequenced" : "pending", decision };
+  }
+
+  async getDecision(opId: string) {
+    const result = await this.getDecisionOutcome(opId);
+    return "decision" in result ? result.decision : null;
+  }
+
+  private finished(prefix: Prefix, id: string) {
+    return [...(prefix.related ?? []), ...prefix.entries].find(e =>
+      e.op_id === id && (e.kind === "COMMIT" || e.kind === "ABORT"));
   }
 
   private checkDecision(e: LogAEntry, mutex: VerifiedDecision | null | undefined, proposalHash?: string) {
@@ -505,7 +576,8 @@ export class TwoPhaseLedger {
         !e.decision_hash || mutex.hash !== e.decision_hash || mutex.record.decision !== e.kind ||
         mutex.record.ref_seq !== e.ref_seq || mutex.record.ref_intent_id !== e.ref_intent_id ||
         (e.kind === "COMMIT" && !e.ref_seq) || Boolean(e.ref_seq) === Boolean(e.ref_intent_id)) {
-      throw new LedgerIntegrityError(`Atomic decision mutex mismatch for ${e.op_id}`);
+      this.reportDecision(decisionKey(e.op_id), e.seq);
+      throw new DecisionMismatch(`Atomic decision mutex mismatch for ${e.op_id}`);
     }
   }
 
@@ -546,26 +618,64 @@ export class TwoPhaseLedger {
   }
 
   async writeAtomicDecision(params: DecisionRequest) {
-    const prefix = await this.preflight(params.op_id, undefined, params.ref_seq);
-    const proposal = params.ref_seq ? atSeq(prefix, params.ref_seq) : undefined;
-    const current = prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0;
-    const epoch = params.epoch ?? proposal?.epoch ?? prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 1;
-    if (epoch < current || (params.ref_seq && (proposal?.kind !== "PROPOSE" || proposal.op_id !== params.op_id ||
-        (params.decision === "COMMIT" && params.ref_seq > height(prefix.history))))) {
-      throw new PreconditionFailedError("Decision proposal mismatch or stale epoch");
-    }
-    return this.storeDecision(params, epoch, proposal);
+    return (await this.prepareDecision(params)).decision;
   }
 
-  private async storeDecision(params: DecisionRequest, epoch: number, proposal?: LogAEntry) {
+  private prepareDecision(params: DecisionRequest) {
+    return this.reported.run(this.reported.getStore() ?? new Set(), async () => {
+      const prefix = await this.preflight(params.op_id, undefined, params.ref_seq);
+      return { prefix, decision: await this.decide(params, prefix) };
+    });
+  }
+
+  private async decide(params: DecisionRequest, prefix: Prefix) {
     checkIds(params);
+    const proposal = params.ref_seq ? atSeq(prefix, params.ref_seq) : undefined;
+    const prior = this.finished(prefix, params.op_id);
+    if (prior) {
+      if (prior.kind !== params.decision || prior.ref_seq !== params.ref_seq ||
+          prior.ref_intent_id !== params.ref_intent_id) throw new PreconditionFailedError("Decision reference mismatch");
+      const stored = await this.storedDecision(params.op_id);
+      if (!stored) throw new OccupiedDecisionError("Decision proof unavailable");
+      this.checkDecision(prior, stored, proposal?.entry_hash);
+      return stored;
+    }
+    const current = prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0;
+    if (params.ref_intent_id && [...(prefix.related ?? []), ...prefix.entries].some(e =>
+        e.op_id === params.op_id && e.kind === "PROPOSE")) {
+      const existing = await this.getDecision(params.op_id);
+      if (existing?.record.ref_intent_id !== params.ref_intent_id) throw new PreconditionFailedError("ABORT proposal mismatch");
+    }
+    const requested = params.epoch ?? proposal?.epoch ?? (current || 1);
+    const epoch = params.decision === "ABORT" ? Math.max(current, requested) : requested;
+    if (params.ref_seq && (proposal?.kind !== "PROPOSE" || proposal.op_id !== params.op_id)) {
+      throw new PreconditionFailedError("Decision proposal mismatch");
+    }
+    if (params.decision === "COMMIT" && params.ref_seq && params.ref_seq > height(prefix.history)) {
+      throw new PreconditionFailedError("COMMIT proposal is unwitnessed. Retry the proposal first");
+    }
+    if (epoch < current) {
+      await this.getDecisionOutcome(params.op_id);
+      throw new SupersededByEpochError(current);
+    }
     if (!Number.isSafeInteger(epoch) || epoch < 0 || (params.decision === "COMMIT" && !params.ref_seq) ||
         Boolean(params.ref_seq) === Boolean(params.ref_intent_id)) {
       throw new PreconditionFailedError("Invalid decision reference or epoch");
     }
     const record = DecisionMutexSchema.parse({ ...params, decided_at: this.now().toISOString() });
     const proposalHash = record.ref_seq ? proposal?.entry_hash : undefined;
-    const serialized = this.decisions.seal({ record, epoch, proposalHash });
+    let serialized: string;
+    try { serialized = this.decisions.seal({ record, epoch, proposalHash }); }
+    catch (error) {
+      if (!(error instanceof DecisionSigningKeyError)) throw error;
+      const prior = await this.getDecisionOutcome(params.op_id);
+      if (prior.status === "superseded") throw new SupersededByEpochError(prior.epoch);
+      if (prior.status === "invalid") throw new OccupiedDecisionError("Decision name occupied without valid proof");
+      if ("decision" in prior && prior.decision.record.decision === "COMMIT" && params.decision === "ABORT") {
+        throw new PreconditionFailedError("Already committed");
+      }
+      throw error;
+    }
     const key = decisionKey(params.op_id);
     await this.waitForPrime();
     await this.checkGrant();
@@ -575,8 +685,12 @@ export class TwoPhaseLedger {
       this.reader.cache.remember(key, await this.logA.putIfAbsent(key, serialized));
     } catch (error) {
       if (!(error instanceof PreconditionFailedError || error instanceof StorageUnavailableError)) throw error;
-      const prior = await this.getDecision(params.op_id);
-      if (!prior || prior.epoch !== epoch || prior.proposalHash !== proposalHash ||
+      const outcome = await this.getDecisionOutcome(params.op_id);
+      if (outcome.status === "superseded") throw new SupersededByEpochError(outcome.epoch);
+      if (outcome.status === "invalid") throw new OccupiedDecisionError("Decision name occupied without valid proof");
+      if (!("decision" in outcome)) throw error;
+      const prior = outcome.decision;
+      if (prior.epoch !== epoch || prior.proposalHash !== proposalHash ||
           prior.record.decision !== record.decision || prior.record.ref_seq !== record.ref_seq ||
           prior.record.ref_intent_id !== record.ref_intent_id) throw error;
       return prior;
@@ -600,7 +714,8 @@ export class TwoPhaseLedger {
     } catch {
       throw new PrimaryHookError("Failed to mark restriction pending");
     }
-    const result = await this.confirm(await this.appendLogA({ ...params, kind: "RESTRICT" }));
+    const result = await this.reported.run(new Set(), async () =>
+      this.confirm(await this.appendLogA({ ...params, kind: "RESTRICT" })));
     if (result.witnessed && hook) {
       try {
         await hook.finalizeRestriction(params.op_type, params.payload, result.entry.seq);
@@ -619,7 +734,15 @@ export class TwoPhaseLedger {
   }) {
     checkIds(params);
     checkIds(params.payload);
-    const initial = await this.preflight(params.op_id);
+    const initial = await this.reported.run(this.reported.getStore() ?? new Set(), async () => {
+      const prefix = await this.preflight(params.op_id);
+      const previous = [...(prefix.related ?? []), ...prefix.entries].find(e => e.kind === "PROPOSE" && e.op_id === params.op_id);
+      if (previous && previous.epoch < (prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0)) {
+        const outcome = await this.getDecisionOutcome(params.op_id);
+        if (outcome.status === "superseded") throw new SupersededByEpochError(outcome.epoch);
+      }
+      return prefix;
+    });
     if (params.op_type === "BASELINE_CHECKPOINT") {
       if (this.checkpoints) throw new RecoveryFailClosedError("Use writeBaselineCheckpoint for signed ledgers");
       parseBaseline(params.payload, (initial.entries.at(-1)?.seq ?? 0) + 1, height(initial.history));
@@ -653,40 +776,23 @@ export class TwoPhaseLedger {
 
   async commitGrant(params: { epoch: number; op_id: string; ref_seq: number }) {
     checkIds(params);
-    const prefix = await this.preflight(params.op_id, undefined, params.ref_seq);
-    const prop = atSeq(prefix, params.ref_seq);
-    const stale = params.epoch < (prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0);
-    if (prop?.kind !== "PROPOSE" || prop.op_id !== params.op_id ||
-        (stale && ![...(prefix.related ?? []), ...prefix.entries].some(e => e.kind === "COMMIT" && e.op_id === params.op_id))) {
-      throw new PreconditionFailedError("COMMIT proposal mismatch or stale epoch");
-    }
-    if (prop.seq > height(prefix.history)) {
-      throw new PreconditionFailedError("COMMIT proposal is unwitnessed. Retry the proposal first");
-    }
-    const { hash } = await this.storeDecision({
-      op_id: params.op_id, decision: "COMMIT", ref_seq: params.ref_seq,
-    }, params.epoch, prop);
-    return this.confirm(await this.appendLogA({ ...params, kind: "COMMIT", decision_hash: hash }, prefix));
+    const { prefix, decision: { hash, epoch } } = await this.prepareDecision({ ...params, decision: "COMMIT" });
+    return this.confirm(await this.appendLogA({ ...params, epoch, kind: "COMMIT", decision_hash: hash }, prefix));
   }
 
-  async abortGrant(params: { epoch: number; op_id: string; ref_seq?: number; ref_intent_id?: string }) {
-    const prefix = await this.preflight(params.op_id, undefined, params.ref_seq);
-    const prop = [...(prefix.related ?? []), ...prefix.entries].find(e => e.kind === "PROPOSE" && e.op_id === params.op_id);
-    if (prop?.seq !== params.ref_seq) {
-      const previous = await this.getDecision(params.op_id);
-      if (!params.ref_intent_id || previous?.record.decision !== "ABORT" ||
-          previous.record.ref_intent_id !== params.ref_intent_id) {
-        throw new PreconditionFailedError("ABORT proposal mismatch");
-      }
+  async tryAbortGrant(params: AbortRequest): Promise<AbortOutcome> {
+    try { return { sealed: true, ...await this.abortGrant(params) }; }
+    catch (error) {
+      if (error instanceof SupersededByEpochError) return { sealed: false, reason: "superseded", epoch: error.epoch };
+      if (error instanceof OccupiedDecisionError) return { sealed: false, reason: "occupied_without_valid_proof" };
+      if (error instanceof DecisionSigningKeyError) return { sealed: false, reason: "no_signing_key" };
+      throw error;
     }
-    if (params.epoch < (prefix.entries.at(-1)?.epoch ?? prefix.boundary?.epoch ?? 0) &&
-        ![...(prefix.related ?? []), ...prefix.entries].some(e => e.kind === "ABORT" && e.op_id === params.op_id)) {
-      throw new PreconditionFailedError("Stale epoch");
-    }
-    const { hash } = await this.storeDecision({
-      op_id: params.op_id, decision: "ABORT", ref_seq: params.ref_seq, ref_intent_id: params.ref_intent_id,
-    }, params.epoch, prop);
-    const { entry, prefix: appended } = await this.appendLogA({ ...params, kind: "ABORT", decision_hash: hash }, prefix);
+  }
+
+  async abortGrant(params: AbortRequest) {
+    const { prefix, decision: { hash, epoch } } = await this.prepareDecision({ ...params, decision: "ABORT" });
+    const { entry, prefix: appended } = await this.appendLogA({ ...params, epoch, kind: "ABORT", decision_hash: hash }, prefix);
     const witnessHead = await this.cover(entry, appended);
     await this.retire(entry);
     this.advanceVerified(appended, entry.seq);
@@ -695,10 +801,19 @@ export class TwoPhaseLedger {
 
   /** Writes a full authenticated and encrypted Baseline Checkpoint anchored via witnessed two-phase COMMIT. */
   async writeBaselineCheckpoint(epoch: number, opId: string): Promise<{ seq: number; snapshot: SerializedBaselineSnapshot }> {
+    return this.reported.run(new Set(), () => this.issueCheckpoint(epoch, opId));
+  }
+
+  private async issueCheckpoint(epoch: number, opId: string) {
     // Checkpoint creation is a full audit, never an extension of a cached hint.
     let audited = await this.readLedger(true);
+    const completed = this.finished(audited, opId);
+    if (audited.superseded.has(opId)) throw new SupersededByEpochError(audited.state.epoch);
+    if (!completed && epoch > (audited.state.logASeq ? audited.state.epoch : 1)) {
+      throw new PreconditionFailedError("Checkpoint epoch ahead of ledger");
+    }
     if (audited.state.witnessedSeq !== audited.state.logASeq || audited.state.orphanedDecisions.size) {
-      await this.reconcilePendingDecisions(epoch);
+      await this.reconcilePendingDecisions(audited.state.epoch);
       audited = await this.readLedger(true);
     }
     if (this.checkpoints) {
@@ -707,7 +822,15 @@ export class TwoPhaseLedger {
       const abandoned = [...audited.proposals.values()].filter(({ entry }) =>
         entry.op_type === "BASELINE_CHECKPOINT" && entry.op_id !== opId && !audited.decisionMap.has(entry.op_id));
       for (const { entry } of abandoned) {
-        await this.abortGrant({ epoch: Math.max(epoch, audited.state.epoch), op_id: entry.op_id, ref_seq: entry.seq });
+        if (audited.superseded.has(entry.op_id)) {
+          await this.checkpoints.retire(entry.op_id);
+          continue;
+        }
+        const result = await this.tryAbortGrant({ epoch: audited.state.epoch, op_id: entry.op_id, ref_seq: entry.seq });
+        if (!result.sealed) {
+          if (result.reason === "no_signing_key") throw new DecisionSigningKeyError("Decision signing key required");
+          await this.checkpoints.retire(entry.op_id);
+        }
       }
       if (abandoned.length) audited = await this.readLedger(true);
     }
@@ -727,7 +850,7 @@ export class TwoPhaseLedger {
       prop = stored;
     } else {
       prop = this.checkpoints
-        ? await this.storeProposal({ ...params, payload: await this.checkpoints.prepare(snapshot, audited.entries, opId, params.epoch) }, audited)
+        ? await this.storeProposal({ ...params, payload: await this.checkpoints.prepare(snapshot, audited.entries, opId, params.epoch, audited.superseded) }, audited)
         : await this.proposeGrant({ ...params, payload: snapshot });
     }
     const committed = await this.commitGrant({
@@ -750,6 +873,10 @@ export class TwoPhaseLedger {
    * candidates via pending markers and open proposals after a verified prefix.
    */
   async reconcilePendingDecisions(currentEpoch: number): Promise<{ drivenCommits: string[]; drivenAborts: string[] }> {
+    return this.reported.run(this.reported.getStore() ?? new Set(), () => this.reconcile(currentEpoch));
+  }
+
+  private async reconcile(currentEpoch: number) {
     if (this.payloadFailure) throw this.payloadFailure;
     const drivenCommits: string[] = [];
     const drivenAborts: string[] = [];
@@ -771,12 +898,14 @@ export class TwoPhaseLedger {
       // A full replay already verified every proposal. Carry that prefix
       // through conditional appends without rediscovering a failed locator.
       let fullPrefix: Prefix | undefined = this.checkpoints && !initial.boundary ? initial : undefined;
-      for (const dec of initial.state.orphanedDecisions.values()) {
+      const ordered = [...initial.state.orphanedDecisions.values()].sort((a, b) =>
+        initial.decisionMap.get(a.op_id)!.epoch - initial.decisionMap.get(b.op_id)!.epoch);
+      for (const dec of ordered) {
         lock.check();
         const stored = await this.getDecision(dec.op_id);
         if (!stored) continue;
         if (stored.epoch < currentEpoch) {
-          this.reader.cache.report({ kind: "decision-proof", sequence: dec.ref_seq ?? 0, size: 0 });
+          this.reportDecision(decisionKey(dec.op_id), dec.ref_seq);
           continue;
         }
         if (stored.hash !== initial.decisionMap.get(dec.op_id)?.hash || canonicalJson(stored.record) !== canonicalJson(dec)) {
@@ -786,7 +915,11 @@ export class TwoPhaseLedger {
           epoch: stored.epoch,
           kind: dec.decision, op_id: dec.op_id, ref_seq: dec.ref_seq,
           ref_intent_id: dec.ref_intent_id, decision_hash: stored.hash,
-        }, fullPrefix);
+        }, fullPrefix).catch(error => {
+          if (!(error instanceof SupersededByEpochError)) throw error;
+          return null;
+        });
+        if (!appended) { fullPrefix = undefined; continue; }
         if (fullPrefix) fullPrefix = appended.prefix.boundary ? undefined : appended.prefix;
       }
       const prefix = initial.state.orphanedDecisions.size
@@ -867,6 +1000,10 @@ export class TwoPhaseLedger {
   }
 
   private async readLedger(audit = false, reconciliation?: "discover" | "full") {
+    return this.reported.run(this.reported.getStore() ?? new Set(), () => this.readPass(audit, reconciliation));
+  }
+
+  private async readPass(audit: boolean, reconciliation?: "discover" | "full") {
     if (this.checkpoints) {
       const observed = await this.fence!.read();
       if (!audit && observed) throw new AuditFencedError(observed);
@@ -984,7 +1121,7 @@ export class TwoPhaseLedger {
     for (const [dk, obj] of decisions) {
       // Yield during large audits so a restriction can use the verified overlap.
       if (++checked % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve));
-      const decision = this.readDecision(dk, obj.body);
+      const decision = this.readDecision(dk, obj);
       if (decision) decisionMap.set(decision.record.op_id, decision);
     }
     const records = window ? [...window.base.open, ...entries] : entries;
@@ -1044,12 +1181,14 @@ export class TwoPhaseLedger {
     }
 
     const orphanedDecisions = new Map<string, DecisionMutex>();
+    const superseded = new Set<string>();
     const currentEpoch = entries.at(-1)?.epoch ?? boundary?.epoch ?? 0;
     for (const [opId, { record, epoch, proposalHash }] of decisionMap.entries()) {
       if (!sequencedDecisions.has(opId)) {
         const prop = proposals.get(opId)?.entry;
         if (epoch < currentEpoch || (record.ref_seq && (prop?.seq !== record.ref_seq || prop.entry_hash !== proposalHash))) {
-          this.reader.cache.report({ kind: "decision-proof", sequence: record.ref_seq ?? 0, size: 0 });
+          if (epoch < currentEpoch) superseded.add(opId);
+          this.reportDecision(decisionKey(opId), record.ref_seq);
           decisionMap.delete(opId);
           continue;
         }
@@ -1183,6 +1322,6 @@ export class TwoPhaseLedger {
       }
     }
 
-    return { state, entries, history, decisionMap, boundary, proposals };
+    return { state, entries, history, decisionMap, boundary, proposals, superseded };
   }
 }

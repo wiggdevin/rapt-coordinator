@@ -193,6 +193,15 @@ it("reports a 503 cache write without failing the witnessed checkpoint", async (
   expect((await open().reconstruct()).witnessedSeq).toBe(2);
 });
 
+it("keeps a valid bundle when an uncached decision has invalid proof", async () => {
+  const { ledger, fake, open, events } = fixture();
+  await ledger.writeBaselineCheckpoint(1, "base");
+  fake.r2.set(decisionKey("unknown"), { body: "{}", etag: '"new"' });
+  events.length = 0;
+  expect((await open().reconstruct()).logASeq).toBe(2);
+  expect(events.map(e => e.kind)).toEqual(["decision-proof"]);
+});
+
 it.each(["corrupt", "missing", "format", "anchor"])("falls back to full reads on %s cache", async kind => {
   const { ledger, fake, cipher, open, events } = fixture();
   await ledger.recordRestriction(withdraw);
@@ -408,7 +417,8 @@ it.each(["proposal", "decision"])("checks missing predecessor %s before witness 
   }
   fake.failWrites = false;
   fake.requests.length = 0;
-  await expect(ledger.recordRestriction(withdraw)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  if (kind === "decision") expect((await ledger.recordRestriction(withdraw)).witnessed).toBe(false);
+  else await expect(ledger.recordRestriction(withdraw)).rejects.toBeInstanceOf(RecoveryFailClosedError);
   expect(fake.requests.some(r => r.witness && r.method === "PUT")).toBe(false);
 });
 

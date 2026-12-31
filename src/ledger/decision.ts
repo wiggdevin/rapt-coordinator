@@ -20,6 +20,8 @@ export type VerifiedDecision = Fields & { hash: string };
 // Reopening a persistent namespace requires explicitly provisioned keys.
 let localKeys: CheckpointKeys | undefined;
 
+export class DecisionSigningKeyError extends RecoveryFailClosedError {}
+
 export class DecisionProof {
   readonly #keys: CheckpointKeys;
 
@@ -34,7 +36,7 @@ export class DecisionProof {
 
   seal(fields: Fields) {
     const { privateKey, publicKey } = this.#keys;
-    if (!privateKey) throw new RecoveryFailClosedError("Decision signing key required");
+    if (!privateKey) throw new DecisionSigningKeyError("Decision signing key required");
     const bytes = this.bytes(fields);
     const signature = sign(null, bytes, privateKey);
     if (!verify(null, bytes, publicKey, signature)) throw new RecoveryFailClosedError("Decision key mismatch");
