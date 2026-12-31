@@ -2,13 +2,13 @@
  * The target comes from the environment. Every message here is built from fixed
  * words and setting names, never from a value or from an exception's own text.
  */
-import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
   createStoresFromEnv, readStorageConfig, requiredStorageVariables, type StorageEnvironment,
 } from "../config/index.js";
+import type { CheckpointKeys } from "../ledger/checkpoint.js";
 import { R2ObjectStore, B2WitnessStore, type S3Options, type StorageRuntime } from "../storage/index.js";
 import { validatePath } from "../storage/s3.js";
-import { AesGcmPayloadCipher, type PayloadCipher } from "../ledger/cipher.js";
 import type { ConditionalObjectStore, WitnessStore } from "../ledger/wal.js";
 import { budgeted, LIMITS, type Limits, type Spent } from "./budget.js";
 import { guardTransport } from "./readonly.js";
@@ -29,7 +29,8 @@ export interface Anchor {
 export interface Target {
   logA: ConditionalObjectStore;
   witnessB: WitnessStore;
-  cipher: PayloadCipher;
+  /** The ledger's ID and public key: what a decision proof and a checkpoint are verified with. */
+  checkpoints: CheckpointKeys;
   refused: () => number;
   exhausted: () => Spent | null;
   /** A wait that counts against the run's deadline. */
@@ -92,27 +93,23 @@ function settingsError(error: unknown, rename: (name: string) => string) {
 }
 
 /**
- * A local store is written with the staging cipher context. The keys are read as
- * the runtime reads them; the other values only satisfy its parser.
+ * A local ledger's ID and public key, read as the runtime reads them. The other
+ * values only satisfy its parser. No signing key is ever passed.
  */
-function localCipher(env: Env): PayloadCipher {
-  const unused = "unused-staging";
+function localCheckpoints(env: Env): CheckpointKeys {
+  const unused = "unused-local";
   const settings: StorageEnvironment & Record<string, string> = {
-    RAPT_ENVIRONMENT: "staging", CLOUDFLARE_ACCOUNT_ID: unused, R2_BUCKET_WAL: unused, WITNESS_B_BUCKET: unused,
+    RAPT_ENVIRONMENT: "local", CLOUDFLARE_ACCOUNT_ID: unused, R2_BUCKET_WAL: unused, WITNESS_B_BUCKET: unused,
     WITNESS_B_ENDPOINT: "https://unused.invalid", WITNESS_B_REGION: unused,
     R2_ACCESS_KEY_ID: unused, R2_SECRET_ACCESS_KEY: unused,
     WITNESS_B_ACCESS_KEY_ID: unused, WITNESS_B_SECRET_ACCESS_KEY: unused,
-    WAL_CHECKPOINT_LEDGER_ID: unused,
-    WAL_CHECKPOINT_PUBLIC_KEY_PEM: generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" })
-      .toString(),
-    WAL_AES_GCM_KEY_HEX: required(env, "RAPT_OPS_LOCAL_WAL_KEY_HEX"),
-    WAL_AES_GCM_KEY_ID: env.RAPT_OPS_LOCAL_WAL_KEY_ID ?? "",
-    WAL_AES_GCM_HISTORICAL_KEYS_JSON: env.RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON ?? "",
+    WAL_AES_GCM_KEY_HEX: randomBytes(32).toString("hex"),
   };
+  for (const name of CHECKPOINT) settings[name] = required(env, `RAPT_OPS_LOCAL_${name}`);
   try {
-    return readStorageConfig(settings).cipher;
+    return readStorageConfig(settings).checkpoints!;
   } catch (error) {
-    throw settingsError(error, (name) => `RAPT_OPS_LOCAL_${name.replace("WAL_AES_GCM_", "WAL_")}`);
+    throw settingsError(error, (name) => `RAPT_OPS_LOCAL_${name}`);
   }
 }
 
@@ -144,9 +141,19 @@ function localPrefix(env: Env): string {
   return prefix;
 }
 
+/** Node's options as Node reads them: it takes quotes out of NODE_OPTIONS, and _ for - in a name. */
+function nodeOptions(env: Env): string {
+  return [env.NODE_OPTIONS, process.env.NODE_OPTIONS, ...process.execArgv].join(" ")
+    .replace(/["\\]/g, "").replaceAll("_", "-");
+}
+
+/** Node writes what these ask for past this tool, or takes further options from a file. */
+const UNSAFE_OPTION = /--(trace-tls|tls-keylog|inspect|experimental-(default-)?config-file)/;
+
 /**
  * Node writes these to stderr itself, past anything this tool prints: request
- * details with NODE_DEBUG, and unchecked certificates with the TLS setting.
+ * details with NODE_DEBUG, handshakes with --trace-tls, and unchecked
+ * certificates with the TLS setting.
  */
 function refuseUnsafeNode(env: Env) {
   for (const name of ["NODE_DEBUG", "NODE_DEBUG_NATIVE"]) {
@@ -157,18 +164,20 @@ function refuseUnsafeNode(env: Env) {
   if (env.NODE_TLS_REJECT_UNAUTHORIZED === "0" || process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0") {
     throw new UsageError("Unset NODE_TLS_REJECT_UNAUTHORIZED: certificates are checked");
   }
+  if (UNSAFE_OPTION.test(nodeOptions(env))) {
+    throw new UsageError(
+      "Unset --trace-tls, --tls-keylog, --inspect and Node config files: Node would write past this tool");
+  }
 }
 
-function localTarget(env: Env, replay: boolean, runtime: StorageRuntime, limits: Limits): Target {
+function localTarget(env: Env, runtime: StorageRuntime, limits: Limits): Target {
   for (const name of LIVE_SETTINGS) {
     // Present is enough, empty or not: nothing of a live target belongs here.
     if (env[name] !== undefined) throw new UsageError(`Unset ${name}: local mode takes no live setting`);
   }
   // Node can send fetch through a proxy, which would take loopback requests off this machine.
-  // Node takes _ for - in an option name.
-  const nodeOptions = [env.NODE_OPTIONS, process.env.NODE_OPTIONS, ...process.execArgv].join(" ").replaceAll("_", "-");
   if (env.NODE_USE_ENV_PROXY?.trim() || process.env.NODE_USE_ENV_PROXY?.trim() ||
-      nodeOptions.includes("--use-env-proxy")) {
+      nodeOptions(env).includes("--use-env-proxy")) {
     throw new UsageError("Unset NODE_USE_ENV_PROXY and --use-env-proxy: local mode sends nothing through a proxy");
   }
   const address = required(env, "RAPT_OPS_LOCAL_ENDPOINT");
@@ -196,14 +205,14 @@ function localTarget(env: Env, replay: boolean, runtime: StorageRuntime, limits:
     accessKeyId: unspaced(env, "RAPT_OPS_LOCAL_WITNESS_ACCESS_KEY_ID"),
     secretAccessKey: unspaced(env, "RAPT_OPS_LOCAL_WITNESS_SECRET_ACCESS_KEY"),
   };
-  const cipher = replay ? localCipher(env) : new AesGcmPayloadCipher(randomBytes(32), "staging");
+  const checkpoints = localCheckpoints(env);
   const guard = guardTransport(runtime, url.protocol === "http:");
   const budget = budgeted(guard.runtime, limits);
   try {
     return {
       logA: new R2ObjectStore(log, budget.runtime),
       witnessB: new B2WitnessStore(witness, budget.runtime),
-      cipher,
+      checkpoints,
       refused: guard.refused,
       exhausted: budget.spent,
       sleep: budget.sleep,
@@ -245,22 +254,20 @@ function liveTarget(env: Env, environment: "staging" | "production", runtime: St
   const guard = guardTransport(runtime);
   const budget = budgeted(guard.runtime, limits);
   try {
-    const { logA, witnessB, cipher } = createStoresFromEnv(mapped, budget.runtime);
+    const { logA, witnessB, checkpoints } = createStoresFromEnv(mapped, budget.runtime);
     const { spent: exhausted, sleep, close } = budget;
-    return { logA, witnessB, cipher, refused: guard.refused, exhausted, sleep, close, anchor };
+    // The runtime's parser requires both checkpoint settings, so they are there once it has returned.
+    return { logA, witnessB, checkpoints: checkpoints!, refused: guard.refused, exhausted, sleep, close, anchor };
   } catch (error) {
     void budget.close();
     throw settingsError(error, (name) => (CREDENTIALS as readonly string[]).includes(name) ? `RAPT_OPS_${name}` : name);
   }
 }
 
-export function readTarget(
-  env: Env, options: { replay: boolean }, runtime: StorageRuntime = {}, limits: Limits = LIMITS,
-): Target {
+export function readTarget(env: Env, runtime: StorageRuntime = {}, limits: Limits = LIMITS): Target {
   const environment = environmentName(env);
   if (!environment) throw new UsageError("RAPT_ENVIRONMENT must be staging, production or local");
   refuseUnsafeNode(env);
-  if (environment === "local") return localTarget(env, options.replay, runtime, limits);
-  if (options.replay) throw new UsageError("--replay runs only against a local store: live replay is off");
+  if (environment === "local") return localTarget(env, runtime, limits);
   return liveTarget(env, environment, runtime, limits);
 }

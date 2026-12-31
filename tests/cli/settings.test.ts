@@ -23,6 +23,8 @@ function workflow(change: Env = {}): Env {
   };
 }
 
+const PUBLIC_KEY = testEnv().WAL_CHECKPOINT_PUBLIC_KEY_PEM;
+
 /** A developer's machine against a local S3-compatible store. */
 function local(change: Env = {}): Env {
   return {
@@ -31,17 +33,19 @@ function local(change: Env = {}): Env {
     RAPT_OPS_LOCAL_LOG_ACCESS_KEY_ID: "local-log-id", RAPT_OPS_LOCAL_LOG_SECRET_ACCESS_KEY: "local-log-secret",
     RAPT_OPS_LOCAL_WITNESS_ACCESS_KEY_ID: "local-witness-id",
     RAPT_OPS_LOCAL_WITNESS_SECRET_ACCESS_KEY: "local-witness-secret",
+    RAPT_OPS_LOCAL_WAL_CHECKPOINT_LEDGER_ID: "local-ledger",
+    RAPT_OPS_LOCAL_WAL_CHECKPOINT_PUBLIC_KEY_PEM: PUBLIC_KEY,
     ...change,
   };
 }
 
 /** Builds the target, or gives the message it was refused with. Either way says what was sent. */
-function attempt(env: Env, replay = false) {
+function attempt(env: Env) {
   const sent: Request[] = [];
   const fake = new FakeS3();
   const reach = { ...runtime, fetch: async (request: Request) => (sent.push(request), fake.fetch(request)) };
   try {
-    return { target: readTarget(env, { replay }, reach), sent, refusal: null };
+    return { target: readTarget(env, reach), sent, refusal: null };
   } catch (error) {
     expect(error).toBeInstanceOf(UsageError);
     return { target: null, sent, refusal: (error as Error).message };
@@ -49,8 +53,8 @@ function attempt(env: Env, replay = false) {
 }
 
 /** Refused with exactly this, before any request. The message is fixed words and names, never a value. */
-function refused(env: Env, message: string, replay = false) {
-  const { refusal, sent } = attempt(env, replay);
+function refused(env: Env, message: string) {
+  const { refusal, sent } = attempt(env);
   expect(refusal).toBe(message);
   expect(sent).toEqual([]);
 }
@@ -59,9 +63,13 @@ describe("the live target", () => {
   it("is built from the named settings and reads with the CLI's own keys", async () => {
     const { target, sent } = attempt(workflow());
     expect(target!.anchor).toEqual({ seq: 1, hash: "a".repeat(64) });
+    expect(target!.checkpoints.ledgerId).toBe("test");
+    expect(target!.checkpoints.publicKey.asymmetricKeyType).toBe("ed25519");
+    expect(target!.checkpoints.privateKey).toBeUndefined();
     await target!.logA.get("log/seq-000000000001.json");
     await target!.witnessB.getHistory?.();
     expect(sent.length).toBeGreaterThan(1);
+    expect(new Set(sent.map((request) => new URL(request.url).protocol))).toEqual(new Set(["https:"]));
     const keys = sent.map((request) => /Credential=([^/]+)\//.exec(request.headers.get("authorization")!)![1]);
     expect(new Set(keys)).toEqual(new Set(["log-key-id", "witness-key-id"]));
     expect(new Set(sent.map(({ method }) => method))).toEqual(new Set(["GET"]));
@@ -80,8 +88,7 @@ describe("the live target", () => {
 
   it("is held to the run's limits", async () => {
     const fake = new FakeS3();
-    const target = readTarget(workflow(), { replay: false }, { ...runtime, fetch: fake.fetch },
-      { ...LIMITS, requests: 0 });
+    const target = readTarget(workflow(), { ...runtime, fetch: fake.fetch }, { ...LIMITS, requests: 0 });
     await expect(target.logA.get("log/seq-000000000001.json")).rejects.toThrow("Read budget reached");
     expect(target.exhausted()).toBe("requests");
     expect(fake.requests).toEqual([]);
@@ -112,6 +119,7 @@ describe("the live target", () => {
   const WORKFLOW_ONLY = "staging and production run only inside the workflow_dispatch workflow";
   const PREFIX =
     "Set RAPT_STORE_PREFIX to the runtime's prefix, or leave it empty and set RAPT_OPS_PREFIX_IS_ROOT to true";
+  const UNSAFE = "Unset --trace-tls, --tls-keylog, --inspect and Node config files: Node would write past this tool";
 
   it.each<[string, Env, string]>([
     ["from a shell", { GITHUB_ACTIONS: undefined }, WORKFLOW_ONLY],
@@ -139,27 +147,65 @@ describe("the live target", () => {
       "Unset NODE_DEBUG_NATIVE: debug output is not redacted"],
     ["with certificates unchecked", { NODE_TLS_REJECT_UNAUTHORIZED: "0" },
       "Unset NODE_TLS_REJECT_UNAUTHORIZED: certificates are checked"],
+    ["with Node's handshake trace", { NODE_OPTIONS: "--trace-tls" }, UNSAFE],
+    ["with TLS keys written out", { NODE_OPTIONS: "--tls-keylog=keys.txt" }, UNSAFE],
+    ["with a debugger", { NODE_OPTIONS: "--inspect-brk" }, UNSAFE],
+    ["with a Node config file", { NODE_OPTIONS: "--experimental-config-file=node.json" }, UNSAFE],
+    ["with an option spelled with quotes and _", { NODE_OPTIONS: '--trace_t"l"s' }, UNSAFE],
   ])("is refused %s", (_name, change, message) => {
     refused(workflow(change), message);
   });
 
-  it("has no replay", () => {
-    refused(workflow(), "--replay runs only against a local store: live replay is off", true);
+  it.each([
+    ["NODE_DEBUG", "http", "Unset NODE_DEBUG: debug output is not redacted"],
+    ["NODE_DEBUG_NATIVE", "inspector", "Unset NODE_DEBUG_NATIVE: debug output is not redacted"],
+    ["NODE_TLS_REJECT_UNAUTHORIZED", "0", "Unset NODE_TLS_REJECT_UNAUTHORIZED: certificates are checked"],
+    ["NODE_OPTIONS", "--trace-tls", UNSAFE],
+  ])("also sees %s set for this process", (name, value, message) => {
+    vi.stubEnv(name, value);
+    try {
+      refused(workflow(), message);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("also sees an option given to this process", () => {
+    process.execArgv.push("--experimental-default-config-file");
+    try {
+      refused(workflow(), UNSAFE);
+    } finally {
+      process.execArgv.pop();
+    }
   });
 });
 
 describe("the local target", () => {
   it("reaches a local server over plain HTTP, with its own names", async () => {
     const sent: string[] = [];
-    const target = readTarget(local(), { replay: false }, {
+    const target = readTarget(local(), {
       ...runtime, fetch: async (request) => {
         sent.push(`${request.method} ${new URL(request.url).origin}`);
         return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
       },
     });
     expect(target.anchor).toBeUndefined();
+    expect(target.checkpoints.ledgerId).toBe("local-ledger");
     expect(await target.logA.get("log/seq-000000000001.json")).toBeNull();
     expect(sent).toEqual(["GET http://127.0.0.1:59321"]);
+    await target.close();
+  });
+
+  it("applies the local prefix to what it asks for", async () => {
+    const paths: string[] = [];
+    const target = readTarget(local({ RAPT_OPS_LOCAL_PREFIX: "a/" }), {
+      ...runtime, fetch: async (request) => {
+        paths.push(new URL(request.url).pathname);
+        return new Response("<Error><Code>NoSuchKey</Code></Error>", { status: 404 });
+      },
+    });
+    await target.logA.get("k");
+    expect(paths).toEqual(["/log-local/a/k"]);
     await target.close();
   });
 
@@ -193,17 +239,19 @@ describe("the local target", () => {
 
   it.each<[Env]>([
     [{ NODE_USE_ENV_PROXY: "1" }], [{ NODE_OPTIONS: "--max-old-space-size=64 --use-env-proxy" }],
-    [{ NODE_OPTIONS: "--use_env_proxy" }],
+    [{ NODE_OPTIONS: "--use_env_proxy" }], [{ NODE_OPTIONS: '--use-env-pro"x"y' }],
   ])("refuses to run where Node would use a proxy: %o", (setting) => {
     refused(local(setting), PROXY);
   });
 
   it("also sees a proxy set for this process", () => {
-    vi.stubEnv("NODE_USE_ENV_PROXY", "1");
-    try {
-      refused(local(), PROXY);
-    } finally {
-      vi.unstubAllEnvs();
+    for (const [name, value] of [["NODE_USE_ENV_PROXY", "1"], ["NODE_OPTIONS", "--use-env-proxy"]] as const) {
+      vi.stubEnv(name, value);
+      try {
+        refused(local(), PROXY);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     }
     process.execArgv.push("--use-env-proxy");
     try {
@@ -217,6 +265,9 @@ describe("the local target", () => {
   it.each<[Env, string]>([
     [{ RAPT_OPS_LOCAL_LOG_BUCKET: "log-production" }, "RAPT_OPS_LOCAL_LOG_BUCKET names a live environment"],
     [{ RAPT_OPS_LOCAL_WITNESS_BUCKET: "staging.history" }, "RAPT_OPS_LOCAL_WITNESS_BUCKET names a live environment"],
+    [{ RAPT_OPS_LOCAL_LOG_BUCKET: "log-prd" }, "RAPT_OPS_LOCAL_LOG_BUCKET names a live environment"],
+    [{ RAPT_OPS_LOCAL_LOG_BUCKET: "log-live" }, "RAPT_OPS_LOCAL_LOG_BUCKET names a live environment"],
+    [{ RAPT_OPS_LOCAL_LOG_BUCKET: "log-stg" }, "RAPT_OPS_LOCAL_LOG_BUCKET names a live environment"],
     [{ RAPT_OPS_LOCAL_LOG_BUCKET: "a/../CUSTOMER" }, "Invalid RAPT_OPS_LOCAL_LOG_BUCKET"],
     [{ RAPT_OPS_LOCAL_PREFIX: "/CUSTOMER" }, "Invalid RAPT_OPS_LOCAL_PREFIX"],
     [{ RAPT_OPS_LOCAL_PREFIX: "a//b" }, "Invalid RAPT_OPS_LOCAL_PREFIX"],
@@ -224,17 +275,11 @@ describe("the local target", () => {
     [{ RAPT_OPS_LOCAL_REGION: "CUSTOMER 1" }, "Invalid RAPT_OPS_LOCAL_REGION"],
     [{ RAPT_OPS_LOCAL_LOG_SECRET_ACCESS_KEY: "CUSTOMER 1" }, "Invalid RAPT_OPS_LOCAL_LOG_SECRET_ACCESS_KEY"],
     [{ RAPT_OPS_LOCAL_WITNESS_ACCESS_KEY_ID: undefined }, "Missing RAPT_OPS_LOCAL_WITNESS_ACCESS_KEY_ID"],
+    [{ RAPT_OPS_LOCAL_WAL_CHECKPOINT_LEDGER_ID: undefined }, "Missing RAPT_OPS_LOCAL_WAL_CHECKPOINT_LEDGER_ID"],
+    [{ RAPT_OPS_LOCAL_WAL_CHECKPOINT_PUBLIC_KEY_PEM: "" }, "Missing RAPT_OPS_LOCAL_WAL_CHECKPOINT_PUBLIC_KEY_PEM"],
+    [{ RAPT_OPS_LOCAL_WAL_CHECKPOINT_PUBLIC_KEY_PEM: "CUSTOMER" },
+      "Invalid RAPT_OPS_LOCAL_WAL_CHECKPOINT_PUBLIC_KEY_PEM"],
   ])("is refused with %o", (change, message) => {
     refused(local(change), message);
-  });
-
-  it("needs the payload key only for a replay, and names its own settings", async () => {
-    expect(attempt(local()).refusal).toBeNull();
-    refused(local(), "Missing RAPT_OPS_LOCAL_WAL_KEY_HEX", true);
-    refused(local({ RAPT_OPS_LOCAL_WAL_KEY_HEX: "CUSTOMER" }), "Invalid RAPT_OPS_LOCAL_WAL_KEY_HEX", true);
-    refused(local({ RAPT_OPS_LOCAL_WAL_KEY_HEX: "0".repeat(64), RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON: "CUSTOMER" }),
-      "Invalid RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON", true);
-    const { target } = attempt(local({ RAPT_OPS_LOCAL_WAL_KEY_HEX: "0".repeat(64) }), true);
-    expect(await target!.close()).toBe(true);
   });
 });
