@@ -6,8 +6,11 @@ import { Payload } from "./validation.js";
  * Consumed by rapt-coordinator, rapt-private, site/ (raptcards.com), and chaos tests.
  */
 
-/** 1.0.0 (2026-12-30) — stable core contracts and a separate provisional provider subpath. */
-export const CONTRACT_VERSION = "1.0.0";
+/**
+ * 1.1.0 — provisional Prodigi quote items, nested warnings, shipment data, dates and pagination.
+ * 1.0.0 — stable core contracts and a separate provisional provider subpath.
+ */
+export const CONTRACT_VERSION = "1.1.0";
 const HttpsUrl = z.string().max(8192).url().regex(/^https:\/\/[^\s\p{Cc}]+$/iu);
 const Timestamp = z.string().max(40).datetime();
 const ExternalTimestamp = z.string().max(40).datetime({ offset: true });

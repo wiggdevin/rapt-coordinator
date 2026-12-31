@@ -1,8 +1,52 @@
-# January contract 1.0.0
+# January contract 1.1.0
+
+## Changes in 1.1.0
+
+The provisional Prodigi schemas now retain optional quote `items[].unitCost`,
+order `shipments`, `created`, nullable `lastUpdated`, order-level `issues`
+and list `hasMore`. These additions follow the print adapter and its tests.
+The sandbox quote includes a unit price. The lifecycle capture records the
+date keys and an empty shipment list. Populated shipments, date values,
+order warnings, pagination and quote-only warnings still need live checks.
+The core records are unchanged.
+
+The 1.1.0 Prodigi schemas preserve 1.0.0 schema access with one exception.
+The top-level `issues` field on the `CreatedWithIssues` quote branch converts
+a missing or null list to `[]`. This makes `options[1].shape.issues` a
+transform, so array schema methods such as `.min(1)` and the `.element`
+property are unavailable there. Preserving them would require changing Zod
+internals. Parsed callers still receive an array.
+
+The parser keeps each well-formed new field and treats malformed or
+oversized additions as absent or `undefined`, preserving replies accepted by 1.0.0.
+An absent `hasMore` does not prove the last page, and an absent `issues` list
+does not prove there were no warnings.
+Shipments and quote items are limited to 256 entries per list. An unreadable
+entry keeps its position as an empty object. Timestamps, shipment IDs,
+carrier names and tracking numbers allow up to 512 characters each.
+Tracking URLs allow up to 8,192 characters.
+
+A `CreatedWithIssues` quote response needs a warning at the top level or on
+at least one quote. A missing or null top-level list becomes an empty array
+so existing callers can still iterate it. Warnings remain on their own quotes.
+Callers must check `quotes[].issues` as well as the top-level `issues`.
+Do not sum item prices unless every item has one. Use `costSummary.items`.
+Check the selected option before ordering. A unit price in a different
+currency from the summary is omitted. The summaries must still agree on
+currency. The adapter additionally requires USD and checks the totals.
+
+The parser keeps `Cancelled`, `Processing` and `Shipped` shipment statuses.
+An unknown status leaves the rest of that shipment intact. A shipment with
+`status: "Shipped"` and an unreadable `cancelled` value stays a shipped shipment.
+Carrier and tracking data can be absent or null. Treat tracking URLs as
+untrusted input. The adapter filters cancelled shipments, checks URLs and
+validates the effective event
+time from `lastUpdated` or `created`. A page with `hasMore` set to true cannot prove
+a unique order match.
 
 ## Stability boundary
 
-Import `CONTRACT_VERSION` from `@rapt/coordinator/contract`. The 1.0.0
+Import `CONTRACT_VERSION` from `@rapt/coordinator/contract`. The stability
 promise covers that subpath's **runtime schemas and exported TypeScript types**
 for the following core records, including the fields and enums they use.
 
@@ -98,11 +142,11 @@ Keep generic forbidden responses distinct.
 Prodigi v4.0 wire responses are separate from the normalized print jobs and
 events. **Prodigi callbacks carry no signature.** Authenticate the callback
 token and reconcile the order with the provider before trusting a transition.
-The existing adapter's HMAC assumption is outside this contract.
+The adapter authenticates a callback URL token and fetches the current order.
 
 The [Prodigi v4 reference](https://www.prodigi.com/print-api/docs/v4/)
 uses lower camel case in its outcome tables and PascalCase in its examples.
-The provisional schemas accept both spellings and preserve the supplied case.
+The provisional schemas accept both observed or documented spellings and preserve the supplied case.
 The [order lifecycle capture](../probes/prodigi-sandbox-order-lifecycle.json)
 and [quote and error capture](../probes/vercel-prodigi-stripe-readonly.json)
 show which forms the sandbox actually returned.
@@ -110,7 +154,7 @@ show which forms the sandbox actually returned.
 | Operation | Reference and sandbox evidence | Consumer rule |
 | --- | --- | --- |
 | Create or retrieve | The create table lists `onHold`. The pause section says a held order returns only its ID. The adapter in PR #6 also handles `OnHold`. The sandbox returned `Created`, `AlreadyExists` and `Ok`. | Permit missing status only on held orders. Keep the ID on hold, replay or warning. A paused order can return 404 until it enters fulfillment. |
-| Quote | The reference's `Created` example includes only items and shipping in the summary. Its `Ok` example and the sandbox's `CreatedWithIssues` include branding, tax and total. | Accept absent branding, total tax and total cost. Validate a single currency across all supplied costs. Missing totals do not establish zero tax. |
+| Quote | The reference's `Created` example includes only items and shipping in the summary. Its `Ok` example and the sandbox's `CreatedWithIssues` include branding, tax and total. | Accept absent branding, total tax and total cost. Validate a single currency across all supplied summary costs. Missing totals do not establish zero tax. |
 | Cancel | The table uses `cancelled`, `failedToCancel` and `actionNotAvailable`. The reference example and sandbox show `Cancelled` in outcome and stage. | Require both cancellation fields to agree before treating cancellation as complete. Check current order state when ambiguous. |
 | Errors | The general table distinguishes `entityNotFound` and `endpointDoesNotExist` on 404. The sandbox returned `EntityNotFound`. The adapter in PR #6 also distinguishes `EndpointDoesNotExist`. | Only the entity outcome indicates a missing order. Treat an unknown endpoint as an integration error. |
 
@@ -159,9 +203,88 @@ and these [event types](https://docs.stripe.com/api/events/types?api-version=202
 ## Release consumption
 
 A matching version tag on a commit reachable from main builds the ESM JavaScript
-and declarations. The release includes `rapt-coordinator-1.0.0.tgz` and
+and declarations. The release includes `rapt-coordinator-1.1.0.tgz` and
 `SHA256SUMS`. Pin the exact asset URL from the versioned GitHub Release.
 Check the downloaded bytes with `sha256sum --check SHA256SUMS`. Commit the
 exact URL and npm-generated lockfile integrity in the consumer. Run
 `npm ci --ignore-scripts` with that lockfile. Never replace an asset for an
 existing version. A URL alone does not enforce immutability.
+
+## Package exports
+
+The root includes every export from `./contract`. Its section lists the additional names.
+Classes appear once under runtime exports.
+
+### `./contract`
+
+Runtime
+
+- `ApprovalEnvelopeSchema`, `BundleEnvelopeSchema`, `CONTRACT_VERSION`
+- `DecisionMutexSchema`, `DecisionValueSchema`, `DeletionReceiptSchema`
+- `ExternalCopyStatusSchema`, `ExternalShellLeaseSchema`, `GrantingOpTypeSchema`
+- `LogAEntrySchema`, `LogEntryKindSchema`, `NonEmptyString`
+- `PlayEntitlementResponseSchema`, `PrintAddressSchema`, `PrintEventSchema`
+- `PrintFulfillmentModeSchema`, `PrintJobSchema`, `RestrictingOpTypeSchema`
+- `Sha256Hex`, `ShellMutationIntentSchema`, `VercelAliasRequestSchema`
+- `WitnessHeadSchema`, `WitnessRecordSchema`
+
+Type-only
+
+- `ApprovalEnvelope`, `BundleEnvelope`, `DecisionMutex`
+- `DecisionValue`, `DeletionReceipt`, `ExternalCopyStatus`
+- `ExternalShellLease`, `GrantingOpType`, `LogAEntry`
+- `LogEntryKind`, `PlayEntitlementResponse`, `PrintAddress`
+- `PrintEvent`, `PrintFulfillmentMode`, `PrintJob`
+- `RestrictingOpType`, `ShellMutationIntent`, `VercelAliasRequest`
+- `WitnessHead`, `WitnessRecord`
+
+### `./contract/provisional`
+
+Runtime
+
+- `EditionPointerSchema`, `EditionStatusSchema`, `ProdigiActionsSchema`
+- `ProdigiCancelResponseSchema`, `ProdigiErrorSchema`, `ProdigiMoneySchema`
+- `ProdigiOrderResponseSchema`, `ProdigiOrdersListSchema`, `ProdigiQuoteResponseSchema`
+- `STRIPE_API_VERSION`, `SignedEdgeManifestSchema`, `StripeChargeSchema`
+- `StripeCheckoutSessionSchema`, `StripeDisputeSchema`, `StripeEventSchema`
+- `StripeRefundSchema`, `VercelInvalidTokenSchema`, `VercelProjectSchema`
+- `VercelSettlementRequestSchema`, `prodigiMinorUnits`
+
+Type-only
+
+- `EditionPointer`, `EditionStatus`, `ProdigiActions`
+- `ProdigiCancelResponse`, `ProdigiError`, `ProdigiMoney`
+- `ProdigiOrderResponse`, `ProdigiOrdersList`, `ProdigiQuoteResponse`
+- `SignedEdgeManifest`, `StripeCharge`, `StripeCheckoutSession`
+- `StripeDispute`, `StripeEvent`, `StripeRefund`
+- `VercelInvalidToken`, `VercelProject`, `VercelSettlementRequest`
+
+### `.`
+
+Runtime
+
+- `AesGcmPayloadCipher`, `ConditionalRequestConflictError`, `HttpVercelApiClient`
+- `InMemoryObjectStore`, `InMemoryWitnessStore`, `IncompatibleShellError`
+- `LedgerIntegrityError`, `MAX_OBJECT_BYTES`
+- `PRODIGI_SKU_US_BLANK_ENVELOPE`, `PayloadDecryptionError`
+- `PreconditionFailedError`, `PrimaryHookError`, `ProdigiFulfillmentAdapter`
+- `PublicationRejectedError`, `ReconcileBusyError`, `RecoveryFailClosedError`
+- `RevokedTokenError`, `SHELL_LEASE_KEY`, `SerializedShellCoordinator`
+- `SettlementFreezeError`, `StorageAuthError`, `StorageResponseError`
+- `StorageSizeError`, `StorageUnavailableError`, `TwoPhaseLedger`
+- `UnsupportedConditionalError`, `VERCEL_STALE_JOB_MS`, `WitnessForkError`
+- `WitnessReadError`, `WitnessRegressionError`
+- `canonicalJson`, `checkSize`, `compareSemver`
+- `decisionKey`, `defaultProdigiSku`, `prepareProdigi`
+- `prodigiStatus`, `sha256Hex`, `usdCents`
+
+Type-only
+
+- `CacheEvent`, `CheckpointKeys`, `ConditionalObjectStore`, `PayloadCipher`
+- `PayloadContext`, `PrimaryDurableHook`, `PrimaryPublicationAdapter`
+- `PrintCancelResult`, `PrintFulfillmentAdapter`, `PrintOrderResult`
+- `PrintQuote`, `PrintVendorDeletionResult`, `ProdigiAdapterConfig`
+- `ProdigiDeletionDispatch`, `ReconstructedEdition`, `ReconstructedLedgerState`
+- `SerializedBaselineSnapshot`, `SettlementResult`, `Shipment`
+- `StoredObject`, `VercelApiClient`, `VercelProjectSettlementInfo`
+- `WitnessStore`

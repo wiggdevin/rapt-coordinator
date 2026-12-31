@@ -6,9 +6,37 @@ const Issue = z.object({ errorCode: Text });
 const Issues = z.array(Issue).max(256);
 // Outcome tables use lower camel case, while examples and sandbox replies use PascalCase.
 const Ok = z.enum(["Ok", "ok"]);
+
+// 1.0 ignored these fields. Keep the parser's typed input/output symmetric
+// while recovering locally from unrecognized additions in vendor replies.
+function optionalField<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>): z.ZodType<T | undefined> {
+  return schema.optional().catch(undefined) as z.ZodType<T | undefined>;
+}
+
+function omitUndefined<T extends object>(value: T) {
+  for (const key in value) if (value[key] === undefined) delete value[key];
+  return value;
+}
+
+const ShortString = z.string().max(512);
+const Shipment = z.object({
+  id: optionalField(ShortString),
+  status: optionalField(z.enum(["Cancelled", "Processing", "Shipped"])),
+  cancelled: optionalField(z.boolean()),
+  carrier: optionalField(z.object({ name: optionalField(ShortString.nullable()) }).transform(omitUndefined).nullable()),
+  tracking: optionalField(z.object({
+    number: optionalField(ShortString.nullable()),
+    url: optionalField(z.string().max(8192).nullable()),
+  }).transform(omitUndefined).nullable()),
+}).transform(omitUndefined);
+
 const Order = z.object({
   id: Text,
   merchantReference: Text.nullish(),
+  created: optionalField(ShortString),
+  lastUpdated: optionalField(ShortString.nullable()),
+  issues: optionalField(Issues.nullable()),
+  shipments: optionalField(z.array(Shipment.catch(() => ({}))).max(256)),
   status: z.object({
     stage: Text,
     issues: Issues.nullish(),
@@ -16,7 +44,7 @@ const Order = z.object({
   }),
 });
 
-/** unverified-live (provisional) — preserve the order even when creation has warnings. */
+/** @provisional unverified-live — preserve the order even when creation has warnings. */
 export const ProdigiOrderResponseSchema = z.discriminatedUnion("outcome", [
   z.object({
     outcome: z.enum(["Created", "created", "CreatedWithIssues", "createdWithIssues",
@@ -31,7 +59,7 @@ export const ProdigiOrderResponseSchema = z.discriminatedUnion("outcome", [
 ]);
 export type ProdigiOrderResponse = z.infer<typeof ProdigiOrderResponseSchema>;
 
-/** unverified-live (provisional) — only Cancelled confirms cancellation. */
+/** @provisional unverified-live — only Cancelled confirms cancellation. */
 export const ProdigiCancelResponseSchema = z.discriminatedUnion("outcome", [
   z.object({
     outcome: z.enum(["Cancelled", "cancelled"]),
@@ -44,15 +72,16 @@ export const ProdigiCancelResponseSchema = z.discriminatedUnion("outcome", [
 ]);
 export type ProdigiCancelResponse = z.infer<typeof ProdigiCancelResponseSchema>;
 
-/** unverified-live (provisional) */
+/** @provisional unverified-live */
 export const ProdigiOrdersListSchema = z.object({
   outcome: Ok,
   orders: z.array(Order).max(1000),
+  hasMore: optionalField(z.boolean()),
 });
 export type ProdigiOrdersList = z.infer<typeof ProdigiOrdersListSchema>;
 
 const Action = z.object({ isAvailable: z.enum(["Yes", "No"]) });
-/** unverified-live (provisional) */
+/** @provisional unverified-live */
 export const ProdigiActionsSchema = z.object({
   outcome: Ok,
   cancel: Action,
@@ -63,7 +92,7 @@ export const ProdigiActionsSchema = z.object({
 export type ProdigiActions = z.infer<typeof ProdigiActionsSchema>;
 
 const Decimal = z.string().max(32).regex(/^\d+(?:\.\d{1,4})?$/);
-/** unverified-live (provisional) */
+/** @provisional unverified-live */
 export const ProdigiMoneySchema = z.object({
   amount: Decimal,
   currency: z.string().regex(/^[A-Z]{3}$/),
@@ -85,21 +114,42 @@ const Summary = z.object({
   totalCost: ProdigiMoneySchema.optional(),
   totalTax: ProdigiMoneySchema.optional(),
 });
+const QuoteItem = z.object({ unitCost: optionalField(ProdigiMoneySchema) });
 const Quotes = z.array(z.object({
   shipmentMethod: Text.optional(),
   costSummary: Summary,
+  items: optionalField(z.array(QuoteItem.catch(() => ({}))).max(256)),
   issues: Issues.nullish(),
 })).max(256);
 
-/** unverified-live (provisional) — a warning can leave no usable quote. */
+/** @provisional unverified-live — a warning can leave no usable quote. */
 export const ProdigiQuoteResponseSchema = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.enum(["Created", "created", ...Ok.options]), issues: Issues.nullish(), quotes: Quotes.min(1) }),
-  z.object({ outcome: z.enum(["CreatedWithIssues", "createdWithIssues"]), issues: Issues.min(1), quotes: Quotes }),
-]).refine(({ quotes }) => {
+  z.object({
+    outcome: z.enum(["CreatedWithIssues", "createdWithIssues"]),
+    // Keep the 1.0 output type for consumers that iterate the top-level array.
+    issues: Issues.nullish().transform(value => value ?? []) as z.ZodType<z.infer<typeof Issues>>,
+    quotes: Quotes,
+  }),
+]).transform((response, ctx) => {
+  const { outcome, issues, quotes } = response;
+  if ((outcome === "CreatedWithIssues" || outcome === "createdWithIssues") &&
+      !issues?.length && !quotes.some(quote => quote.issues?.length)) {
+    ctx.addIssue({ code: "custom", message: "CreatedWithIssues requires at least one warning" });
+  }
   const currency = quotes[0]?.costSummary.items.currency;
-  return quotes.every(({ costSummary }) =>
-    Object.values(costSummary).every(money => !money || money.currency === currency));
-}, "Mixed quote currencies");
+  if (quotes.some(({ costSummary }) =>
+    Object.values(costSummary).some(money => money && money.currency !== currency))) {
+    ctx.addIssue({ code: "custom", message: "Mixed quote currencies" });
+  }
+  for (const quote of quotes) {
+    for (const item of quote.items ?? []) {
+      if (item.unitCost?.currency !== quote.costSummary.items.currency) delete item.unitCost;
+    }
+    omitUndefined(quote);
+  }
+  return response;
+});
 export type ProdigiQuoteResponse = z.infer<typeof ProdigiQuoteResponseSchema>;
 
 function jsonError<S extends number, O extends [string, ...string[]]>(status: S, outcomes: O) {
@@ -110,7 +160,7 @@ function jsonError<S extends number, O extends [string, ...string[]]>(status: S,
   });
 }
 
-/** unverified-live (provisional) — never retain raw diagnostic bodies. */
+/** @provisional unverified-live — never retain raw diagnostic bodies. */
 export const ProdigiErrorSchema = z.union([
   jsonError(400, ["ValidationFailed", "validationFailed"]),
   jsonError(404, ["EntityNotFound", "entityNotFound", "EndpointDoesNotExist", "endpointDoesNotExist"]),
