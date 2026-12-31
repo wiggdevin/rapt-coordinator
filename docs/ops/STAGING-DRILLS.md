@@ -45,6 +45,12 @@ all four values before preflight. An unconditional step immediately after live
 storage deletes the private key file, even if the tests fail. The artifact
 scan removes the remaining files and screens for those values, private PEM
 markers and the Ed25519 private key format header.
+
+The private checkout and build finish before the checkpoint key file is created.
+The pinned drill scripts still run as the same user and use the same R2 key
+pair as the runner. Filtering the child environment does not isolate files or
+enforce separate bucket permissions.
+
 Live tests use fresh prefixes and need no stored signing key or persistent
 ledger identity. The simulated tests receive no credentials.
 In chaos and load, `RAPT_LIVE_STAGING=1` makes known defects run as tests of
@@ -57,9 +63,16 @@ the required behavior. These two suites still use simulated providers.
   witness endpoint. No suite uses the database or callback URLs. **Live storage
   uses the witness endpoint**. Verify its host, region and bucket separately
   before dispatch. The job provides disposable Postgres 16 on loopback.
-- No current suite receives a Vercel credential. A future Vercel step must
-  supply `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_PRODUCTION_PROJECT_ID`
-  as secrets to the guard. Both IDs must start with `prj_` and differ exactly.
+- The provider step alone receives `VERCEL_TOKEN`, `VERCEL_PROJECT_ID`,
+  `VERCEL_TEAM_ID` and `VERCEL_PRODUCTION_PROJECT_ID` from staging secrets.
+  The step guards the IDs and scans its own proofs before upload. Use a token
+  limited to the disposable project. The production ID must be different.
+  Select the newest ready production deployment per `meta.shellVersion`
+  label a and b. Read `/version.json` only on the project's single verified
+  public domain. The drill checks invalid-token refusal before the coordinator
+  publishes b, verifies the live address, freezes on repeated conflicts and
+  publishes a again. After an interrupted job check that a is serving. A
+  subsequent run also restores a before proceeding if b is still live.
 - `RAPT_LIVE_STAGING=1` enables live storage. Confine writes and cleanup to
   `RAPT_STORE_PREFIX` (`drills/<run-id>-<attempt>/`). Until integration adds
   run-prefix cleanup, check for leftovers after interrupted runs, including
@@ -112,7 +125,13 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-**Not built yet.** The workflow has no provider step and passes neither `PROVIDERS_OUTCOME` nor `PROVIDER_DIGEST`, so `all` always fails today. The rest of this section is the contract for that step.
+The `all` job runs provider drills **01, 02, 03, 05, 06 and 07** on R2 and B2.
+Drill 01 also uses Vercel. Drills 03 and 05 use disposable Postgres.
+The gate reports four missing proofs even if all six pass. The runner
+uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
+It deletes objects and B2 versions and verifies both inventories before
+writing proof. Cleanup does not run after cancellation or timeout. Check
+that attempt’s prefix for leftovers.
 
 Keep the provider step in the same job as the gate.
 [provider-manifest.json](provider-manifest.json) lists the required providers

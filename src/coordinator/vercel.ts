@@ -260,6 +260,13 @@ export class SerializedShellCoordinator {
     return this.journal.read();
   }
 
+  private async assertCurrentLease(etag: string): Promise<void> {
+    // Ownership can still change between this read and the pointer write or provider POST.
+    if ((await this.readLease())?.etag !== etag) {
+      throw new SettlementFreezeError("Lease changed before rollback");
+    }
+  }
+
   async waitForPositiveSettlement(params: {
     intent: ShellMutationIntent;
     token: string;
@@ -322,11 +329,13 @@ export class SerializedShellCoordinator {
     targetDeploymentId: string;
     token: string;
     maxRetries?: number;
+    beforeSend?: () => Promise<void>;
     retryBackoffMs?: number;
   }): Promise<void> {
     const maxRetries = params.maxRetries ?? 5;
     const retryBackoffMs = params.retryBackoffMs ?? 250;
     for (let i = 0; i < maxRetries; i++) {
+      if (params.beforeSend) await params.beforeSend();
       const res =
         params.action === "PROMOTE"
           ? await this.vercel.promote(this.projectId, params.targetDeploymentId, params.token)
@@ -447,6 +456,7 @@ export class SerializedShellCoordinator {
       };
       await this.executeProviderMutationWith409Backoff({
         action: "ROLLBACK",
+        beforeSend: () => this.assertCurrentLease(etag),
         targetDeploymentId: intent.prev_deployment_id,
         token: params.token,
         retryBackoffMs: params.retryBackoffMs,
@@ -499,6 +509,7 @@ export class SerializedShellCoordinator {
       };
       await this.executeProviderMutationWith409Backoff({
         action: "ROLLBACK",
+        beforeSend: () => this.assertCurrentLease(etag),
         targetDeploymentId: intent.prev_deployment_id,
         token: params.token,
         retryBackoffMs: params.retryBackoffMs,
@@ -661,6 +672,7 @@ export class SerializedShellCoordinator {
           settlement: { outcome: priorSettlement.outcome, productionDeploymentId: priorSettlement.productionDeploymentId },
         }) : existing;
       if (params.primaryDbRecovered && params.primary) {
+        await this.assertCurrentLease(terminal.etag);
         await params.primary.revertEditionPointersBeforeShellRollback(intent.expected_epoch);
       }
       await this.journal.release(terminal);
@@ -748,11 +760,8 @@ export class SerializedShellCoordinator {
       unchanged ? { ...nextLease, intent } : nextLease, claim.etag);
 
     // Step 7: Rollback order = pointers first (when primary is up), then shell!
+    await this.assertCurrentLease(updatedStored.etag);
     if (params.primaryDbRecovered && params.primary) {
-      // This narrows the race. Ownership can still change between this read and the primary write.
-      if ((await this.readLease())?.etag !== updatedStored.etag) {
-        throw new SettlementFreezeError("Lease changed before pointer reversion");
-      }
       await params.primary.revertEditionPointersBeforeShellRollback(newEpoch);
     }
 
@@ -768,6 +777,7 @@ export class SerializedShellCoordinator {
     // Step 8: Execute Vercel Instant Rollback (POST /v1) with 409 backoff + positive settlement check
     await this.executeProviderMutationWith409Backoff({
       action: "ROLLBACK",
+      beforeSend: () => this.assertCurrentLease(updatedStored.etag),
       targetDeploymentId: params.rollbackTargetDeploymentId,
       token: params.newToken,
       retryBackoffMs: params.retryBackoffMs,
