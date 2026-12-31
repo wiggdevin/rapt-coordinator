@@ -8,7 +8,9 @@ or persistent signing keys are needed.
 For drills 03 and 05, set `RAPT_TEST_PG_PORT` to the port of a disposable
 Postgres service on loopback with a `drills` database and the `postgres`
 role with database creation rights. The staging job already supplies these settings and requires the
-service. The runner ignores database URLs. In drill 03, two ledger writers race.
+service. The runner ignores database URLs. In drill 03, the order is fixed inside
+`finalizeRestriction`. A stale publication finishes after the withdrawal is
+witnessed and before the primary finalizes it.
 The Postgres statements run sequentially in one session against a temporary table.
 Drill 05 creates a separate randomly named database, drops it, verifies
 its absence and rebuilds it under a new database OID. It checks playable

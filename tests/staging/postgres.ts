@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { Client, type QueryResult } from "pg";
+import { readStorageConfig } from "../../src/config/index.js";
+import { Checkpoints } from "../../src/ledger/checkpoint.js";
 import { entryKey, toWitness } from "../../src/ledger/protocol.js";
 import { sha256Hex } from "../../src/ledger/wal.js";
 import { open, requests, started } from "./stores.js";
@@ -23,10 +25,15 @@ type Query = (sql: string, values?: string[]) => Promise<QueryResult>;
 async function connected<T>(database: string, work: (query: Query) => Promise<T>): Promise<T> {
   guardPostgres();
   const client = new Client({
-    host: "127.0.0.1", database, port: Number(env.PGPORT), user: "postgres",
+    host: "127.0.0.1", database, application_name: "staging-" + env.GITHUB_RUN_ID + "-" + env.GITHUB_RUN_ATTEMPT, port: Number(env.PGPORT), user: "postgres",
     connectionTimeoutMillis: 5000, statement_timeout: 5000, query_timeout: 6000,
   });
+  // Idle sockets can fail while another session is working. Leave the
+  // runner alive to release both the drill database and provider objects.
+  let disconnected = false;
+  client.on("error", () => { disconnected = true; });
   const query: Query = (sql, values) => {
+    if (disconnected) throw new Error("Postgres disconnected");
     const cleanup = sql.startsWith("DROP DATABASE ");
     assert(Date.now() - started < (cleanup ? 500_000 : 440_000) && requests.postgres < (cleanup ? 110 : 100));
     requests.postgres++;
@@ -152,6 +159,18 @@ async function rebuild(query: Query) {
   assert(await logA.get("checkpoint-index/latest.json"));
   const state = await ledger.reconstruct();
   assert(!fallback);
+  // Keep every manifest field and segment intact. Only the signature
+  // differs between the accepted checkpoint and the negative control.
+  const { cipher, checkpoints } = readStorageConfig(env);
+  const reader = new Checkpoints(logA, cipher, { ...checkpoints, privateKey: undefined });
+  const proposal = await ledger.findProposalForOp("base");
+  const payload = await ledger.getProposalPayload("base");
+  assert(proposal && payload && typeof payload.signature === "string");
+  await reader.load(payload, proposal, state.witnessedSeq);
+  const signature = Buffer.from(payload.signature, "base64");
+  signature[0] = signature[0]! ^ 1;
+  await assert.rejects(reader.load({ ...payload, signature: signature.toString("base64") }, proposal, state.witnessedSeq),
+    /Invalid signed checkpoint/);
   assert.equal(state.witnessedSeq, 20);
   assert.equal(state.logASeq, 20);
   assert.deepEqual(await witnessB.getHead(), toWitness(JSON.parse((await logA.get(entryKey(20)))!.body)));
@@ -174,8 +193,8 @@ async function restore() {
     const oid = async () => (await admin("SELECT oid FROM pg_database WHERE datname=$1", [name])).rows[0]?.oid;
     let first: number | undefined;
     for (const load of [seed, rebuild]) {
-      await admin("CREATE DATABASE " + name + " TEMPLATE template0");
       try {
+        await admin("CREATE DATABASE " + name + " TEMPLATE template0");
         const current = await oid();
         assert(current && current !== first);
         first = current;
@@ -183,7 +202,14 @@ async function restore() {
         // A new session must resolve from the persisted rows alone.
         if (load === rebuild) await connected(name, verifyCards);
       } finally {
-        await admin("DROP DATABASE " + name + " WITH (FORCE)");
+        const drop = "DROP DATABASE IF EXISTS " + name + " WITH (FORCE)";
+        try {
+          await admin(drop);
+        } catch (error) {
+          // The control connection or the acknowledgement may have gone.
+          await connected("drills", fresh => fresh(drop));
+          throw error;
+        }
       }
       assert.equal(await oid(), undefined);
     }

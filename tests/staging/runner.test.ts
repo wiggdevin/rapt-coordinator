@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { Client } from "pg";
 import { FakeS3, testEnv } from "../storage/fakes.js";
 
 const tmp = () => mkdtempSync(resolve("node_modules/.provider-"));
@@ -19,6 +20,7 @@ afterAll(() => rmSync(build, { recursive: true, force: true }));
 
 let cwd: string;
 let fake: FakeS3;
+let disconnect: (() => Promise<void>) | undefined;
 const prefix = "drills/123-2/providers/";
 let fail: "checkpoint" | "abort" | "cleanup" | undefined;
 const server = createServer(async (req, res) => {
@@ -31,6 +33,11 @@ const server = createServer(async (req, res) => {
     method: req.method, headers: req.headers as Record<string, string>,
     body: req.method === "PUT" ? Buffer.concat(bytes) : undefined,
   });
+  if (disconnect && req.method === "PUT" && path.includes("drill-05")) {
+    const interrupt = disconnect;
+    disconnect = undefined;
+    await interrupt();
+  }
   const reject = (fail === "abort" && req.method === "PUT" && /drill-06.*decisions/.test(path)) ||
     (fail === "cleanup" && req.method === "DELETE" && witness);
   const reply = reject ? new Response("", { status: 403 }) : await fake.fetch(request);
@@ -45,6 +52,7 @@ const server = createServer(async (req, res) => {
 beforeEach(async () => {
   cwd = tmp();
   fake = new FakeS3();
+  disconnect = undefined;
   fail = undefined;
   fake.r2.set("drills/123-1/providers/keep", { body: "", etag: '"keep"' });
   fake.addVersion("drills/123-2/storage-drill/keep", "");
@@ -181,6 +189,26 @@ if (pgPort) {
     }, () => {});
     expect(result.accepted).toEqual(expect.arrayContaining(proofs.map(proof => proof.drill)));
     for (const issue of result.issues) expect(issue.reason).toBe("missing proof");
+  }, 30_000);
+
+  it("cleans the drill database and stores after losing the idle control connection", async () => {
+    const client = new Client({ host: postgres.PGHOST, port: Number(pgPort), database: "drills", user: "postgres" });
+    await client.connect();
+    try {
+      let terminated = false;
+      let name: string | undefined;
+      disconnect = async () => {
+        const active = await client.query("SELECT pid, datname FROM pg_stat_activity WHERE application_name='staging-123-2'");
+        const control = active.rows.find(row => row.datname === "drills");
+        name = active.rows.find(row => /^drill_[a-f0-9]{32}$/.test(row.datname))?.datname;
+        if (control && name) terminated = (await client.query("SELECT pg_terminate_backend($1) AS killed", [control.pid])).rows[0].killed;
+      };
+      await expect(run(postgres)).rejects.toMatchObject({ code: 1 });
+      expect(terminated).toBe(true);
+      expect((await client.query("SELECT oid FROM pg_database WHERE datname=$1", [name])).rows).toEqual([]);
+      verifyCleanup();
+      expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
+    } finally { await client.end(); }
   }, 30_000);
 
   it("withholds proof and cleans both stores after a damaged checkpoint", async () => {
