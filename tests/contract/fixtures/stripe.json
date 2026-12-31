@@ -1,0 +1,31 @@
+{
+  "envelope": {
+    "object": "event",
+    "api_version": "2025-03-31.basil",
+    "created": 1,
+    "livemode": false,
+    "pending_webhooks": 0,
+    "request": null
+  },
+  "checkout.session.completed": {
+    "object": "checkout.session", "mode": "payment", "status": "complete",
+    "payment_status": "paid", "amount_total": 725, "currency": "usd",
+    "client_reference_id": null, "metadata": {}
+  },
+  "charge.refunded": {
+    "object": "charge", "amount": 725, "amount_refunded": 225,
+    "refunded": false, "currency": "usd", "metadata": {}
+  },
+  "charge.dispute.created": {
+    "object": "dispute", "amount": 725, "currency": "usd",
+    "status": "needs_response", "reason": "fraudulent", "metadata": {}
+  },
+  "charge.dispute.closed": {
+    "object": "dispute", "amount": 725, "currency": "usd",
+    "status": "won", "reason": "fraudulent", "metadata": {}
+  },
+  "refund.created": {
+    "object": "refund", "amount": 225, "currency": "usd",
+    "status": "pending", "metadata": null
+  }
+}
