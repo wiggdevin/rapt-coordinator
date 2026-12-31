@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { type ConditionalObjectStore, PreconditionFailedError, RecoveryFailClosedError, StorageUnavailableError } from "../ledger/wal.js";
-import { S3Client, type S3Options, type StorageRuntime } from "./s3.js";
+import { ConditionalRequestConflictError, S3Client, type S3Options, type StorageRuntime } from "./s3.js";
 
 export class InvalidEtagError extends RecoveryFailClosedError { override name = "InvalidEtagError"; }
 
@@ -42,7 +42,9 @@ export class R2ObjectStore implements ConditionalObjectStore {
         return { body, etag: etag(res.headers.get("etag")) };
       } catch (error) {
         if (error instanceof StorageUnavailableError || error instanceof InvalidEtagError) uncertain = error;
-        else if (!uncertain || !(error instanceof PreconditionFailedError)) throw error;
+        else if (!uncertain && !attempt && error instanceof ConditionalRequestConflictError) continue;
+        else if (!uncertain) throw error;
+        // A definite rejection of a retry says nothing about the first attempt.
         const check = await this.client.request("GET", key, { allowMissing: true });
         if (check.status === 404) continue; // Race an in-flight request with the same condition and ID.
         const current = etag(check.headers.get("etag"));
@@ -52,7 +54,7 @@ export class R2ObjectStore implements ConditionalObjectStore {
         throw uncertain;
       }
     }
-    throw uncertain!;
+    throw uncertain ?? new ConditionalRequestConflictError("Retryable S3 conflict");
   }
 
   async putIfAbsent(key: string, body: string) {

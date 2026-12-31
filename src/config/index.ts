@@ -32,7 +32,7 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
   for (const name of ["R2_BUCKET_WAL", "WITNESS_B_BUCKET"] as const) {
     const parts = required(name).toLowerCase().split(/[._-]/);
     const mixed = environment === "staging"
-      ? parts.some(part => part.includes("production") || ["prod", "prd", "live"].includes(part))
+      ? parts.some(part => /prod|prd|live/.test(part))
       : parts.includes("staging");
     if (!parts.includes(environment) || mixed) {
       throw new RecoveryFailClosedError(`Environment mismatch for ${name}`);
@@ -60,10 +60,10 @@ export function readStorageConfig(env: StorageEnvironment = process.env) {
     endpoint, region: required("WITNESS_B_REGION"), bucket: required("WITNESS_B_BUCKET"), prefix,
     accessKeyId: required("WITNESS_B_ACCESS_KEY_ID"), secretAccessKey: required("WITNESS_B_SECRET_ACCESS_KEY"),
   };
-  const active = env.WAL_AES_GCM_KEY_ID ?? "default";
+  const active = env.WAL_AES_GCM_KEY_ID || "default";
   if (!/^[a-z0-9_.-]+$/i.test(active)) throw new RecoveryFailClosedError("Invalid WAL_AES_GCM_KEY_ID");
   const keys = new Map([[active, Buffer.from(key, "hex")]]);
-  if (env.WAL_AES_GCM_HISTORICAL_KEYS_JSON !== undefined) {
+  if (env.WAL_AES_GCM_HISTORICAL_KEYS_JSON) {
     try {
       const historical = JSON.parse(env.WAL_AES_GCM_HISTORICAL_KEYS_JSON);
       if (!historical || typeof historical !== "object" || Array.isArray(historical)) throw new Error();

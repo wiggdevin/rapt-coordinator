@@ -153,6 +153,7 @@ describe.each([
           approver_id: "devin-passkey",
           pre_signed_rollback_targets: ["dpl-A"],
           nonce: "n1",
+          ...{ issued_at: new Date().toISOString() },
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           signature: "sig-ok",
         },
@@ -381,6 +382,7 @@ describe.each([
           approver_id: "devin-passkey",
           pre_signed_rollback_targets: ["dpl-A"],
           nonce: "n2",
+          ...{ issued_at: new Date().toISOString() },
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           signature: "sig-ok",
         },
@@ -535,6 +537,7 @@ function publication() {
       approval_id: "approval", edition_id: "ed", release_epoch: 1, git_sha: "abc1234", deployment_id: "dpl-B",
       env_config_digest: sha256Hex("env"), bundle_sha256: sha256Hex("bundle"), release_rev: 1, rights_rev: 1,
       receipt_id: "receipt", proposer_id: "author", approver_id: "owner", pre_signed_rollback_targets: ["dpl-A"],
+      ...{ issued_at: new Date().toISOString() },
       nonce: "nonce", expires_at: new Date(Date.now() + 3600000).toISOString(), signature: "fixture",
     },
   });
