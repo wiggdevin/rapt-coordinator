@@ -191,8 +191,8 @@ it("rejects ABORT with a different intent than its hashed mutex", async () => {
 it("normalizes malformed decision and payload bytes", async () => {
   const { log, ledger } = shared();
   await log.putIfAbsent("decisions/bad.json", "{bad");
-  await expect(ledger.getDecision("bad")).rejects.toBeInstanceOf(RecoveryFailClosedError);
-  await expect(ledger.reconcilePendingDecisions(1)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(await ledger.getDecision("bad")).toBeNull();
+  expect(await ledger.reconcilePendingDecisions(1)).toEqual({ drivenCommits: [], drivenAborts: [] });
   expect(() => cipher.decrypt("{bad")).toThrow(PayloadDecryptionError);
 });
 

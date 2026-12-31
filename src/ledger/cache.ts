@@ -13,7 +13,7 @@ const bundleSchema = z.object({
   versions: z.array(z.tuple([z.string(), z.string()])),
 }).strict();
 
-export type CacheEvent = { kind: "read" | "write" | "oversize" | "payload-key" | "checkpoint-segments"; sequence: number; size: number };
+export type CacheEvent = { kind: "read" | "write" | "oversize" | "payload-key" | "decision-proof" | "checkpoint-segments"; sequence: number; size: number };
 
 /** Reuse bytes only after a fresh inventory confirms the exact immutable identity. */
 export class LedgerCache {
@@ -37,6 +37,8 @@ export class LedgerCache {
     // A failed alert must not affect durability or recovery.
     try { void Promise.resolve(this.onEvent?.(event)).catch(() => {}); } catch {}
   }
+
+  get verifyingBundle() { return !!this.#anchor; }
 
   accept() {
     this.#anchor = undefined;
