@@ -296,12 +296,13 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await work();
     await vi.waitFor(async () => expect((await queue.stats()).retrying).toBeGreaterThan(0), wait);
     await queue.enqueue({ ...task, generation: 21 });
-    // Observe both deferrals before explicitly releasing the hour-long hold.
-    // Only the 429 recipient and the arrival during cooldown need new physical IDs.
-    await vi.waitFor(async () => expect(await sql(`SELECT 1 FROM ${schema}.job WHERE state='completed'`))
-      .toHaveLength(2), wait);
+    // A claim racing the bulk hold can leave another completed row before
+    // generation 21 is deferred. Check every live generation in one snapshot.
+    const held = Array.from({ length: 21 }, (_, i) => ({ generation: i + 1, held: true }));
+    await vi.waitFor(async () => expect(await sql(`SELECT (data->>'generation')::int AS generation,
+      state<'active' AND start_after>now() AS held FROM ${schema}.job
+      WHERE state<='active' ORDER BY generation`)).toEqual(held), wait);
     expect(load).toHaveBeenCalledOnce();
-    expect(await sql(`SELECT 1 FROM ${schema}.job WHERE state<'active' AND start_after>now()`)).toHaveLength(21);
     expect(await queue.cancel({ ...task, generation: 20 })).toBe(true);
     expect(await queue.cancel({ ...task, generation: 21 })).toBe(true);
     await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now();
