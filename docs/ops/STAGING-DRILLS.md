@@ -157,7 +157,7 @@ neither condition can be triggered reliably on the real provider.
 | 02 | `decision_recovered_once` | Repeated reconciliation sequenced the interrupted decision in Log A exactly once. |
 | 02 | `commit_witnessed` | Witness B confirmed the recovered Log A COMMIT hash and sequence. |
 | 03 | `withdrawal_wins` | Replay of Log A and Witness B kept the edition withdrawn despite a racing COMMIT. |
-| 03 | `primary_restricted` | Postgres blocked activation while withdrawal was pending and after it became durable. |
+| 03 | `primary_restricted` | Postgres blocked playback, and refused activation before COMMIT, while the withdrawal was pending and after it became durable. |
 | 04 | `offline_rollback` | With the primary offline, the ledger-backed rollback settled on Vercel and the public address served the rollback version. |
 | 04 | `incompatible_shell_refused` | The coordinator refused a shell incompatible with the witnessed active editions before changing the Vercel alias. |
 | 05 | `signed_baseline_restored` | Recovery verified the signed Log A checkpoint against Witness B and restored its state to Postgres. |
@@ -172,15 +172,15 @@ neither condition can be triggered reliably on the real provider.
 | 07 | `grant_blocked` | A fresh writer honored the Log A fence and wrote no grant. |
 | 08 | `worker_fenced` | Postgres prevented the active worker from completing work for the deleted generation. |
 | 08 | `delete_restriction_witnessed` | Witness B confirmed the deletion restriction in Log A. |
-| 08 | `objects_and_versions_absent` | Fresh R2 and B2 listings found no remaining targeted objects or versions. |
-| 08 | `receipt_provisional_while_vendor_outstanding` | The Postgres receipt stayed provisional until the print sandbox confirmed completion. |
+| 08 | `objects_and_versions_absent` | Fresh R2 listings found no remaining targeted object, version or multipart upload under the staging and final prefixes. |
+| 08 | `receipt_provisional_while_vendor_outstanding` | The Postgres receipt stayed `PROVISIONAL` while the print vendor's deletion was outstanding. Vendor confirmation is not part of this drill. |
 | 09 | `agent_denied_log_a` | R2 denied the restricted agent access to Log A. |
 | 09 | `agent_denied_witness_b` | B2 denied the restricted agent access to Witness B. |
 | 09 | `agent_denied_vercel` | Vercel denied the restricted agent project access. |
 | 09 | `agent_denied_print` | The print sandbox denied the restricted agent access. |
 | 09 | `agent_denied_edge` | Edge delivery denied the restricted agent access to protected content. |
 | 09 | `authorized_controls_passed` | Authorized controls succeeded on R2, B2, Vercel, the print sandbox and edge delivery. |
-| 09 | `evidence_redacted` | The job's artifact scan found no protected settings from those five providers in the evidence. |
+| 09 | `evidence_redacted` | Before writing its proofs, the provider step screened the evidence for the protected settings of those five providers and found none. The job's artifact scan repeats the check after the gate. |
 | 10 | `restored_restrictions_enforced` | Edge delivery denied restricted cards after Postgres recovery from Log A and Witness B. |
 | 10 | `allowed_scan_resolves` | Edge delivery returned the expected content for an allowed card after recovery. |
 
