@@ -1,0 +1,105 @@
+import {
+  ExternalShellLeaseSchema, type ExternalShellLease, type ShellMutationIntent,
+} from "../contract/jan-v1-contract.js";
+import { writeLease, releasedGeneration, releaseLease } from "../ledger/lease.js";
+import { PreconditionFailedError, type ConditionalObjectStore, type StoredObject } from "../ledger/wal.js";
+
+export const SHELL_LEASE_KEY = "locks/shell-mutation.json";
+export type Held = { lease: ExternalShellLease; etag: string };
+export type Dispatch = NonNullable<ExternalShellLease["dispatch"]>;
+type Phase = Dispatch["phase"];
+type Owner = { holderId: string; tokenId: string; ttlMs?: number };
+type Vacancy = { generation: number; etag?: string };
+
+const successors: Record<Phase, Phase[]> = {
+  PREPARED: ["EPOCH_PENDING", "DISPATCHING", "CANCELLING"],
+  EPOCH_PENDING: ["EPOCH_WITNESSED"],
+  EPOCH_WITNESSED: ["DISPATCHING"],
+  DISPATCHING: ["REJECTED", "ACCEPTED", "SETTLED"],
+  REJECTED: ["DISPATCHING", "CANCELLING"],
+  ACCEPTED: ["SETTLED"],
+  SETTLED: [],
+  CANCELLING: [],
+};
+
+/** Each ETag identifies one generation, phase and random write nonce. Never refresh it on conflict. */
+export class ShellJournal {
+  constructor(
+    private readonly store: ConditionalObjectStore,
+    private readonly project: string,
+    private readonly now: () => Date,
+  ) {}
+
+  async read(): Promise<Held | null> {
+    const stored = await this.store.get(SHELL_LEASE_KEY);
+    if (!stored || releasedGeneration(stored.body) !== null) return null;
+    const lease = ExternalShellLeaseSchema.parse(JSON.parse(stored.body));
+    if (lease.dispatch && lease.dispatch.project_id !== this.project) {
+      throw new PreconditionFailedError("Lease belongs to another project");
+    }
+    return { lease, etag: stored.etag };
+  }
+
+  snapshot() {
+    return this.store.get(SHELL_LEASE_KEY);
+  }
+
+  vacancy(prior: StoredObject | null): Vacancy {
+    const generation = prior ? releasedGeneration(prior.body) : 0;
+    if (generation === null) throw new PreconditionFailedError("Shell lease held");
+    return { generation, etag: prior?.etag };
+  }
+
+  private async save(value: ExternalShellLease, etag?: string): Promise<Held> {
+    const lease = ExternalShellLeaseSchema.parse(value);
+    const stored = await writeLease(this.store, SHELL_LEASE_KEY, lease, etag);
+    return { lease, etag: stored.etag };
+  }
+
+  private owner(owner: Owner, previous: number) {
+    const time = this.now();
+    return {
+      holder_id: owner.holderId, token_id: owner.tokenId, lease_generation: previous + 1,
+      acquired_at: time.toISOString(), expires_at: new Date(time.getTime() + (owner.ttlMs ?? 300_000)).toISOString(),
+    };
+  }
+
+  private prepared(context: Dispatch["context"]): Dispatch {
+    return { project_id: this.project, context, phase: "PREPARED", refusals: [] };
+  }
+
+  acquire(slot: Vacancy, owner: Owner, intent: ShellMutationIntent, context?: Dispatch["context"]) {
+    return this.save({
+      ...this.owner(owner, slot.generation), intent, dispatch: context && this.prepared(context),
+    }, slot.etag);
+  }
+
+  claim(held: Held, owner: Owner) {
+    return this.save({ ...held.lease, ...this.owner(owner, held.lease.lease_generation) }, held.etag);
+  }
+
+  rollback(held: Held, intent: ShellMutationIntent, context: Dispatch["context"], owner?: Owner) {
+    if (held.lease.dispatch && held.lease.dispatch.phase !== "SETTLED") {
+      throw new PreconditionFailedError("Previous request not settled");
+    }
+    return this.save({
+      ...held.lease, ...(owner && this.owner(owner, held.lease.lease_generation)),
+      intent, dispatch: this.prepared(context),
+    }, held.etag);
+  }
+
+  advance(held: Held, phase: Phase, evidence: Partial<Pick<Dispatch, "refusals" | "settlement" | "epoch_seq">> = {}) {
+    const current = held.lease.dispatch;
+    if (!current || !successors[current.phase].includes(phase) ||
+        (current.phase === "PREPARED" && phase === "DISPATCHING" && "epoch_op_id" in current.context)) {
+      throw new PreconditionFailedError("Invalid dispatch transition");
+    }
+    return this.save({
+      ...held.lease, dispatch: { ...current, phase, ...evidence },
+    }, held.etag);
+  }
+
+  release(held: Held) {
+    return releaseLease(this.store, SHELL_LEASE_KEY, held.lease.lease_generation, held.etag);
+  }
+}
