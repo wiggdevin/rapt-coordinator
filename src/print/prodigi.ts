@@ -283,7 +283,8 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
     const current = await this.fetchOrder(id, context).catch(error => {
       const ambiguous = lostReply instanceof PrintFailure ||
         (lostReply instanceof PrintHttpError && (lostReply.status === 0 || lostReply.status >= 500));
-      // An unsuccessful read cannot settle the POST. Retain the original cooldown on 4xx.
+      // For a 4xx other than 429, keep the confirming GET's Retry-After.
+      // EntityNotFound returns null above, so the POST error takes precedence below.
       if (ambiguous && error instanceof PrintHttpError && error.status !== 429 &&
           (!error.retryAfterMs || (error.status >= 400 && error.status < 500))) throw new UncertainCancel(error);
       throw error;

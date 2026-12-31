@@ -122,9 +122,9 @@ and HTTP admission hook `beforeRequest()`. When no order
 is stored, retries and dead-letter redrives look up the client reference
 before any submit. Cleanup does the same. A not-yet-visible acceptance
 defers cleanup with increasing waits for up to eight hours, then escalates
-as `unresolved_acceptance`. For `on_hold` and `unknown_status`, both polls
-and cancellation treat a 404 as temporarily invisible until 21 days from
-original acceptance. If a cancellation POST has an uncertain outcome and
+as `unresolved_acceptance`. For `on_hold` and `unknown_status`, polls and
+cancellation can defer on a 404 until 21 days from original acceptance.
+If a cancellation POST has an uncertain outcome and
 its confirming GET returns an unrecognised 404 for either flag, the worker
 alerts once with `uncertain_cancel`. It defers that job for at most five
 minutes at a time without spending the normal retry budget. The original
@@ -169,10 +169,10 @@ placing another order.
 Timeouts, network failures, 409 InProgress and 5xx back off with jitter from
 two seconds up to one hour. Twenty retries give a minimum nominal
 36,494 seconds of delay. A non-JSON 500 normally gets one retry.
-An uncertain cancellation takes precedence over this limit when the
-confirmation read also fails without a usable Retry-After. A confirming
-4xx other than 429 retains cancellation retries even when it sets a vendor
-hold. Held orders follow the 21-day visibility rule above. Outside these
+An ambiguous cancellation POST followed by a failed confirmation can
+instead use the `uncertain_cancel` retry budget. See [Prodigi](#prodigi)
+for confirmation errors and the `EntityNotFound` exception. Held orders
+follow the 21-day visibility rule above. Outside these
 and the poll exceptions, permanent HTTP failures, invalid responses,
 unqualified routes and missing configuration go straight to dead letters. A terminal refusal
 from the private store completes quietly. Unexpected errors retry as
@@ -250,12 +250,14 @@ A Complete order needs live shipped shipments. Detail errors require
 attention. Cancellation requires a matching GET showing Cancelled.
 Unreadable actions or confirmation replies retry as `uncertain_cancel`.
 After a cancellation POST times out, returns 5xx or has an unreadable
-reply, the worker still checks the order. If that GET also fails, the
-worker retries as `uncertain_cancel` unless a more specific rule applies.
-A 4xx with Retry-After keeps both the vendor hold and the retry budget.
-A 429 still defers the job without consuming a retry. A 5xx with a usable
-Retry-After retains its HTTP retry and cooldown rules. See the held-order
-exception above for 404s. An order ID mismatch remains `order_mismatch`.
+reply, the worker still checks the order. A confirming GET that returns
+404 `EntityNotFound` leaves the original POST error in effect. For other 4xx
+responses except 429, the worker keeps `uncertain_cancel` and the
+confirming GET's Retry-After. An unrecognised 404 on a held order follows the 21-day rule
+above. A 429 defers the job without consuming a retry. A 5xx with a usable
+Retry-After retains its HTTP retry and cooldown rules. Other HTTP failures
+without a usable delay retry as `uncertain_cancel`. An order ID mismatch
+remains `order_mismatch`.
 Each attempt rechecks availability before any new POST. Only record an
 outcome after confirmation.
 

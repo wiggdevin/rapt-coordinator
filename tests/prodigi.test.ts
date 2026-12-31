@@ -514,12 +514,25 @@ describe("Prodigi REST v4", () => {
     expect(result).toEqual({ code: "uncertain_cancel", retry: true });
   });
 
-  it.each([["timeout", 403], [502, 403], [502, 404]] as const)(
+  it.each([["timeout", 403], [500, 403], [500, 404], [502, 403], [502, 404]] as const)(
     "retries ambiguous cancellation POST %s after confirmation HTTP %i", async (post, status) => {
       const result = await confirmCancel(new Response(null, { status }),
         post === "timeout" ? post : new Response(null, { status: post })).catch(error => failure(error, 3));
       expect(result).toEqual({ code: "uncertain_cancel", retry: true });
     });
+
+  it.each([400, 404])("keeps confirmation HTTP %i Retry-After after cancel POST 502", async status => {
+    const get = new Response(null, { status, headers: { "Retry-After": "8" } });
+    const post = new Response(null, { status: 502, headers: { "Retry-After": "12" } });
+    await expect(confirmCancel(get, post)).rejects.toMatchObject({
+      code: "uncertain_cancel", confirmation: { status, retryAfterMs: 8000 },
+    });
+  });
+
+  it("propagates the cancel POST error when confirmation returns EntityNotFound", async () => {
+    await expect(confirmCancel(json({ outcome: "EntityNotFound" }, 404), new Response(null, { status: 502 })))
+      .rejects.toMatchObject({ status: 502 });
+  });
 
   it("keeps a definite POST rejection distinct from an ambiguous cancel", async () => {
     await expect(confirmCancel(new Response(null, { status: 403 }), new Response(null, { status: 400 })))
