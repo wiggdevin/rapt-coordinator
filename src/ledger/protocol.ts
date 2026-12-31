@@ -18,9 +18,9 @@ export function toWitness(entry: LogAEntry): WitnessHead {
 export function checkWitness(entry: LogAEntry | undefined, record: WitnessHead, source?: WitnessStore) {
   if (!entry || entry.seq !== record.seq || entry.epoch !== record.epoch ||
       entry.entry_hash !== record.head_hash || entry.ts !== record.updated_at) {
-    source?.rejectVersion?.(record);
     throw new LedgerIntegrityError(`Witness B head_hash mismatch at seq ${record.seq}`);
   }
+  source?.acceptVersion?.(record);
 }
 
 export function checkIds(data: Record<string, unknown>) {
@@ -145,7 +145,6 @@ export class LogReader {
     if (previous.seq < first) return; // A newer signed boundary supersedes this record.
     const observed = history[previous.seq - first];
     if (observed?.seq !== previous.seq || observed.head_hash !== previous.head_hash) {
-      if (observed) this.witness.rejectVersion?.(observed);
       throw new WitnessRegressionError("Witness B regressed behind verified head");
     }
   }
@@ -157,7 +156,12 @@ export class LogReader {
       objects[i] = object;
       return decode(object.body);
     });
-    const accept = () => items.forEach(({ key }, i) => this.cache.remember(key, objects[i]!));
+    const accept = (through: number) => {
+      for (const [i, entry] of entries.entries()) {
+        if (entry.seq > through) break;
+        this.cache.remember(items[i]!.key, objects[i]!);
+      }
+    };
     return { entries, accept };
   }
 
@@ -184,12 +188,10 @@ export class LogReader {
           entry.epoch < prev.epoch) throw new LedgerIntegrityError("Invalid Log A checkpoint suffix");
       prev = entry;
     }
-    if (history) {
-      for (const [i, head] of history.entries()) checkWitness(records[i], head, this.witness);
-      this.witnessed(history.at(-1)!);
-    }
-    accept();
     if (!history) return { boundary, entries: records.slice(1), history: [], unavailable: true };
+    for (const [i, head] of history.entries()) checkWitness(records[i], head, this.witness);
+    this.witnessed(history.at(-1)!);
+    accept(height(history));
     return { boundary, entries: records.slice(1), history };
   }
 
@@ -255,9 +257,11 @@ export class LogReader {
       checkWitness(entries[head.seq - 1], head, this.witness);
       history.push(...entries.slice(0, head.seq).map(toWitness));
     }
-    accept();
     if (!unavailable) this.truncated = false;
-    if (head) this.witnessed(head);
+    if (head) {
+      this.witnessed(head);
+      accept(head.seq);
+    }
     // A full read may discover that an unwitnessed COMMIT was lost. Drop
     // its cached slot only after checking B, without racing a fresher reader.
     if (!incremental && this.prefix === cached) this.prefix = entries;

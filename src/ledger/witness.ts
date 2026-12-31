@@ -24,10 +24,19 @@ function fork(): never {
 
 /** Shared verification for append-only stores. Version order and wall time carry no authority. */
 export abstract class VersionedWitnessStore implements WitnessStore {
+  // A candidate belongs to one observation, even for overlapping reads of the same version.
+  private readonly candidates = new WeakMap<WitnessHead, WitnessVersion[]>();
   private readonly proofs = new WeakSet<WitnessHead[]>();
   protected abstract readVersions(onlySeq?: number, first?: number, signal?: AbortSignal): Promise<WitnessVersion[]>;
   protected verifiedVersions?(versions: WitnessVersion[]): void;
   protected abstract append(seq: number, body: string): Promise<string>;
+
+  acceptVersion(record: WitnessHead) {
+    const versions = this.candidates.get(record);
+    if (!versions) return;
+    this.candidates.delete(record);
+    this.verifiedVersions?.(versions);
+  }
 
   private async verify({ written, onlySeq = written?.seq, first = 1, signal }: {
     written?: WitnessVersion; onlySeq?: number; first?: number; signal?: AbortSignal;
@@ -64,7 +73,14 @@ export abstract class VersionedWitnessStore implements WitnessStore {
       }
       history.push(record);
     }
-    this.verifiedVersions?.(versions);
+    if (this.verifiedVersions) {
+      for (const version of versions) {
+        const record = history[version.seq - (onlySeq ?? first)]!;
+        const group = this.candidates.get(record);
+        if (group) group.push(version);
+        else this.candidates.set(record, [version]);
+      }
+    }
     return history;
   }
 
@@ -113,14 +129,16 @@ export abstract class VersionedWitnessStore implements WitnessStore {
     const record = parseHead(next);
     const { seq } = record;
     const body = canonicalJson(record);
+    const confirm = (observed: WitnessHead) => {
+      if (canonicalJson(observed) !== body) fork();
+      this.acceptVersion(observed);
+      return observed;
+    };
     const head = proof && this.proofs.delete(proof) ? proof.at(-1) : await this.getHead();
     const current = head?.seq ?? 0;
     if (seq < current) throw new PreconditionFailedError("Witness B sequence regression");
     if (seq > current + 1) throw new LedgerIntegrityError("Witness B gap");
-    if (head && seq === current) {
-      if (canonicalJson(head) !== body) fork();
-      return head;
-    }
+    if (head && seq === current) return confirm(head);
     let id: string;
     try {
       id = await this.append(seq, body);
@@ -128,10 +146,9 @@ export abstract class VersionedWitnessStore implements WitnessStore {
       if (!(error instanceof StorageUnavailableError)) throw error;
       const observed = (await this.getHistory())[seq - 1];
       if (!observed) throw error;
-      if (canonicalJson(observed) !== body) fork();
-      return observed;
+      return confirm(observed);
     }
-    return (await this.verify({ written: { seq, id, body } }))[0]!;
+    return confirm((await this.verify({ written: { seq, id, body } }))[0]!);
   }
 }
 

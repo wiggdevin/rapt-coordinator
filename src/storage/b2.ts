@@ -1,5 +1,4 @@
-import type { WitnessHead } from "../contract/jan-v1-contract.js";
-import { canonicalJson, LedgerIntegrityError, RecoveryFailClosedError, StorageResponseError } from "../ledger/wal.js";
+import { LedgerIntegrityError, RecoveryFailClosedError, StorageResponseError } from "../ledger/wal.js";
 import { mapReads } from "../ledger/parallel.js";
 import { VersionedWitnessStore, type WitnessVersion } from "../ledger/witness.js";
 import { S3Client, type S3Options, type StorageRuntime } from "./s3.js";
@@ -19,14 +18,6 @@ export class B2WitnessStore extends VersionedWitnessStore {
   }
 
   resetVersions() { this.#cache.clear(); this.#primed = undefined; }
-
-  // A canonical record can still disagree with Log A. Leave concurrent reads of other bodies intact.
-  rejectVersion(record: WitnessHead) {
-    const rejected = canonicalJson(record);
-    for (const [key, body] of this.#cache) {
-      if (body === rejected) this.#cache.delete(key);
-    }
-  }
 
   exportVersions() { return [...this.#cache.entries()]; }
 

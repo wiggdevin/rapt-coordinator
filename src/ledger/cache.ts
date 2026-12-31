@@ -13,7 +13,7 @@ const bundleSchema = z.object({
   versions: z.array(z.tuple([z.string(), z.string()])),
 }).strict();
 
-export type CacheEvent = { kind: "read" | "write" | "oversize" | "payload-key" | "decision-proof" | "checkpoint-segments"; sequence: number; size: number };
+export type CacheEvent = { kind: "read" | "window-integrity" | "write" | "oversize" | "payload-key" | "decision-proof" | "checkpoint-segments"; sequence: number; size: number };
 
 /** Reuse bytes only after a fresh inventory confirms the exact immutable identity. */
 export class LedgerCache {
@@ -94,6 +94,11 @@ export class LedgerCache {
     } catch {
       this.report({ kind: "write", sequence: seq, size });
     }
+  }
+
+  fallback(error: unknown, sequence: number, readSequence = 0) {
+    if (sequence && error instanceof LedgerIntegrityError) this.report({ kind: "window-integrity", sequence, size: 0 });
+    else this.missing(readSequence);
   }
 
   missing(sequence: number) {
