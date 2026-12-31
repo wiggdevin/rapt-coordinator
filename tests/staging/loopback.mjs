@@ -2,6 +2,7 @@
 // request bodies and conditional headers to the shared in-process fake S3.
 const send = globalThis.fetch;
 globalThis.fetch = (req, init) => {
+  if (!(req instanceof Request)) req = new Request(req, init);
   const url = new URL(req.url);
   const headers = new Headers();
   for (const name of ["content-type", "if-match", "if-none-match", "x-amz-meta-write-id"]) {
@@ -12,7 +13,7 @@ globalThis.fetch = (req, init) => {
     if (req.headers.get("authorization") === "Bearer invalid-drill-token") headers.set("x-denied", "1");
     if (req.headers.has("authorization") !== (url.hostname === "api.vercel.com")) throw new Error();
   }
-  const path = url.pathname + url.search;
+  const path = (url.hostname === "delivery.invalid" ? "/edge-staging-abcdef" : "") + url.pathname + url.search;
   return send("http://127.0.0.1:" + process.env.FAKE_PORT + path, {
     method: req.method, headers, body: req.body, duplex: "half", signal: init?.signal ?? req.signal, redirect: "error",
   }).then(response => {

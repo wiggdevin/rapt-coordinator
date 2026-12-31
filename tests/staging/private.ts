@@ -6,7 +6,7 @@ import { z } from "zod";
 const storage = ["RAPT_ENVIRONMENT", "RAPT_STORE_PREFIX", "CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"];
 const scripts = {
   deletion: { provider: "print", settings: [...storage, "R2_BUCKET_MEDIA", "PRODIGI_API_KEY", "PRODIGI_BASE_URL"] },
-  edge: { provider: "edge", settings: [...storage, "R2_BUCKET_EDGE", "EDGE_MANIFEST_SIGNING_KEY"] },
+  edge: { provider: "edge", settings: ["CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL"] },
 } as const;
 
 export async function privateDrill(task: keyof typeof scripts, input: object, counters: Partial<Record<"print" | "edge", number>>): Promise<unknown> {
@@ -17,7 +17,7 @@ export async function privateDrill(task: keyof typeof scripts, input: object, co
     if (!value?.trim()) throw new Error("Missing child setting");
     env[key] = value;
   }
-  if (env.RAPT_ENVIRONMENT !== "staging" || process.env.SUITE !== "all") throw new Error("Private drill disabled");
+  if (process.env.RAPT_ENVIRONMENT !== "staging" || process.env.SUITE !== "all") throw new Error("Private drill disabled");
   try {
     const stdout = await runChild(task, env, JSON.stringify(input));
     const reply = z.object({

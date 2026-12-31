@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("678bd08447fa615543b62e3f037988b125f8400b6509b114900965f1e6dad8ec");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("7f373f5e3cfc2925785e53e7859184f9f43ed47c5f7931cbd73c39a049295f63");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -99,7 +99,7 @@ it("confines four shell secrets to the guarded provider step", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
   const secrets = Object.keys(storage);
-  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(22);
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(24);
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
@@ -110,7 +110,7 @@ it("confines four shell secrets to the guarded provider step", () => {
   const liveStep = workflow.split("id: live")[1]!.split("- name: Ten chaos")[0]!;
   expect(liveStep).toContain("env: *storage");
   const provider = workflow.split("id: providers")[1]!.split("id: live")[0]!;
-  for (const key of [...secrets, "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
+  for (const key of [...secrets, "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL", "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
     expect(provider).toContain(key + ": ${{ secrets." + key + " }}");
   }
   expect(provider).toContain("node docs/ops/staging-guard.mjs scan-providers");

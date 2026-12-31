@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
@@ -21,6 +21,8 @@ afterAll(() => rmSync(build, { recursive: true, force: true }));
 
 let cwd: string;
 let fake: FakeS3;
+let edge: FakeS3;
+let edgeFault: string | undefined;
 let shell: FakeShell;
 let disconnect: (() => Promise<void>) | undefined;
 const prefix = "drills/123-2/providers/";
@@ -29,7 +31,10 @@ let outageUntil = 0;
 const server = createServer(async (req, res) => {
   if (req.headers["x-fixture-host"]) return shell.handle(req, res);
   const witness = req.url!.startsWith("/history-staging-abcdef");
-  const path = req.url!.replace(/^\/(log|history)-staging-abcdef/, "/$1-staging");
+  const delivery = req.url!.startsWith("/edge-staging-abcdef");
+  if (delivery && edgeFault === "bytes" && req.method === "GET" && req.url!.includes("/bundles/")) return res.end("wrong");
+  if (delivery && edgeFault === "delete" && req.method === "DELETE") return res.writeHead(403).end();
+  const path = req.url!.replace(/^\/edge-staging-abcdef/, "/log-staging").replace(/^\/(log|history)-staging-abcdef/, "/$1-staging");
   const url = (witness ? "https://witness.invalid" : "https://log.invalid") + path;
   const bytes = [];
   for await (const chunk of req) bytes.push(chunk);
@@ -54,7 +59,7 @@ const server = createServer(async (req, res) => {
     disconnect = undefined;
     await interrupt();
   }
-  const reply = reject ? new Response("", { status: 403 }) : await fake.fetch(request);
+  const reply = reject ? new Response("", { status: 403 }) : await (delivery ? edge : fake).fetch(request);
   if (fail === "checkpoint" && req.method === "GET" && path.includes("checkpoint-segments/")) {
     res.writeHead(200, { etag: '"invalid"' });
     return res.end("corrupt");
@@ -66,6 +71,9 @@ const server = createServer(async (req, res) => {
 beforeEach(async () => {
   cwd = tmp();
   fake = new FakeS3();
+  edge = new FakeS3();
+  edgeFault = undefined;
+  edge.r2.set("drills/123-1/providers/drill-10/keep", { body: "", etag: '"keep"' });
   shell = new FakeShell();
   disconnect = undefined;
   fail = undefined;
@@ -81,7 +89,7 @@ afterEach(async () => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
-async function run(overrides = {}) {
+async function run(overrides = {}, scan = false) {
   const keys = generateKeyPairSync("ed25519");
   const env = {
     ...testEnv(), RAPT_LIVE_STAGING: "1", RAPT_STORE_PREFIX: "drills/123-2/",
@@ -98,6 +106,21 @@ async function run(overrides = {}) {
   };
   for (const key of ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "WITNESS_B_ACCESS_KEY_ID", "WITNESS_B_SECRET_ACCESS_KEY"] as const) {
     env[key] = "synthetic";
+  }
+  if (scan) {
+    const fixture = join(build, "tests/staging/scan-fixture.js");
+    writeFileSync(fixture, `
+      import { guard, cleanup, requests } from "./stores.js";
+      import { publishRestoredCards } from "./postgres.js";
+      guard();
+      try {
+        const result = await publishRestoredCards();
+        console.log(JSON.stringify({ result, requests }));
+      } finally { await cleanup(); }
+    `);
+    return promisify(execFile)(process.execPath, [
+      "--import", resolve("tests/staging/loopback.mjs"), fixture,
+    ], { cwd, env, timeout: 20_000 });
   }
   return promisify(execFile)(process.execPath, [
     "--import", resolve("tests/staging/loopback.mjs"), join(build, "tests/staging/run.js"),
@@ -319,6 +342,58 @@ if (pgPort) {
       expect(readdirSync(join(cwd, "provider-proofs"))).toEqual([]);
     } finally { await client.end(); }
   }, 30_000);
+
+  it.each(["ok", "checkpoint", "occupied", "failure", "warnings", "unavailable", "hash", "ledger", "generation", "bytes", "delete"])(
+    "verifies the restored edge matrix and cleans only this attempt (%s)", async fault => {
+      edgeFault = fault;
+      const current = prefix + "drill-10/";
+      if (fault === "checkpoint") fail = "checkpoint";
+      if (fault === "occupied") edge.r2.set(current + "head", { body: "", etag: '"old"' });
+      mkdirSync(join(cwd, "rapt-private/dist/drills"), { recursive: true });
+      writeFileSync(join(cwd, "rapt-private/dist/drills/edge.js"), `
+        const fs = require("node:fs");
+        const input = JSON.parse(fs.readFileSync(0, "utf8"));
+        fs.writeFileSync("called", JSON.stringify(input));
+        const fault = ${JSON.stringify(fault)};
+        if (fault === "failure") process.exit(1);
+        const cards = input.cards.map(({ copy_id, edition_id, state, bundle_sha256 }) => ({
+          copy_id, edition_id, allowed: state === "allowed", detail: null, requests: 2,
+          reason: state === "allowed" ? "active" : state,
+          bundle_sha256: state === "allowed" ? bundle_sha256 : null,
+          generation: input.generation, ledger: input.ledger,
+        }));
+        if (fault === "unavailable") cards[2].reason = "unavailable";
+        if (fault === "hash") cards[0].bundle_sha256 = cards[1].bundle_sha256;
+        if (fault === "ledger") cards[2].ledger.seq--;
+        if (fault === "generation") cards[0].generation++;
+        const warnings = fault === "warnings" ? { rejected: 1 } : {};
+        console.log(JSON.stringify({ requests: 12, result: { warnings, cards } }));
+      `);
+      const child = run({ ...postgres, R2_BUCKET_EDGE: "edge-staging-abcdef", EDGE_PUBLIC_BASE_URL: "https://delivery.invalid/" }, true);
+      if (fault === "ok") {
+        const { stdout } = await child;
+        const { result, requests } = JSON.parse(stdout);
+        const input = JSON.parse(readFileSync(join(cwd, "rapt-private/called"), "utf8"));
+        expect(input).toMatchObject({ prefix: current, ledger: { epoch: 1, seq: 20 }, generation: 1 });
+        expect(input.cards).toMatchObject(["after", "before", "early", "late"].map(id => ({
+          edition_id: id, copy_id: createHash("sha256").update("card-" + id).digest("hex"),
+          bundle_sha256: createHash("sha256").update(id).digest("hex"),
+          state: ["early", "late"].includes(id) ? "withdrawn_edition" : "allowed",
+          bundle_url: "https://delivery.invalid/" + current + "bundles/" + id,
+        })));
+        expect(result).toEqual({ restored_restrictions_enforced: true, allowed_scan_resolves: true });
+        expect(requests.edge).toBe(12 + edge.requests.length);
+        for (const key of ["logA", "witnessB", "postgres"]) expect(requests[key]).toBeGreaterThan(0);
+      } else {
+        await expect(child).rejects.toMatchObject({ code: 1 });
+      }
+      if (fault === "checkpoint" || fault === "occupied") expect(readdirSync(join(cwd, "rapt-private"))).not.toContain("called");
+      if (fault === "occupied") expect(edge.r2.has(current + "head")).toBe(true);
+      else if (fault === "delete") expect(edge.r2.size).toBeGreaterThan(1);
+      else expect([...edge.r2.keys()]).toEqual(["drills/123-1/providers/drill-10/keep"]);
+      expect(fake.requests.some(r => r.key.includes("drill-10-") && r.key.includes("checkpoint-segments/"))).toBe(true);
+      verifyCleanup();
+    }, 30_000);
 
   it("withholds proof and cleans both stores after a damaged checkpoint", async () => {
     fail = "checkpoint";

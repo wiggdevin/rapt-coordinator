@@ -125,9 +125,13 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-The `all` job runs provider drills **01, 02, 03, 05, 06 and 07** on R2 and B2.
-Drill 01 also uses Vercel. Drills 03 and 05 use disposable Postgres.
-The gate reports four missing proofs even if all six pass. The runner
+The `all` job runs provider drills **01, 02, 03, 05, 06, 07 and 10** on R2 and B2.
+Drill 01 also uses Vercel. Drills 03, 05 and 10 use disposable Postgres.
+Drill 10 publishes restored cards under a fresh `drill-10/` prefix in
+`R2_BUCKET_EDGE`, verifies withdrawals and downloads the allowed bundles
+from `EDGE_PUBLIC_BASE_URL` to check their hashes. It clears that prefix
+before recording proof. The child has 60 seconds and uses disposable keys.
+The gate reports three missing proofs even if all seven pass. The runner
 uses a separate prefix per drill below `drills/<run-id>-<attempt>/providers/`.
 It deletes objects and B2 versions and verifies both inventories before
 writing proof. Cleanup does not run after cancellation or timeout. Check

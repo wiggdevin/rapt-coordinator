@@ -13,7 +13,7 @@ beforeEach(() => {
   vi.stubEnv("SUITE", "all");
   vi.stubEnv("RAPT_ENVIRONMENT", "staging");
   for (const key of ["RAPT_STORE_PREFIX", "CLOUDFLARE_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY",
-    "R2_BUCKET_EDGE", "EDGE_MANIFEST_SIGNING_KEY", "R2_BUCKET_MEDIA", "PRODIGI_API_KEY", "PRODIGI_BASE_URL",
+    "R2_BUCKET_EDGE", "EDGE_PUBLIC_BASE_URL", "R2_BUCKET_MEDIA", "PRODIGI_API_KEY", "PRODIGI_BASE_URL",
     "GITHUB_OUTPUT", "WITNESS_B_SECRET_ACCESS_KEY"]) vi.stubEnv(key, "synthetic");
 });
 afterEach(() => {
@@ -27,7 +27,7 @@ it.each(["edge", "deletion"] as const)("isolates the %s child and counts its req
   writeFileSync("rapt-private/dist/drills/" + task + ".js", `
     const env = process.env;
     if (env.GITHUB_OUTPUT || env.WITNESS_B_SECRET_ACCESS_KEY || !env.R2_BUCKET_${task === "edge" ? "EDGE" : "MEDIA"}
-        || env.${task === "edge" ? "PRODIGI_API_KEY" : "EDGE_MANIFEST_SIGNING_KEY"}) process.exit(1);
+        || env.${task === "edge" ? "PRODIGI_API_KEY" : "EDGE_PUBLIC_BASE_URL"}) process.exit(1);
     const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
     console.log(JSON.stringify({ requests: 3, result }));
   `);
