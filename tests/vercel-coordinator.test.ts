@@ -582,7 +582,7 @@ function publication() {
     rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
     activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
   });
-  return { fake, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+  return { fake, logA, witnessB, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
 }
 
 it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
@@ -943,5 +943,146 @@ describe("conditional shell dispatch journal", () => {
     };
     await expect(journal.advance(held, "CANCELLING")).rejects.toBeInstanceOf(StorageUnavailableError);
     expect((await journal.read())?.lease.lease_generation).toBe(2);
+  });
+});
+
+describe("fenced rollback retries", () => {
+  async function setup() {
+    const f = await heldMutation("PROMOTE");
+    const params = {
+      newHolderId: "operator", newTokenId: "operator-id", newToken: "tok-new",
+      rollbackTargetDeploymentId: "dpl-A", rollbackTargetShellVersion: "1.0.0",
+      primaryDbRecovered: true, primary: f.primary, activeEditionMinShellVersions: [] as string[],
+      pollIntervalMs: 0, retryBackoffMs: 0,
+    };
+    const retry = () => new SerializedShellCoordinator("fixture", f.provider, f.logA, f.ledger)
+      .recoverOrEmergencyRollback(params);
+    return { ...f, params, retry };
+  }
+
+  it("persists five proven refusals and retries the same target and epoch under a fresh generation", async () => {
+    const f = await setup();
+    f.provider.rollback409Count = 5;
+    await expect(f.retry()).rejects.toThrow(/repeatedly returned 409/);
+    const held = (await f.coord.readLease())!.lease;
+    expect(held.dispatch).toMatchObject({ phase: "REJECTED", refusals: Array(5).fill(409) });
+    f.params.rollbackTargetDeploymentId = "other";
+    await expect(f.retry()).rejects.toBeInstanceOf(PreconditionFailedError);
+    f.params.rollbackTargetDeploymentId = "dpl-A";
+    f.params.activeEditionMinShellVersions = ["2.0.0"];
+    await expect(f.retry()).rejects.toBeInstanceOf(IncompatibleShellError);
+    f.params.activeEditionMinShellVersions = [];
+    f.provider.productionDeploymentId = "other";
+    await expect(f.retry()).rejects.toThrow(/baseline changed/);
+    f.provider.productionDeploymentId = "dpl-B";
+    const send = f.provider.rollback.bind(f.provider);
+    f.provider.rollback = async (...args) => {
+      const current = (await f.coord.readLease())!.lease;
+      expect(current.lease_generation).toBe(held.lease_generation + 1);
+      expect(current.intent).toEqual(held.intent);
+      expect(current.dispatch?.phase).toBe("DISPATCHING");
+      return send(...args);
+    };
+    await expect(f.retry()).resolves.toMatchObject({ newEpoch: 2, opId: "held-op" });
+    expect(f.provider.rollbackCalls).toEqual(Array(6).fill("dpl-A"));
+    expect(await f.coord.readLease()).toBeNull();
+  });
+
+  it("reuses the pending operation and witnesses it before pointers and dispatch", async () => {
+    const f = await setup();
+    const record = f.witnessB.commitHead.bind(f.witnessB);
+    f.witnessB.commitHead = async (head, proof) => {
+      if (head.epoch === 2) throw new StorageUnavailableError("offline");
+      return record(head, proof);
+    };
+    const pointers = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback").mockImplementation(async () => {
+      expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("EPOCH_WITNESSED");
+      const state = await f.ledger.reconstruct();
+      expect(state.witnessedSeq).toBe(state.logASeq);
+      expect(f.provider.rollbackCalls).toEqual([]);
+    });
+    await expect(f.retry()).rejects.toThrow(/NOT confirmed by Witness B/);
+    expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({
+      phase: "EPOCH_PENDING", context: { epoch_op_id: "epoch-inc-2-held" },
+    });
+    expect(pointers).not.toHaveBeenCalled();
+    const before = await f.logA.list("log/");
+    f.witnessB.commitHead = record;
+    await expect(f.retry()).resolves.toMatchObject({ newEpoch: 2 });
+    expect(await f.logA.list("log/")).toEqual(before);
+    expect(pointers).toHaveBeenCalledTimes(1);
+    expect(f.provider.rollbackCalls).toEqual(["dpl-A"]);
+  });
+
+  it("retries a rejected credential but only polls after a failed settlement read", async () => {
+    const f = await setup();
+    const send = f.provider.rollback.bind(f.provider);
+    const rollback = vi.spyOn(f.provider, "rollback")
+      .mockRejectedValueOnce(new RevokedTokenError(403, "private response"))
+      .mockImplementationOnce(async (...args) => {
+        const result = await send(...args);
+        vi.spyOn(f.provider, "getSettlementInfo").mockRejectedValueOnce(new RevokedTokenError(401, "read"));
+        return result;
+      });
+    await expect(f.retry()).rejects.toBeInstanceOf(RevokedTokenError);
+    expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({ phase: "REJECTED", refusals: [403] });
+    await expect(f.retry()).rejects.toBeInstanceOf(RevokedTokenError);
+    expect((await f.coord.readLease())?.lease.dispatch).toMatchObject({ phase: "ACCEPTED", refusals: [403] });
+    await expect(f.retry()).resolves.toMatchObject({ newEpoch: 2 });
+    expect(rollback).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps an uncertain rollback frozen until the provider confirms settlement", async () => {
+    const f = await setup();
+    const send = vi.spyOn(f.provider, "rollback").mockRejectedValueOnce(new Error("timeout"));
+    await expect(f.retry()).rejects.toThrow("timeout");
+    const held = await f.coord.readLease();
+    expect(held?.lease.dispatch?.phase).toBe("DISPATCHING");
+    await expect(f.retry()).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(await f.coord.readLease()).toEqual(held);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("sweeps every rollback lease transition for crashes and lost receipts", async () => {
+    async function instrument(stop?: number, when?: "before" | "after" | "lost") {
+      const f = await setup();
+      const trace: string[] = [];
+      f.provider.rollback409Count = 1;
+      const write = f.logA.putIfMatch.bind(f.logA);
+      f.logA.putIfMatch = async (key, body, etag) => {
+        if (key !== SHELL_LEASE_KEY) return write(key, body, etag);
+        const lease = JSON.parse(body);
+        const fire = trace.push(lease.dispatch?.phase ?? lease.state) - 1 === stop;
+        if (fire && when === "before") throw new Error("stopped");
+        const result = await write(key, body, etag);
+        if (fire && when === "lost") throw new StorageUnavailableError();
+        if (fire && when === "after") throw new Error("stopped");
+        return result;
+      };
+      return { ...f, trace };
+    }
+    const control = await instrument();
+    await control.retry();
+    expect(control.trace).toContain("REJECTED");
+    expect(control.trace.at(-1)).toBe("released");
+    for (const index of control.trace.keys()) {
+      for (const when of ["before", "after", "lost"] as const) {
+        const f = await instrument(index, when);
+        if (when === "lost") await expect(f.retry()).resolves.toMatchObject({ status: "rolled_back" });
+        else await expect(f.retry()).rejects.toThrow("stopped");
+        expect(f.trace[index]).toBe(control.trace[index]);
+        const held = await f.coord.readLease();
+        if (held?.lease.dispatch?.phase === "DISPATCHING" && f.provider.productionDeploymentId === "dpl-B") {
+          const count = f.provider.rollbackCalls.length;
+          await expect(f.retry()).rejects.toBeInstanceOf(SettlementFreezeError);
+          expect(f.provider.rollbackCalls).toHaveLength(count);
+          expect(await f.coord.readLease()).toEqual(held);
+        } else if (held) {
+          await expect(f.retry()).resolves.toMatchObject({ status: "rolled_back", newEpoch: 2 });
+          expect(await f.coord.readLease()).toBeNull();
+        }
+        expect(f.provider.rollbackCalls.length).toBeLessThanOrEqual(2);
+      }
+    }
   });
 });
