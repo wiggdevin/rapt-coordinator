@@ -35,6 +35,8 @@ export interface PrintAttempt {
   redriven?: boolean;
   reportWarning?(): void;
   beforeRequest(): Promise<void>;
+  /** Start HTTP synchronously under the final vendor cooldown check. */
+  dispatch?<T>(start: () => Promise<T>): Promise<T>;
 }
 
 /** Return the next poll time to continue reconciliation without an acknowledgement gap. */
