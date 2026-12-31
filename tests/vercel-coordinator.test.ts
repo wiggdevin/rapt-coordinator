@@ -4,7 +4,7 @@ import { releaseLease } from "../src/ledger/lease.js";
 import { fakeStores, runtime } from "./storage/fakes.js";
 import { describe, expect, it, vi } from "vitest";
 import {
-  IncompatibleShellError, SHELL_LEASE_KEY,
+  HttpVercelApiClient, IncompatibleShellError, SHELL_LEASE_KEY,
   PrimaryPublicationAdapter,
   PublicationRejectedError,
   RevokedTokenError,
@@ -20,6 +20,35 @@ import {
   TwoPhaseLedger,
   sha256Hex,
 } from "../src/ledger/wal.js";
+
+describe("Vercel provider diagnostics", () => {
+  it.each([
+    ["promote", 401, "denied", RevokedTokenError],
+    ["rollback", 403, "invalid_token", RevokedTokenError],
+    ["promote", 403, "forbidden", Error],
+    ["read", 401, "denied", RevokedTokenError],
+    ["read", 403, "invalidToken", RevokedTokenError],
+    ["read", 500, "server error", Error],
+    ["read", 200, "malformed JSON", Error],
+    ["read", 200, '{"lastAliasRequest":{"jobStatus":"private-reply"}}', Error],
+  ] as const)("keeps raw replies out of %s errors (%i, %s)", async (action, status, body, errorClass) => {
+    const api = new HttpVercelApiClient("https://provider.invalid");
+    const value = body.startsWith("{") ? body : "private-reply " + body;
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(value, { status }));
+    try {
+      const request = action === "read"
+        ? api.getSettlementInfo("project", "fixture")
+        : api[action]("project", "target", "fixture");
+      const error = await request.then(() => null, e => e);
+      expect(error?.constructor).toBe(errorClass);
+      expect(error.message).not.toContain("private-reply");
+      if (status >= 400) expect(error.message).toContain(String(status));
+      if (errorClass === RevokedTokenError) expect(error.statusCode).toBe(status);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+});
 
 class FakeVercelApiClient implements VercelApiClient {
   public productionDeploymentId: string | null = "dpl-A";

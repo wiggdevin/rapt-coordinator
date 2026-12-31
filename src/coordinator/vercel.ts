@@ -67,14 +67,14 @@ export class HttpVercelApiClient implements VercelApiClient {
 
   private checkAuthError(status: number, body: string): void {
     if (status === 401) {
-      throw new RevokedTokenError(401, `Vercel rejected token (401): ${body.slice(0, 200)}`);
+      throw new RevokedTokenError(401, `Vercel rejected token (401)`);
     }
     if (status === 403) {
       const lower = body.toLowerCase();
       if (lower.includes("invalidtoken") || lower.includes("invalid_token")) {
-        throw new RevokedTokenError(403, `Vercel invalidToken (403): ${body.slice(0, 200)}`);
+        throw new RevokedTokenError(403, `Vercel invalidToken (403)`);
       }
-      throw new Error(`Vercel forbidden (403): ${body.slice(0, 200)}`);
+      throw new Error(`Vercel forbidden (403)`);
     }
   }
 
@@ -106,17 +106,22 @@ export class HttpVercelApiClient implements VercelApiClient {
     const body = await res.text();
     this.checkAuthError(res.status, body);
     if (!res.ok) {
-      throw new Error(`Vercel getSettlementInfo failed (${res.status}): ${body.slice(0, 200)}`);
+      throw new Error(`Vercel getSettlementInfo failed (${res.status})`);
     }
-    const json = JSON.parse(body) as {
-      targets?: { production?: { id?: string } };
-      lastAliasRequest?: unknown;
-    };
-    const lastAliasRequest = json.lastAliasRequest ? VercelAliasRequestSchema.parse(json.lastAliasRequest) : null;
-    return {
-      productionDeploymentId: json.targets?.production?.id ?? null,
-      lastAliasRequest,
-    };
+    try {
+      const json = JSON.parse(body) as {
+        targets?: { production?: { id?: string } };
+        lastAliasRequest?: unknown;
+      };
+      const lastAliasRequest = json.lastAliasRequest ? VercelAliasRequestSchema.parse(json.lastAliasRequest) : null;
+      return {
+        productionDeploymentId: json.targets?.production?.id ?? null,
+        lastAliasRequest,
+      };
+    } catch {
+      // JSON and schema errors can include excerpts of the provider response.
+      throw new Error("Invalid Vercel settlement response");
+    }
   }
 }
 
