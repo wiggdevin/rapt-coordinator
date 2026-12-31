@@ -9,8 +9,8 @@ Checked on 2026-12-31 against `main` `2e1e823`, PR 7 `d7afeb1` and PR 13
 No live suite was run and nothing was dispatched.
 
 **Expect red today.** No suite can pass on `main`. `live` waits for PR 13.
-`chaos` and `load` wait for PR 7 and for fixes to the guarantees it reports as
-unmet. `all` needs both (confirm after merge: PR 7, PR 13).
+`chaos` and `load` wait for PR 7, and some of its tests still fail (section 4).
+`all` needs both (confirm after merge: PR 7, PR 13).
 
 ## 1. Before the first dispatch
 
@@ -87,7 +87,7 @@ budgets": `gh run view <run-id> --attempt <attempt> --log-failed`
 | No PR 7 | `Missing <path>` for every drill and load file, and `no tests found (or all skipped)`. `load` adds `Missing or invalid load metrics`. The test steps themselves pass. |
 | PR 7 (confirm after merge: PR 7) | The 14 failed tests below, and `expected N passes, got M` for drills 1, 2, 4 and `findings`. |
 
-These 14 are the guarantee tests that PR 7 lists as failing.
+The 14, by file and test number:
 
 | File | Failed test numbers | Also prints |
 | --- | --- | --- |
