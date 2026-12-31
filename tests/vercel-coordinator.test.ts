@@ -794,7 +794,7 @@ function publication() {
     async isPointerActivatedAndApprovalConsumed() { return consumed; },
     async revertEditionPointersBeforeShellRollback() {},
   };
-  const forward = (minShellVersion = "1.0.0") => coord.executeForwardPublication({
+  const request = (minShellVersion = "1.0.0") => ({
     holderId: "owner", tokenId: "tok-old", token: "tok-old", opId: "forward", intentId: "intent",
     minShellVersion, publicationRev: 1, pollIntervalMs: 0, retryBackoffMs: 0, primary,
     approval: {
@@ -805,12 +805,13 @@ function publication() {
       nonce: "nonce", expires_at: new Date(Date.now() + 3600000).toISOString(), signature: "fixture",
     },
   });
+  const forward = (minimum?: string) => coord.executeForwardPublication(request(minimum));
   const recover = (adapter?: PrimaryPublicationAdapter, recovered = true) => coord.recoverOrEmergencyRollback({
     newHolderId: "owner", newTokenId: "tok-new", newToken: "tok-new", rollbackTargetDeploymentId: "dpl-A",
     rollbackTargetShellVersion: "1.0.0", primary: adapter, primaryDbRecovered: recovered, primaryPointerActivatedAndApprovalConsumed: true,
     activeEditionMinShellVersions: [], pollIntervalMs: 0, retryBackoffMs: 0,
   });
-  return { fake, logA, witnessB, ledger, provider, coord, primary, forward, recover, consumed: () => consumed };
+  return { fake, logA, witnessB, ledger, provider, coord, primary, request, forward, recover, consumed: () => consumed };
 }
 
 it.each(["success", "throws", "unconfirmed"])("holds the lease through withdrawn COMMIT activation (%s)", async mode => {
@@ -1648,12 +1649,11 @@ describe("standalone emergency rollback", () => {
     expect(await f.coord.readLease()).toBeNull();
   });
 
-  it.each(["compatibility", "unconfirmed", "offline"])("checks the ledger for %s after publication", async reason => {
+  it.each(["compatibility", "unconfirmed"])("checks the ledger for %s after publication", async reason => {
     const f = emergency();
     await f.forward(reason === "compatibility" ? "1.2.0" : "1.0.0");
     Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: 1 });
     if (reason === "unconfirmed") f.primary.isPointerActivatedAndApprovalConsumed = async () => false;
-    if (reason === "offline") f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
     await expect(f.run()).rejects.toBeInstanceOf(reason === "compatibility" ? IncompatibleShellError : SettlementFreezeError);
     expect(await f.coord.readLease()).toBeNull();
     expect(f.provider.rollbackCalls).toEqual([]);
@@ -1672,10 +1672,13 @@ describe("standalone emergency rollback", () => {
     expect(await f.coord.readLease()).toBeNull();
   });
 
-  it.each(["baseline", "expiry", "lease"])("stops on %s change after pointer reversion", async reason => {
+  it.each(["baseline", "expiry", "lease", "alias"])("stops on %s change after pointer reversion", async reason => {
     const f = emergency();
     f.primary.revertEditionPointersBeforeShellRollback = async () => {
       if (reason === "baseline") f.provider.productionDeploymentId = "other";
+      else if (reason === "alias") f.provider.lastAliasRequest = {
+        requestedAt: 100, jobStatus: "skipped", type: "promote", fromDeploymentId: "dpl-A", toDeploymentId: "dpl-B",
+      };
       else if (reason === "expiry") f.now.setTime(Date.parse(f.params.authorization.expires_at));
       else {
         const held = (await f.coord.readLease())!;
@@ -1683,19 +1686,258 @@ describe("standalone emergency rollback", () => {
       }
     };
     await expect(f.run()).rejects.toBeInstanceOf(reason === "expiry" ? PublicationRejectedError : SettlementFreezeError);
-    expect(await f.coord.readLease()).not.toBeNull();
+    if (reason === "lease") expect((await f.coord.readLease())?.lease.holder_id).toBe("successor");
+    else expect(await f.coord.readLease()).toBeNull();
     expect(f.provider.rollbackCalls).toEqual([]);
   });
 
-  it("keeps the lease and makes no POST if the epoch lacks a witness", async () => {
+  it.each(["source equals target", "invalid target version", "expires before acquisition"])("rejects %s", async reason => {
+    const f = emergency();
+    const auth = f.params.authorization;
+    const read = vi.spyOn(f.provider, "getSettlementInfo");
+    if (reason === "source equals target") f.params.rollbackTargetDeploymentId = auth.target_deployment_id = "dpl-A";
+    if (reason === "invalid target version") f.params.rollbackTargetShellVersion = auth.target_shell_version = "1.x";
+    if (reason === "expires before acquisition") read.mockImplementationOnce(async () => {
+      f.now.setTime(Date.parse(auth.expires_at));
+      return { productionDeploymentId: "dpl-A", lastAliasRequest: null };
+    });
+    await expect(f.run()).rejects.toBeInstanceOf(PublicationRejectedError);
+    expect(read).toHaveBeenCalledTimes(reason === "expires before acquisition" ? 1 : 0);
+    expect(await f.logA.get(SHELL_LEASE_KEY)).toBeNull();
+  });
+
+  it.each(["witness height", "orphaned decision", "pending commit"])("checks %s before any provider read", async reason => {
+    const f = emergency();
+    const state = await f.ledger.reconstruct();
+    if (reason === "witness height") state.logASeq++;
+    if (reason === "orphaned decision") state.orphanedDecisions.set("other", {
+      decision: "ABORT", op_id: "other", ref_intent_id: "intent", decided_at: f.now.toISOString(),
+    });
+    if (reason === "pending commit") state.pendingLogACommits.add("other");
+    vi.spyOn(f.ledger, "reconstruct").mockResolvedValueOnce(state);
+    f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
+    const read = vi.spyOn(f.provider, "getSettlementInfo");
+    await expect(f.run()).rejects.toBeInstanceOf(SettlementFreezeError);
+    expect(read).not.toHaveBeenCalled();
+    expect(await f.logA.get(SHELL_LEASE_KEY)).toBeNull();
+  });
+
+  for (const source of ["ledger", "caller"]) {
+    it.each(["v2.0.0", ">=2.0.0", "unknown", "1.x", "2.0.0"])(
+      `rejects ${source} minimum %s before contacting the provider`, async minimum => {
+        const f = emergency();
+        if (source === "ledger") {
+          await f.forward();
+          Object.assign(f.params.authorization, { source_deployment_id: "dpl-B", lease_generation: 2, expected_epoch: 1 });
+          const state = await f.ledger.reconstruct();
+          state.editions.get("ed")!.min_shell_version = minimum;
+          vi.spyOn(f.ledger, "reconstruct").mockResolvedValueOnce(state);
+        } else f.params.activeEditionMinShellVersions = [minimum];
+        const read = vi.spyOn(f.provider, "getSettlementInfo");
+        await expect(f.run()).rejects.toBeInstanceOf(IncompatibleShellError);
+        expect(read).not.toHaveBeenCalled();
+        expect(await f.coord.readLease()).toBeNull();
+      });
+  }
+
+  type Fixture = ReturnType<typeof emergency>;
+
+  async function retry(f: Fixture, loseReceipt: boolean) {
+    const state = await f.ledger.reconstruct();
+    Object.assign(f.params.authorization, {
+      lease_generation: 2, expected_epoch: state.epoch, expires_at: new Date(f.now.getTime() + 60_000).toISOString(),
+    });
+    if (loseReceipt) {
+      const send = f.provider.rollback.bind(f.provider);
+      vi.spyOn(f.provider, "rollback").mockImplementationOnce(async (...args) => {
+        await send(...args);
+        throw new Error("lost receipt");
+      });
+      await expect(f.run()).rejects.toThrow("lost receipt");
+      expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe("DISPATCHING");
+      await expect(f.open().recoverOrEmergencyRollback(successor("dpl-C", f.primary)))
+        .resolves.toMatchObject({ status: "rolled_back", newEpoch: state.epoch + 1 });
+    } else {
+      await expect(f.run()).resolves.toMatchObject({ status: "rolled_back", newEpoch: state.epoch + 1 });
+    }
+    expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+    expect(await f.coord.readLease()).toBeNull();
+  }
+
+  for (const loseReceipt of [false, true]) {
+    const finish = loseReceipt ? "takeover" : "standalone";
+    it.each(["provider read", "expiry", "epoch failure", "unwitnessed epoch", "pointer failure"])(
+      `releases on %s and finishes once via ${finish}`, async fault => {
+        const f = emergency();
+        const pointers = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback");
+        const record = f.ledger.recordRestriction.bind(f.ledger);
+        if (fault === "provider read") vi.spyOn(f.provider, "getSettlementInfo")
+          .mockResolvedValueOnce({ productionDeploymentId: "dpl-A", lastAliasRequest: null })
+          .mockRejectedValueOnce(new Error("provider read"));
+        if (fault === "expiry") vi.spyOn(f.ledger, "recordRestriction").mockImplementationOnce(async req => {
+          const result = await record(req);
+          f.now.setTime(Date.parse(f.params.authorization.expires_at));
+          return result;
+        });
+        if (fault === "epoch failure") vi.spyOn(f.ledger, "recordRestriction").mockRejectedValueOnce(new Error(fault));
+        if (fault === "unwitnessed epoch") f.fake.failWrites = true;
+        if (fault === "pointer failure") pointers.mockRejectedValueOnce(new Error(fault));
+        await expect(f.run()).rejects.toThrow(fault === "unwitnessed epoch" ? /NOT confirmed/ : fault === "expiry" ? /expired/ : fault);
+        expect(await f.coord.readLease()).toBeNull();
+        expect(f.provider.rollbackCalls).toEqual([]);
+        if (fault !== "pointer failure") expect(pointers).not.toHaveBeenCalled();
+        if (fault === "provider read") expect((await f.ledger.reconstruct()).epoch).toBe(0);
+        if (fault === "unwitnessed epoch") {
+          f.fake.failWrites = false;
+          await f.ledger.reconcilePendingDecisions(1);
+        }
+        await retry(f, loseReceipt);
+      });
+
+    it.each(["PREPARED", "EPOCH_PENDING", "EPOCH_WITNESSED"])(`ends a crash at %s and finishes once via ${finish}`, async phase => {
+      const f = emergency();
+      const paused = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const stop = async () => { paused.resolve(); await resume.promise; };
+      if (phase === "PREPARED") {
+        const baseline = { productionDeploymentId: "dpl-A", lastAliasRequest: null };
+        vi.spyOn(f.provider, "getSettlementInfo").mockResolvedValueOnce(baseline)
+          .mockImplementationOnce(async () => { await stop(); return baseline; });
+      } else if (phase === "EPOCH_PENDING") {
+        const record = f.ledger.recordRestriction.bind(f.ledger);
+        vi.spyOn(f.ledger, "recordRestriction").mockImplementationOnce(async req => {
+          const result = await record(req);
+          await stop();
+          return result;
+        });
+      } else vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback").mockImplementationOnce(stop);
+      const delayed = f.run();
+      await paused.promise;
+      expect((await f.coord.readLease())?.lease.dispatch?.phase).toBe(phase);
+      await expect(f.open().recoverOrEmergencyRollback(successor("dpl-C", f.primary)))
+        .resolves.toMatchObject({ status: "released_unsent" });
+      await retry(f, loseReceipt);
+      resume.resolve();
+      await expect(delayed).rejects.toThrow();
+      expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+    });
+  }
+
+  it("never repeats an uncertain POST without a positive read", async () => {
+    const f = emergency();
+    const send = vi.spyOn(f.provider, "rollback").mockRejectedValueOnce(new Error("uncertain"));
+    await expect(f.run()).rejects.toThrow("uncertain");
+    const held = await f.coord.readLease();
+    expect(held?.lease.dispatch?.phase).toBe("DISPATCHING");
+    await expect(f.open().recoverOrEmergencyRollback(successor("dpl-C", f.primary))).rejects.toThrow(/did not settle/);
+    await expect(f.run()).rejects.toThrow(/lease held/);
+    expect(await f.coord.readLease()).toEqual(held);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("persists each dispatch attempt and settlement before release", async () => {
+    const f = emergency();
+    f.provider.rollback409Count = 1;
+    const writes = vi.spyOn(f.logA, "putIfMatch");
+    await f.run();
+    const phases = writes.mock.calls.filter(([key]) => key === SHELL_LEASE_KEY)
+      .map(([, body]) => JSON.parse(body).dispatch?.phase ?? JSON.parse(body).state);
+    expect(phases).toEqual(["EPOCH_PENDING", "EPOCH_WITNESSED", "DISPATCHING", "REJECTED",
+      "DISPATCHING", "ACCEPTED", "SETTLED", "released"]);
+  });
+
+  it("ends an exhausted conflict retry without guessing settlement or reusing authorization", async () => {
+    const f = emergency();
+    f.provider.rollback409Count = 5;
+    await expect(f.run()).rejects.toThrow(/409/);
+    expect((await f.coord.readLease())?.lease.dispatch?.refusals).toEqual([409, 409, 409, 409, 409]);
+    await expect(f.open().recoverOrEmergencyRollback(successor("dpl-C", f.primary)))
+      .resolves.toMatchObject({ status: "released_refused" });
+    await expect(f.run()).rejects.toBeInstanceOf(PublicationRejectedError);
+    expect(f.provider.rollbackCalls).toHaveLength(5);
+  });
+
+  it("preserves deferred pointers after a lost offline receipt until an adapter is available", async () => {
     const f = emergency();
     f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
-    const record = f.ledger.recordRestriction.bind(f.ledger);
-    vi.spyOn(f.ledger, "recordRestriction").mockImplementationOnce(async req => ({
-      ...await record(req), witnessed: false as const,
-    }));
-    await expect(f.run()).rejects.toThrow(/NOT confirmed/);
-    expect(await f.coord.readLease()).not.toBeNull();
-    expect(f.provider.rollbackCalls).toEqual([]);
+    const send = f.provider.rollback.bind(f.provider);
+    vi.spyOn(f.provider, "rollback").mockImplementationOnce(async (...args) => {
+      await send(...args);
+      throw new Error("lost receipt");
+    });
+    await expect(f.run()).rejects.toThrow("lost receipt");
+    await expect(f.open().recoverOrEmergencyRollback({ ...successor("dpl-C"), primaryDbRecovered: true }))
+      .resolves.toMatchObject({ status: "rolled_back", pointersPending: true });
+    expect(JSON.parse((await f.logA.get(SHELL_LEASE_KEY))!.body).pointers_pending_epoch).toBe(1);
+    expect(f.provider.rollbackCalls).toEqual(["dpl-C"]);
+  });
+
+  function publish(f: Fixture, revision: number, epoch = 1) {
+    const req = f.request();
+    req.opId = req.intentId = `forward-${revision}`;
+    req.publicationRev = req.approval.release_rev = revision;
+    req.approval.deployment_id = `deploy-${revision}`;
+    req.approval.approval_id = `approval-${revision}`;
+    req.approval.release_epoch = epoch;
+    return f.coord.executeForwardPublication(req);
+  }
+
+  async function publishedTwice() {
+    const f = emergency();
+    vi.spyOn(f.primary, "isPointerActivatedAndApprovalConsumed").mockResolvedValue(true);
+    await publish(f, 1);
+    await publish(f, 2);
+    Object.assign(f.params.authorization, { source_deployment_id: "deploy-2", lease_generation: 3, expected_epoch: 1 });
+    expect((await f.ledger.reconstruct()).consumedApprovals.size).toBe(2);
+    return f;
+  }
+
+  it.each([true, false])("checks only the current edition online (approval present %s)", async present => {
+    const f = await publishedTwice();
+    const state = await f.ledger.reconstruct();
+    if (!present) delete state.editions.get("ed")!.approval_id;
+    vi.spyOn(f.ledger, "reconstruct").mockResolvedValueOnce(state);
+    const check = vi.mocked(f.primary.isPointerActivatedAndApprovalConsumed).mockClear();
+    const revert = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback");
+    await expect(f.run()).resolves.toMatchObject({ status: "rolled_back" });
+    expect(check.mock.calls).toEqual(present ? [["approval-2"]] : []);
+    expect(revert).toHaveBeenCalledWith(2);
+  });
+
+  it("allows offline rollback after two publications and reverts once before the next publication", async () => {
+    const f = await publishedTwice();
+    const check = vi.mocked(f.primary.isPointerActivatedAndApprovalConsumed).mockClear();
+    const revert = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback");
+    const validate = vi.spyOn(f.primary, "validatePreconditions");
+    f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
+    await expect(f.run()).resolves.toMatchObject({ status: "rolled_back", pointersPending: true, newEpoch: 2 });
+    expect(check).not.toHaveBeenCalled();
+    expect(revert).not.toHaveBeenCalled();
+    expect(await f.coord.readLease()).toBeNull();
+    const marker = await f.logA.get(SHELL_LEASE_KEY);
+    expect(JSON.parse(marker!.body)).toMatchObject({ state: "released", generation: 3, pointers_pending_epoch: 2 });
+    await expect(f.coord.executeForwardPublication({ ...f.request(), primary: undefined! })).rejects.toThrow(/reconciliation/);
+    expect(await f.logA.get(SHELL_LEASE_KEY)).toEqual(marker);
+    await publish(f, 3, 2);
+    expect(revert).toHaveBeenCalledWith(2);
+    expect(revert).toHaveBeenCalledBefore(validate);
+    await publish(f, 4, 2);
+    expect(revert).toHaveBeenCalledOnce();
+  });
+
+  it.each(["takeover", "online rollback"])("retries failed reconciliation before %s", async path => {
+    const f = emergency();
+    f.params.authorization.primary_available = f.params.primaryDbRecovered = false;
+    await f.run();
+    f.params.authorization.primary_available = f.params.primaryDbRecovered = true;
+    const revert = vi.spyOn(f.primary, "revertEditionPointersBeforeShellRollback").mockRejectedValueOnce(new Error("offline"));
+    const next = () => path === "takeover" ? f.recover(f.primary) : f.run();
+    const marker = await f.logA.get(SHELL_LEASE_KEY);
+    await expect(next()).rejects.toThrow("offline");
+    expect(await f.logA.get(SHELL_LEASE_KEY)).toEqual(marker);
+    await expect(next()).rejects.toThrow(path === "takeover" ? /No active/ : /mismatched/);
+    expect(revert.mock.calls).toEqual([[1], [1]]);
+    expect(JSON.parse((await f.logA.get(SHELL_LEASE_KEY))!.body)).toMatchObject({ state: "released", generation: 1 });
+    expect(JSON.parse((await f.logA.get(SHELL_LEASE_KEY))!.body)).not.toHaveProperty("pointers_pending_epoch");
   });
 });

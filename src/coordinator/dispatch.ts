@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { ExternalShellLeaseSchema, type ExternalShellLease, type ShellMutationIntent } from "../contract/jan-v1-contract.js";
 import { writeLease, releasedGeneration, releaseLease } from "../ledger/lease.js";
 import { PreconditionFailedError, type ConditionalObjectStore, type StoredObject } from "../ledger/wal.js";
@@ -8,6 +9,27 @@ export type Dispatch = NonNullable<ExternalShellLease["dispatch"]>;
 type Phase = Dispatch["phase"];
 type Owner = { holderId: string; tokenId: string; ttlMs?: number };
 type Vacancy = { generation: number; etag?: string };
+
+// Only the shell lock has a deferred pointer obligation. Other lease readers
+// must reject this marker until the primary has reconciled the epoch.
+const pendingMarker = z.object({
+  state: z.literal("released"), generation: z.number().int().safe().positive(), nonce: z.string().regex(/\S/),
+  pointers_pending_epoch: z.number().int().safe().positive(),
+}).strict();
+
+function pendingPointers(stored: StoredObject) {
+  try {
+    return pendingMarker.safeParse(JSON.parse(stored.body)).data;
+  } catch {
+    return undefined; // releasedGeneration validates malformed markers.
+  }
+}
+
+export function emergencyReleaseStatus({ lease: { dispatch } }: Held) {
+  if (dispatch?.context.kind !== "emergency") return;
+  if (dispatch.phase === "REJECTED") return "released_refused" as const;
+  if (["PREPARED", "EPOCH_PENDING", "EPOCH_WITNESSED"].includes(dispatch.phase)) return "released_unsent" as const;
+}
 
 const successors: Record<Phase, Phase[]> = {
   PREPARED: ["EPOCH_PENDING", "DISPATCHING", "CANCELLING"],
@@ -29,7 +51,7 @@ export class ShellJournal {
 
   async read(): Promise<Held | null> {
     const stored = await this.store.get(SHELL_LEASE_KEY);
-    if (!stored || releasedGeneration(stored.body) !== null) return null;
+    if (!stored || pendingPointers(stored) || releasedGeneration(stored.body) !== null) return null;
     const lease = ExternalShellLeaseSchema.parse(JSON.parse(stored.body));
     if (lease.dispatch && lease.dispatch.project_id !== this.project) {
       throw new PreconditionFailedError("Lease belongs to another project");
@@ -42,9 +64,20 @@ export class ShellJournal {
   }
 
   vacancy(prior: StoredObject | null): Vacancy {
+    if (prior && pendingPointers(prior)) throw new PreconditionFailedError("Primary pointer reconciliation required");
     const generation = prior ? releasedGeneration(prior.body) : 0;
     if (generation === null) throw new PreconditionFailedError("Shell lease held");
     return { generation, etag: prior?.etag };
+  }
+
+  async reconcilePointers(primary?: { revertEditionPointersBeforeShellRollback(epoch: number): Promise<void> }) {
+    const stored = await this.snapshot();
+    if (!stored) return;
+    const marker = pendingPointers(stored);
+    if (!marker) return;
+    if (!primary) throw new PreconditionFailedError("Primary pointer reconciliation required");
+    await primary.revertEditionPointersBeforeShellRollback(marker.pointers_pending_epoch);
+    await releaseLease(this.store, SHELL_LEASE_KEY, marker.generation, stored.etag);
   }
 
   private async save(value: ExternalShellLease, etag?: string): Promise<Held> {
@@ -102,10 +135,20 @@ export class ShellJournal {
     return this.save({ ...held.lease, dispatch }, held.etag);
   }
 
-  release(held: Held) {
+  endIdleEmergency(held: Held) {
+    if (!emergencyReleaseStatus(held)) throw new PreconditionFailedError("Emergency request may be in flight");
+    return releaseLease(this.store, SHELL_LEASE_KEY, held.lease.lease_generation, held.etag);
+  }
+
+  release(held: Held, pointersPendingEpoch?: number) {
     const phase = held.lease.dispatch?.phase;
     if (phase && phase !== "SETTLED" && phase !== "CANCELLING") {
       throw new PreconditionFailedError("Cannot release an unresolved dispatch");
+    }
+    if (pointersPendingEpoch !== undefined) {
+      return writeLease(this.store, SHELL_LEASE_KEY, {
+        state: "released", generation: held.lease.lease_generation, pointers_pending_epoch: pointersPendingEpoch,
+      }, held.etag);
     }
     return releaseLease(this.store, SHELL_LEASE_KEY, held.lease.lease_generation, held.etag);
   }
