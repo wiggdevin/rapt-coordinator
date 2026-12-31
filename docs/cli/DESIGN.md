@@ -325,8 +325,11 @@ entry 1 and the entry below the range, and reports a gap without them. Duplicate
 and everything else outside the range are then listed as unchecked. A range that
 checks no entry is `unknown`.
 
-**The audit fence.** The ledger leaves `audit/fence.json` when a check has
-failed, and publishes nothing until a full `audit()` passes. Every command reads
+**The audit fence.** When a signed checkpoint window fails an integrity check,
+the ledger reports a `window-integrity` event with the checkpoint proposal
+sequence and replays the full chain from genesis.
+A clean replay returns the verified state, while a confirmed integrity failure
+raises `audit/fence.json` until a successful explicit audit clears it. Every command reads
 it before it runs and reports `audit_fence_present`, so `freeze explain` says
 `ledger_fail_closed`. A fence that cannot be read is `unknown`.
 

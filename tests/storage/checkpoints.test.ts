@@ -822,7 +822,9 @@ for (const fault of ["missing locator", "wrong hash", "absent sequences", "older
         await expect(result).resolves.toBe(expected[operation]);
         expect(fake.r2.has("run/audit/fence.json")).toBe(false);
       }
-      expect(events).toContainEqual(expect.objectContaining({ kind: "read" }));
+      if (fault === "damaged segment") {
+        expect(events).toContainEqual({ kind: "window-integrity", sequence: 2, size: 0 });
+      } else expect(events).toContainEqual(expect.objectContaining({ kind: "read" }));
     });
 }
 
@@ -857,7 +859,9 @@ it.each(["missing segment", "damaged segment", "checkpoint payload", "suffix dec
     const result = await open().ledger.recordRestriction({ ...restrict, op_id: "new" });
     expect(result.witnessed).toBe(true);
     expect(JSON.parse(fake.r2.get("run/" + entryKey(6))!.body)).toMatchObject({ kind: "RESTRICT", op_id: "new" });
-    expect(events).toEqual(fault === "pending marker" ? [] : [{ kind: "read", sequence: 0, size: 0 }]);
+    if (fault === "pending marker") expect(events).toEqual([]);
+    else if (fault === "403") expect(events).toEqual([{ kind: "read", sequence: 0, size: 0 }]);
+    else expect(events).toEqual([{ kind: "window-integrity", sequence: 2, size: 0 }]);
   });
 
 it.each([StorageAuthError, StorageResponseError, UnsupportedConditionalError, StorageUnavailableError])(
