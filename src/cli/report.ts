@@ -44,7 +44,7 @@ const REPORT = z.object({
   environment: z.enum(["staging", "production", "local"]).nullable(),
   status: z.enum(["ok", "finding", "unknown", "usage"]),
   exit_code: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(64)]),
-  data: z.record(z.unknown()),
+  data: z.record(z.string(), z.unknown()),
   findings: ISSUES,
   unknowns: ISSUES,
   unchecked: z.array(LINE).max(ROW_LIMIT),
