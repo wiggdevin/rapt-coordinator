@@ -149,9 +149,10 @@ Both mutation locks (the external lease and the primary's lock on the same
 intent) stay held until the last step.
 
 1. Affected playback, printing, media access and new grants stay blocked.
-2. The old holder is fenced. Its process is confirmed gone, and the owner has
-   revoked its Vercel token (the lease names its `token_id`), by human-only
-   Vercel admin access.
+2. The old holder is fenced. Its process is confirmed gone. The Lead or the
+   owner has deleted its Vercel token (the lease names its `token_id`)
+   [by hand](README.md#revoking-a-secret-by-hand), and the old token is proven
+   refused. If that cannot be shown, the old holder is not fenced.
 3. The exact prior intent has
    [positively settled](#what-a-protected-inspection-must-show) and Vercel shows
    no promote or rollback running. If not, stop here and escalate.
