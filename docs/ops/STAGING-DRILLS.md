@@ -45,6 +45,12 @@ all four values before preflight. An unconditional step immediately after live
 storage deletes the private key file, even if the tests fail. The artifact
 scan removes the remaining files and screens for those values, private PEM
 markers and the Ed25519 private key format header.
+
+The private checkout and build finish before the checkpoint key file is created.
+The pinned drill scripts still run as the same user and use the same R2 key
+pair as the runner. Filtering the child environment does not isolate files or
+enforce separate bucket permissions.
+
 Live tests use fresh prefixes and need no stored signing key or persistent
 ledger identity. The simulated tests receive no credentials.
 In chaos and load, `RAPT_LIVE_STAGING=1` makes known defects run as tests of

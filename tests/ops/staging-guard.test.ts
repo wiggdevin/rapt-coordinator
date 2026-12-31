@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("a315d42e41142781fe6326af79a434473d3c036d3e7840f090bb4946b237cf38");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("9e5b3410d27feae12ca6b196025b19f75108e922edc39c00d63b84090c7c61fe");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -216,6 +216,17 @@ function privateRevision(yaml: string) {
   return step?.match(/^          ref: ([a-f0-9]{40})$/m)?.[1];
 }
 
+it("pins every workflow action to exactly 40 hexadecimal digits", () => {
+  for (const file of readdirSync(".github/workflows").filter(name => name.endsWith(".yml"))) {
+    const yaml = readFileSync(join(".github/workflows", file), "utf8");
+    for (const line of yaml.split("\n")) {
+      if (/^\s*(?:-\s*)?["']?uses["']?\s*:/.test(line)) {
+        expect(line, file).toMatch(/:\s*["']?[^\s@]+@[a-f0-9]{40}["']?\s*(?:#.*)?$/i);
+      }
+    }
+  }
+});
+
 it("pins the second checkout to a full commit for all only", () => {
   const revision = privateRevision(workflow);
   expect(revision).toBeDefined();
@@ -226,6 +237,7 @@ it("pins the second checkout to a full commit for all only", () => {
   expect(steps).toHaveLength(2);
   for (const step of steps) expect(step).toContain("if: inputs.suite == 'all'");
   expect(steps[0]).toContain("persist-credentials: false");
+  expect(workflow.indexOf("Build drill libraries")).toBeLessThan(workflow.indexOf("live-settings.sh create"));
   expect(steps[1]).toContain("npm ci --ignore-scripts\n          npm run build");
 });
 
