@@ -109,7 +109,7 @@ it("a warm reinstatement cannot beat an outage withdrawal", async () => {
   expect((await open().reconstruct()).withdrawnEditions.has("ed")).toBe(true);
 });
 
-it.each(["missing", "different", "unwitnessed"])("refuses an orphan COMMIT with %s proposal before append", async (kind) => {
+it.each(["missing", "different", "unwitnessed"])("refuses to sign a COMMIT with %s proposal", async (kind) => {
   const { ledger, fake } = fixture();
   if (kind === "different") await ledger.proposeGrant({ ...pointer, op_id: "other" });
   if (kind === "unwitnessed") {
@@ -117,10 +117,12 @@ it.each(["missing", "different", "unwitnessed"])("refuses an orphan COMMIT with 
     await expect(ledger.proposeGrant(pointer)).rejects.toThrow();
     fake.failWrites = false;
   }
-  await ledger.writeAtomicDecision({ op_id: "publish", decision: "COMMIT", ref_seq: 1 });
   const log = () => [...fake.r2.keys()].filter(k => k.startsWith("log/"));
   const before = log();
-  await expect(ledger.reconcilePendingDecisions(1)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  await expect(ledger.writeAtomicDecision({ op_id: "publish", decision: "COMMIT", ref_seq: 1 }))
+    .rejects.toBeInstanceOf(PreconditionFailedError);
+  expect(fake.r2.has(decisionKey("publish"))).toBe(false);
+  expect((await ledger.reconcilePendingDecisions(1)).drivenCommits).toEqual([]);
   expect(log()).toEqual(before);
 });
 
@@ -191,6 +193,15 @@ it("reports a 503 cache write without failing the witnessed checkpoint", async (
   expect((await open().reconstruct()).witnessedSeq).toBe(2);
 });
 
+it("keeps a valid bundle when an uncached decision has invalid proof", async () => {
+  const { ledger, fake, open, events } = fixture();
+  await ledger.writeBaselineCheckpoint(1, "base");
+  fake.r2.set(decisionKey("unknown"), { body: "{}", etag: '"new"' });
+  events.length = 0;
+  expect((await open().reconstruct()).logASeq).toBe(2);
+  expect(events.map(e => e.kind)).toEqual(["decision-proof"]);
+});
+
 it.each(["corrupt", "missing", "format", "anchor"])("falls back to full reads on %s cache", async kind => {
   const { ledger, fake, cipher, open, events } = fixture();
   await ledger.recordRestriction(withdraw);
@@ -244,12 +255,13 @@ it.each(["sync", "async"])("reports an oversized cache and ignores a broken %s a
   expect(fake.requests.some(r => r.key.startsWith("checkpoints/"))).toBe(false);
 });
 
-it("checks all orphan references before repairing the first", async () => {
+it("refuses an unmatched ABORT without preventing an intent ABORT", async () => {
   const { ledger, fake } = fixture();
   await ledger.writeAtomicDecision({ op_id: "a", decision: "ABORT", ref_intent_id: "intent" });
-  await ledger.writeAtomicDecision({ op_id: "b", decision: "ABORT", ref_seq: 1 });
-  await expect(ledger.reconcilePendingDecisions(1)).rejects.toBeInstanceOf(RecoveryFailClosedError);
-  expect(fake.r2.has(entryKey(1))).toBe(false);
+  await expect(ledger.writeAtomicDecision({ op_id: "b", decision: "ABORT", ref_seq: 1 }))
+    .rejects.toBeInstanceOf(PreconditionFailedError);
+  expect((await ledger.reconcilePendingDecisions(1)).drivenAborts).toEqual(["a"]);
+  expect(fake.r2.has(decisionKey("b"))).toBe(false);
 });
 
 it("refuses a changed orphan even if only the raw mutex hash changes", async () => {
@@ -262,7 +274,7 @@ it("refuses a changed orphan even if only the raw mutex hash changes", async () 
     fake.r2.get(decisionKey(id))!.body += " ";
     return get(id);
   };
-  await expect(ledger.reconcilePendingDecisions(1)).rejects.toThrow(/changed/);
+  expect(await ledger.reconcilePendingDecisions(1)).toEqual({ drivenCommits: [], drivenAborts: [] });
   expect(fake.r2.has(entryKey(2))).toBe(false);
 });
 
@@ -374,7 +386,7 @@ it("requires exactly one ABORT reference", async () => {
   const { ledger, logA } = fixture();
   await logA.putIfAbsent(decisionKey("op"), JSON.stringify({ op_id: "op", decision: "ABORT", ref_seq: 1,
     ref_intent_id: "i", decided_at: runtime.now().toISOString() }));
-  await expect(ledger.getDecision("op")).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(await ledger.getDecision("op")).toBeNull();
 });
 
 it("rejects duplicate restrictions from an earlier epoch", async () => {
@@ -405,7 +417,8 @@ it.each(["proposal", "decision"])("checks missing predecessor %s before witness 
   }
   fake.failWrites = false;
   fake.requests.length = 0;
-  await expect(ledger.recordRestriction(withdraw)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  if (kind === "decision") expect((await ledger.recordRestriction(withdraw)).witnessed).toBe(false);
+  else await expect(ledger.recordRestriction(withdraw)).rejects.toBeInstanceOf(RecoveryFailClosedError);
   expect(fake.requests.some(r => r.witness && r.method === "PUT")).toBe(false);
 });
 
