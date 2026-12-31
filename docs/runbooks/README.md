@@ -89,6 +89,7 @@ once. Do not copy a replacement to your machine.
 | Failing webhooks, a paid order not marked, a refunded or disputed card still playing | [Webhook backlog](webhook-backlog.md) |
 | A storage key is leaked, expiring or rejected | [Storage credential rotation](storage-credential-rotation.md) |
 | A red "Staging drills" run | [A failed staging drill](failed-staging-drill.md) |
+| The staging drills are about to run for the first time | [First staging drill day](first-staging-drill-day.md) |
 
 ## Inspecting the ledger
 
