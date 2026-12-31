@@ -7,7 +7,7 @@ import {
 export * from "./stripe.js";
 export * from "./prodigi.js";
 
-/** unverified-live (provisional) — first promote may lack a previous deployment. */
+/** @provisional unverified-live — first promote may lack a previous deployment. */
 export const VercelSettlementRequestSchema = VercelAliasRequestSchema.extend({
   fromDeploymentId: NonEmptyString.nullable(),
   toDeploymentId: NonEmptyString,
@@ -15,7 +15,7 @@ export const VercelSettlementRequestSchema = VercelAliasRequestSchema.extend({
 }).refine(r => r.type === "promote" || r.fromDeploymentId !== null, "Rollback needs a source");
 export type VercelSettlementRequest = z.infer<typeof VercelSettlementRequestSchema>;
 
-/** unverified-live (provisional) — require the legacy key without trusting its value. */
+/** @provisional unverified-live — require the legacy key without trusting its value. */
 export const VercelProjectSchema = z.object({
   lastAliasRequest: VercelSettlementRequestSchema.nullable(),
   lastRollbackTarget: z.unknown().refine(value => value !== undefined, "Missing legacy key").transform(() => null),
@@ -33,7 +33,7 @@ export const VercelProjectSchema = z.object({
 });
 export type VercelProject = z.infer<typeof VercelProjectSchema>;
 
-/** unverified-live (provisional) — a generic 403 is insufficient evidence of revocation. */
+/** @provisional unverified-live — a generic 403 is insufficient evidence of revocation. */
 export const VercelInvalidTokenSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal(401), error: z.object({
     code: NonEmptyString, invalidToken: z.boolean().optional(),
@@ -47,9 +47,11 @@ export type VercelInvalidToken = z.infer<typeof VercelInvalidTokenSchema>;
 const HttpsUrl = PrintJobSchema.shape.artwork_url;
 const Timestamp = WitnessRecordSchema.shape.updated_at;
 
+/** @provisional Superseded flat shape. */
 export const EditionStatusSchema = z.enum(["active", "withdrawn"]);
 export type EditionStatus = z.infer<typeof EditionStatusSchema>;
 
+/** @provisional Superseded flat shape. */
 export const EditionPointerSchema = z.object({
   edition_id: NonEmptyString,
   design_id: NonEmptyString,
@@ -64,7 +66,7 @@ export const EditionPointerSchema = z.object({
 });
 export type EditionPointer = z.infer<typeof EditionPointerSchema>;
 
-/** provisional (superseded flat shape) — signed entitlement and tombstone manifest. */
+/** @provisional Superseded flat entitlement and tombstone manifest. */
 export const SignedEdgeManifestSchema = z.object({
   manifest_version: z.literal(1),
   ledger_seq: z.number().int().safe().nonnegative(),

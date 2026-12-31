@@ -17,7 +17,7 @@ import prodigi from "./fixtures/prodigi.json" with { type: "json" };
 import witness from "./fixtures/witness.json" with { type: "json" };
 
 it("publishes the locked version", () => {
-  expect(CONTRACT_VERSION).toBe("1.0.0");
+  expect(CONTRACT_VERSION).toBe("1.1.0");
   expect(pkg.version).toBe(CONTRACT_VERSION);
 });
 
@@ -200,6 +200,7 @@ describe("Prodigi v4.0", () => {
       { errorCode: "destinationCountryCode.UsSalesTaxWarning" },
     ] });
     expect(quote.quotes[0]?.costSummary.shipping.amount).toBe("5.00");
+    expect(quote.quotes[0]?.items?.[0]?.unitCost).toEqual({ amount: "2.25", currency: "USD" });
     expect(prodigiMinorUnits("0", 0)).toBe(0n);
     expect(prodigiMinorUnits("9007199254740993.1000", 2)).toBe(900719925474099310n);
     expect(() => prodigiMinorUnits("0.001", 2)).toThrow();

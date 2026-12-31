@@ -1,6 +1,6 @@
 export type FailureCode = "validation" | "configuration" | "invalid_response" | "response_too_large"
   | "vendor_attention" | "reconcile_horizon_exceeded" | "missing_dispatcher" | "unknown_status"
-  | "callback_pending" | "artwork_expiring" | "uncertain_create"
+  | "callback_pending" | "artwork_expiring" | "uncertain_create" | "uncertain_cancel"
   | "unresolved_acceptance" | "invalid_callback" | "callback_throttled" | "order_mismatch";
 
 export class PrintFailure extends Error {
@@ -14,6 +14,15 @@ export class PrintHttpError extends Error {
   }
 }
 
+/** Keep confirmation status and delay available for held orders and shared cooldowns. */
+export class UncertainCancel extends PrintFailure {
+  constructor(readonly confirmation: PrintHttpError) { super("uncertain_cancel"); }
+}
+
+export function unreadableReply(error: unknown) {
+  return error instanceof PrintFailure && ["invalid_response", "unknown_status", "response_too_large"].includes(error.code);
+}
+
 export function failure(error: unknown, retryCount: number) {
   if (error instanceof PrintHttpError) {
     const { status, nonJson } = error;
@@ -21,16 +30,25 @@ export function failure(error: unknown, retryCount: number) {
       (status >= 500 && status < 600 && !(status === 500 && nonJson && retryCount > 0));
     return { code: status ? `http_${status}` : "timeout", retry };
   }
-  if (error instanceof PrintFailure) return { code: error.code, retry: ["uncertain_create", "callback_pending"].includes(error.code) };
+  if (error instanceof PrintFailure) return { code: error.code, retry: ["uncertain_create", "uncertain_cancel", "callback_pending"].includes(error.code) };
   return { code: "internal", retry: true };
 }
 
 function retryDelay(value: string | null) {
   if (!value) return undefined;
   const input = value.trim();
-  if (input.startsWith("-")) return undefined;
-  const delay = /^\d+(?:\.\d+)?$/.test(input) ? Math.ceil(Number(input)) * 1000 : Date.parse(input) - Date.now();
-  return Number.isNaN(delay) ? undefined : Math.min(3600000, Math.max(0, delay));
+  if (/^\d+(?:\.\d+)?$/.test(input)) {
+    // Distinguish literal zero from a positive fraction that underflows Number.
+    if (!/[1-9]/.test(input)) return undefined;
+    return Math.min(3600000, Math.max(1000, Math.ceil(Number(input)) * 1000));
+  }
+  // Date.parse alone accepts arbitrary numbers and dotted strings as local dates.
+  if (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(input))
+    return undefined;
+  const date = new Date(input);
+  if (date.toUTCString() !== input) return undefined;
+  const delta = date.getTime() - Date.now();
+  return delta > 0 ? Math.min(3600000, Math.max(1000, delta)) : undefined;
 }
 
 export interface Transport {
