@@ -53,7 +53,8 @@ fulfilment for the affected orders frozen and escalate. See
    [retries for up to three days](https://docs.stripe.com/webhooks/process-undelivered-events).
 4. Find the cause: secret, clock, raw body or database. Check in the Dashboard
    that the Stripe endpoint is still enabled. Changing the endpoint, a secret or
-   the deployment needs a protected workflow.
+   the deployment needs a protected workflow. Revoking a leaked secret is the
+   exception ([by hand](README.md#revoking-a-secret-by-hand)).
 5. Catch up:
    - Let automatic retries run.
    - Do not resend from the Dashboard or the CLI. Stripe
@@ -96,7 +97,10 @@ not in that table. Delay is `processed_at` minus `stripe_created_at`.
 - Starting the handler without its webhook secret set. Check the setting is
   present first.
 - In a planned rotation, expiring the old signing secret before the service has
-  the new one. A leaked secret is the other way round: expire it at once.
+  the new one. A leaked secret is the other way round: the Lead or the owner
+  expires it at once, [by hand](README.md#revoking-a-secret-by-hand). Until the
+  new one is deployed, the service still accepts the old one and refuses every
+  genuine event, so hold fulfilment and escalate.
 - **Confirm after merge: `rapt-private` PR 4.** Recording an event type you do not
   handle yet as ignored. Later deliveries answer `duplicate` for good.
 

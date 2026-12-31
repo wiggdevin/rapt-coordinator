@@ -107,11 +107,12 @@ fresh in-memory store proves nothing.
 No protected workflow runs this yet: keep frozen and escalate. What follows is
 the requirement on that operation. All of these come before the call:
 
-- The old publisher is stopped. The owner has revoked its Vercel token with
-  human-only Vercel admin access. The new token goes only into the protected
-  environment. It is never stored on an operator machine or put in a file,
-  command, ticket or chat. If that cannot be done, keep frozen and escalate. The
-  code does none of this.
+- The old publisher is stopped. The Lead or the owner has deleted its Vercel
+  token [by hand](README.md#revoking-a-secret-by-hand), and the old token is
+  proven refused. Its saved value is kept until then. The new token goes only
+  into the protected environment. It is never stored on an operator machine or put in a
+  file, command, ticket or chat. If that cannot be done, keep frozen and
+  escalate. The code does none of this.
 - A fresh `reconstruct()` succeeds and both
   [checks before you reconcile](witness-fork-or-gap.md#before-you-reconcile) pass.
   Once #9 lands, a full `audit()` from a fresh reader also passes. The takeover
@@ -144,7 +145,9 @@ The call is `coordinator.recoverOrEmergencyRollback`:
 | `primaryPointerActivatedAndApprovalConsumed` | Never `true` without an adapter. The code trusts it, skips the real check and leaves pointers unreverted. |
 | `pollIntervalMs`, `retryBackoffMs` | The 250 ms defaults are too short for a real rollback. 5000 gives about 45 seconds of polling and is untested against Vercel. The call cannot change the 10 polls or the 5 total attempts. |
 
-Do not cancel a run in progress. It verifies the whole ledger and can take long.
+Do not cancel a run in progress. It can take long. On `main` it verifies the
+whole ledger. Once #9 lands it starts at the last signed checkpoint, so success
+does not check the whole ledger.
 
 | Result | Meaning and next step |
 | --- | --- |
