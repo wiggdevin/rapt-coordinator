@@ -19,11 +19,9 @@ on it.
 There are two kinds of checkpoint. Every `staging` and `production` ledger uses
 signed checkpoints, with its own ledger ID and Ed25519 keys, and the stores do
 not start without `WAL_CHECKPOINT_LEDGER_ID` and
-`WAL_CHECKPOINT_PUBLIC_KEY_PEM`. A signed ledger's `reconstruct()` can start at
-the last signed checkpoint, so damage below it can go unseen until a full
-`audit()`. Only `local` may omit the two settings. Without them,
-`writeBaselineCheckpoint` writes an ordinary checkpoint, an encrypted snapshot
-committed to the ledger, and `reconstruct()` still checks the whole history.
+`WAL_CHECKPOINT_PUBLIC_KEY_PEM`. On a signed ledger, do not take a passing
+`reconstruct()` as proof that the history is intact. That also needs a full
+`audit()`. Only `local` ledgers may use the other kind.
 
 ## What you have today
 
@@ -31,9 +29,9 @@ committed to the ledger, and `reconstruct()` still checks the whole history.
   ledger, production or printing.
 - Where a page names a library call, it says what a protected operation must do
   and what you must see in its result. It is not a command for you to run.
-- Nothing in `src/` writes logs, metrics or alerts by itself. You learn from a
-  thrown error or a return value. A host can pass callbacks (`onCacheEvent`, the
-  print queue's `onError`) and read the queue's `stats()`.
+- Learn of a problem from a thrown error or a return value, and check for both
+  yourself. A host can pass callbacks
+  (`onCacheEvent`, the print queue's `onError`) and read the queue's `stats()`.
 - The R2 and B2 stores, and the Vercel, Prodigi and Cardly clients, are real.
   With live settings they change production. So do the Vercel console, the Vercel
   CLI and Stripe.
@@ -64,7 +62,7 @@ setup step is the one exception to the rule above on live credentials.
 - The second copy of each key lives in the owner's vault.
 - **A key that exists only in GitHub is a setup fault.** A saved GitHub secret
   cannot be read back. Escalate it.
-- Neither key can be revoked at a provider. For a leak, block and escalate.
+- For a leak of either key, block and escalate.
 - Take a key out of the vault only to set its GitHub environment secret again,
   and never to overwrite a key that still works. The Lead or the owner does
   that, straight into GitHub. Never put a key in a file, command or chat.
@@ -87,32 +85,31 @@ automation holds provider admin credentials.
    delete the saved old secret until the check has passed. A new value is saved
    under a new name. It is put into use without waiting for the check, except a
    storage key: no ledger writer restarts until the old key is proven refused
-   ([storage credential rotation](storage-credential-rotation.md)). In the check
-   run the new value must work with the same settings, because a refusal can also
-   come from a wrong value, setting or clock. No protected workflow runs these
-   checks yet. Until one has, record the revocation as **not proven** and
-   escalate.
+   ([storage credential rotation](storage-credential-rotation.md)). A refusal
+   counts only if the new value works with the same settings in the same check
+   run. No protected workflow runs these checks yet. Until one has, record the
+   revocation as **not proven** and escalate.
 
 | Secret | Where to revoke it | Proof that the old value no longer works |
 | --- | --- | --- |
 | R2 key | Cloudflare dashboard: R2 > Overview > Account Details > **Manage**, next to API Tokens ([R2 tokens](https://developers.cloudflare.com/r2/api/tokens/)) | With the old key, `logA.get` of any key throws `StorageAuthError: S3 authorization failed`. Any answer, even `null`, means the key still works. |
-| Witness B key | Backblaze: B2 Cloud Storage > **Application Keys** > **Delete Key** ([app keys](https://www.backblaze.com/docs/cloud-storage-create-and-manage-app-keys)). Some key changes take a few minutes. | With the old key, `witnessB.getHead()` throws the same error. Backblaze does not say that deleting a key ends a session already opened with it, which can last 24 hours. |
+| Witness B key | Backblaze: B2 Cloud Storage > **Application Keys** > **Delete Key** ([app keys](https://www.backblaze.com/docs/cloud-storage-create-and-manage-app-keys)). Some key changes take a few minutes. | With the old key, `witnessB.getHead()` throws the same error. Always check the witness history a second time, 24 hours after the delete. |
 | Vercel token | The **Account Tokens** page under account Settings ([access tokens](https://vercel.com/docs/accounts/access-tokens)). Only the account that made a token can delete it. If neither the Lead nor the owner made it, the person who did deletes it. | With the old token, `getSettlementInfo` throws `RevokedTokenError`. A plain `Vercel forbidden (403)` is not proof. |
-| `PRODIGI_API_KEY` | The Prodigi dashboard: regenerate the key ([FAQ](https://prodigi.com/faq/print-api)). Sandbox and live keys are separate. Prodigi does not say that the old key stops. | With the old key, on that key's own host (the adapter uses the sandbox unless told `sandbox: false`), a read such as `lookup` throws `Print provider HTTP 401` or `403`. |
-| Stripe webhook secret | Stripe Workbench, **Webhooks** tab, the endpoint, **⋯** > **Roll secret**, and expire the old one now ([webhooks](https://docs.stripe.com/webhooks)) | An event signed with the old secret is refused with `Invalid Stripe webhook signature`. This check can only run after the service holds the new secret. |
+| `PRODIGI_API_KEY` | The Prodigi dashboard: regenerate the key ([FAQ](https://prodigi.com/faq/print-api)). Sandbox and live keys are separate. | With the old key, on that key's own host (for a live key, set `sandbox: false`), a read such as `lookup` throws `Print provider HTTP 401` or `403`. Until it does, treat the old key as live. |
+| Stripe webhook secret | Stripe Workbench, **Webhooks** tab, the endpoint, **⋯** > **Roll secret**, and expire the old one now ([webhooks](https://docs.stripe.com/webhooks)) | An event signed with the old secret is refused with `Invalid Stripe webhook signature`. Run this check only after the service holds the new secret. |
 
-**Expiring a Stripe secret does not protect the service.** Until the new secret
-is deployed, the service accepts events signed with the old one and refuses
-every genuine one, refunds and disputes included. Escalate at once, hold
-fulfilment, and check every refund and dispute in Stripe. Stripe retries for
-only up to three days.
+**After you expire a Stripe secret, escalate at once** to get the new secret
+deployed. Hold fulfilment, and check every refund and dispute in Stripe. Until
+the new one is deployed, confirm each event in Stripe before you act on it.
+Expect genuine events, refunds and disputes included, to fail until then.
+Stripe retries for only up to three days.
 
 **Revoking `PRODIGI_API_KEY` stops print jobs** that call Prodigi, cancellations
 included. They fail with no retry and stay dead after the new key is in. Each
 needs a [redrive](print-vendor-outage.md#queue-redrive), cancellations first.
 Escalate, and have a person ask Prodigi to cancel the urgent orders.
 
-No provider can revoke `PRINT_CALLBACK_TOKEN_SECRET`: escalate. The print
+For a leaked `PRINT_CALLBACK_TOKEN_SECRET`, escalate. The print
 database password and a Cardly key have no row yet: this repository names no
 database host, and Cardly's key page is not confirmed. The Lead or the owner
 resets them at the provider. Record that as not proven and escalate.
@@ -125,29 +122,23 @@ resets them at the provider. Record that as not proven and escalate.
    whole scope. Never call a restriction durable until it is saved. Nothing in
    this repository serves playback or receives requests. If the service cannot
    block or keep them, escalate at once.
-2. Freeze ledger writers while you investigate suspected damage. Revoking a
-   Vercel token does not stop a process from writing the ledger, and a raised
-   audit fence does not stop restriction writes. Stop the process. Freezing
-   writers must not stop you keeping incoming requests.
+2. Freeze ledger writers while you investigate suspected damage. Only a stopped
+   process counts as frozen. Freezing writers must not stop you keeping incoming
+   requests.
 3. After the block, read before you act. Record what you saw.
 4. Do not edit or delete objects under `log/`, `decisions/`, `payloads/`,
    `witness/`, `locks/`, `checkpoints/`, `checkpoint-segments/`,
    `checkpoint-index/`, `pending/` or `audit/` by hand.
-5. An error does not mean nothing was written. Read the state before anything is
-   retried.
+5. After an error, read the state before anything is retried. Never assume that
+   nothing was written.
 6. Never change the payload key, `WAL_AES_GCM_KEY_HEX`, as part of incident work
    ([the ledger keys](#the-ledger-keys)). Also never change
-   `WAL_CHECKPOINT_LEDGER_ID` or the checkpoint keys of an existing ledger. Once
-   a signed checkpoint exists, one process that can write, with a wrong ledger ID
-   or public key, fails a grant or `reconstruct()` with
-   `Invalid signed checkpoint` and writes `audit/fence.json`. Its withdrawals
-   still succeed, and before the first checkpoint its grants do too, so success
-   proves nothing about these settings. The fence stops grants everywhere until
-   a full check with the right settings passes: `audit()`, or the one inside
-   `writeBaselineCheckpoint`, so keep the checkpoint job stopped. The check must
-   be able to delete on R2: a read-only inspection cannot clear the fence, even
-   on a healthy ledger. No protected workflow does this yet, so keep grants
-   frozen and escalate.
+   `WAL_CHECKPOINT_LEDGER_ID` or the checkpoint keys of an existing ledger.
+   Before any write, compare these settings with their recorded values. On
+   `Invalid signed checkpoint` or `Full audit required after ...`, keep the
+   checkpoint job stopped, keep publishing and every other new grant frozen in
+   every process, keep every withdrawal and deletion, and escalate. No protected
+   workflow restores grants yet, so do not try to.
 7. Keep credentials, bucket names, account IDs and customer data out of tickets,
    pull requests and chat.
 8. Before you reopen, verify every pending restriction, its primary finalization,
@@ -174,12 +165,9 @@ read-only operator CLI in PR #10 (its code is PR #11). It is not available yet.
 Do not write a script to stand in for it.
 
 **A CLI run does not clear anyone to reconcile or write**, not even one that
-reports `ok`. Its first version never holds the payload key, so it does not run
-`reconstruct()` with the cipher and compares no withdrawal or deletion (confirm
-after merge). It runs no `audit()` either. What it never checks is listed as
-`unchecked` and does not change the exit code. It reports a raised fence as
-`audit_fence_present`, but it does not check the signed checkpoint segments
-(confirm after merge).
+reports `ok`. Only a full inspection, as listed below, counts. Treat each item
+in the CLI's `unchecked` list as not checked. If it reports
+`audit_fence_present`, keep grants frozen and escalate (confirm after merge).
 
 The list below is what a full inspection must do before anyone reconciles or
 writes. It must:
@@ -187,8 +175,8 @@ writes. It must:
 1. Run in the protected environment of that ledger, with read-only keys for both
    stores, and write nothing.
 2. Verify the configured ledger identity and both storage destinations
-   independently. A wrong bucket or prefix can read as an empty ledger, and an
-   empty ledger passes the checks.
+   independently. An empty ledger where records are expected fails the
+   inspection.
 3. Read the witness head (`witnessB.getHead()`: `epoch`, `seq`, `head_hash`).
    **Any failed witness read fails the inspection.** It exits nonzero and keeps a
    sanitized error classification. A later successful `reconstruct()` does not
@@ -199,18 +187,13 @@ writes. It must:
    a fresh reader. Require full-history success before incident repair,
    takeover, key cutover or reopening. A reader built without those settings
    fails on a signed checkpoint with `Invalid baseline checkpoint`, which by
-   itself does not prove damage. Reads of a signed ledger can write: a full
-   check that finds damage or wrong checkpoint settings writes
-   `audit/fence.json`, and a clean `audit()` deletes it. With a read-only key
-   that write fails, and so does the inspection. It then throws
-   `StorageAuthError`, not the damage error. Treat that as possible damage, not
-   as a key fault. A healthy ledger that is already fenced fails the same way.
-6. Report a lock only after validating it. `coordinator.readLease()` returns
-   `null` when there is no shell lease object or it holds a released marker that
-   passes the code's full check, and throws on a malformed one. The `state` field
-   alone is not enough. The reconcile lock is checked the same way. Never write
-   or copy a marker by hand. Never print a raw lock body, or infer from one that
-   a lock is valid or free.
+   itself does not prove damage. If a read-only inspection of a signed ledger throws
+   `StorageAuthError`, treat it as possible damage, not as a key fault.
+6. Report a lock only after validating it. Read the shell lease with
+   `coordinator.readLease()`: `null` means that no lease is held, and it throws
+   on a malformed one. Validate the reconcile lock the same way. Judge a
+   lock only by that validation. Never write or copy a lock by hand. Never print
+   a raw lock body, or infer from one that a lock is valid or free.
 7. Report `witnessedSeq`, `logASeq`, and whether `pendingLogACommits` or
    `orphanedDecisions` hold anything. Compare each withdrawal and deletion inside
    protected storage. Set sizes are not enough.
