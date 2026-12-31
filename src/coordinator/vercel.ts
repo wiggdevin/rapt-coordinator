@@ -3,15 +3,15 @@ import {
   ApprovalEnvelope,
   ApprovalEnvelopeSchema,
   ExternalShellLease,
-  ExternalShellLeaseSchema,
   ShellMutationIntent,
   VercelAliasRequest,
   VercelAliasRequestSchema,
 } from "../contract/jan-v1-contract.js";
-import { writeLease, releaseLease, releasedGeneration } from "../ledger/lease.js";
-import { canonicalJson, sha256Hex, ConditionalObjectStore, PreconditionFailedError, TwoPhaseLedger } from "../ledger/wal.js";
+import { ShellJournal, SHELL_LEASE_KEY, type Held } from "./dispatch.js";
+import { writeLease, releaseLease } from "../ledger/lease.js";
+import { canonicalJson, sha256Hex, ConditionalObjectStore, TwoPhaseLedger } from "../ledger/wal.js";
 
-export const SHELL_LEASE_KEY = "locks/shell-mutation.json";
+export { SHELL_LEASE_KEY };
 export const VERCEL_STALE_JOB_MS = 3 * 60 * 1000;
 
 export class SettlementFreezeError extends Error {
@@ -47,11 +47,13 @@ export interface VercelProjectSettlementInfo {
   lastAliasRequest: VercelAliasRequest | null;
 }
 
+type MutationReply = { status: number; alreadyCurrent?: true };
+
 export interface VercelApiClient {
   /** POST /v10/projects/{projectId}/promote/{deploymentId} — accepts 201 or 202; may return 409. */
-  promote(projectId: string, deploymentId: string, token: string): Promise<{ status: number }>;
+  promote(projectId: string, deploymentId: string, token: string): Promise<MutationReply>;
   /** POST /v1/projects/{projectId}/rollback/{deploymentId} — may return 409 while alias drains. */
-  rollback(projectId: string, deploymentId: string, token: string): Promise<{ status: number }>;
+  rollback(projectId: string, deploymentId: string, token: string): Promise<MutationReply>;
   /** GET /v9/projects/{projectId}?rollbackInfo=true — REQUIRED query param for lastAliasRequest. */
   getSettlementInfo(projectId: string, token: string): Promise<VercelProjectSettlementInfo>;
 }
@@ -68,35 +70,51 @@ export class HttpVercelApiClient implements VercelApiClient {
 
   private checkAuthError(status: number, body: string): void {
     if (status === 401) {
-      throw new RevokedTokenError(401, `Vercel rejected token (401): ${body.slice(0, 200)}`);
+      throw new RevokedTokenError(401, `Vercel rejected token (401)`);
     }
     if (status === 403) {
       const lower = body.toLowerCase();
       if (lower.includes("invalidtoken") || lower.includes("invalid_token")) {
-        throw new RevokedTokenError(403, `Vercel invalidToken (403): ${body.slice(0, 200)}`);
+        throw new RevokedTokenError(403, `Vercel invalidToken (403)`);
       }
-      throw new Error(`Vercel forbidden (403): ${body.slice(0, 200)}`);
+      throw new Error(`Vercel forbidden (403)`);
     }
   }
 
-  async promote(projectId: string, deploymentId: string, token: string): Promise<{ status: number }> {
+  private async mutationReply(res: Response, action: "promote" | "rollback"): Promise<MutationReply> {
+    const { status } = res;
+    if (res.ok) return { status }; // Both endpoints normally return an empty 201.
+    const body = await res.text();
+    this.checkAuthError(status, body);
+    if (status === (action === "promote" ? 409 : 422)) {
+      try {
+        const error = JSON.parse(body)?.error;
+        const alreadyCurrent = action === "promote"
+          ? error?.code === "conflict" && typeof error.message === "string" &&
+            error.message.includes("is already the current production deployment")
+          : error?.code === "unprocessable_entity";
+        if (alreadyCurrent) return { status, alreadyCurrent: true };
+      } catch {
+        // Keep unrecognized errors on the ordinary status handling path.
+      }
+    }
+    return { status };
+  }
+
+  async promote(projectId: string, deploymentId: string, token: string): Promise<MutationReply> {
     const res = await fetch(
       `${this.baseUrl}/v10/projects/${encodeURIComponent(projectId)}/promote/${encodeURIComponent(deploymentId)}`,
       { method: "POST", headers: this.authHeaders(token) },
     );
-    const body = await res.text();
-    this.checkAuthError(res.status, body);
-    return { status: res.status };
+    return this.mutationReply(res, "promote");
   }
 
-  async rollback(projectId: string, deploymentId: string, token: string): Promise<{ status: number }> {
+  async rollback(projectId: string, deploymentId: string, token: string): Promise<MutationReply> {
     const res = await fetch(
       `${this.baseUrl}/v1/projects/${encodeURIComponent(projectId)}/rollback/${encodeURIComponent(deploymentId)}`,
       { method: "POST", headers: this.authHeaders(token) },
     );
-    const body = await res.text();
-    this.checkAuthError(res.status, body);
-    return { status: res.status };
+    return this.mutationReply(res, "rollback");
   }
 
   async getSettlementInfo(projectId: string, token: string): Promise<VercelProjectSettlementInfo> {
@@ -107,17 +125,22 @@ export class HttpVercelApiClient implements VercelApiClient {
     const body = await res.text();
     this.checkAuthError(res.status, body);
     if (!res.ok) {
-      throw new Error(`Vercel getSettlementInfo failed (${res.status}): ${body.slice(0, 200)}`);
+      throw new Error(`Vercel getSettlementInfo failed (${res.status})`);
     }
-    const json = JSON.parse(body) as {
-      targets?: { production?: { id?: string } };
-      lastAliasRequest?: unknown;
-    };
-    const lastAliasRequest = json.lastAliasRequest ? VercelAliasRequestSchema.parse(json.lastAliasRequest) : null;
-    return {
-      productionDeploymentId: json.targets?.production?.id ?? null,
-      lastAliasRequest,
-    };
+    try {
+      const json = JSON.parse(body) as {
+        targets?: { production?: { id?: string } };
+        lastAliasRequest?: unknown;
+      };
+      const lastAliasRequest = json.lastAliasRequest ? VercelAliasRequestSchema.parse(json.lastAliasRequest) : null;
+      return {
+        productionDeploymentId: json.targets?.production?.id ?? null,
+        lastAliasRequest,
+      };
+    } catch {
+      // JSON and schema errors can include excerpts of the provider response.
+      throw new Error("Invalid Vercel settlement response");
+    }
   }
 }
 
@@ -221,10 +244,17 @@ interface CoordinatorOptions {
   verifyEmergencyAuthorization?: (authorization: Readonly<EmergencyRollbackAuthorization>) => Promise<boolean>;
 }
 
+// Older ledgers can only proceed after a successful ABORT. The two recovery
+// methods must be available together before we can use an epoch as the fence.
+type RecoveryMethods = "tryAbortGrant" | "getDecisionOutcome";
+type RecoveryLedger = Omit<TwoPhaseLedger, RecoveryMethods> & Partial<Pick<TwoPhaseLedger, RecoveryMethods>>;
+
 /**
  * Serialized Vercel Shell Promotion & Emergency Takeover Coordinator (Target Architecture v2.7).
  */
 export class SerializedShellCoordinator {
+  private readonly journal: ShellJournal;
+
   constructor(
     private readonly projectId: string,
     private readonly vercel: VercelApiClient,
@@ -232,7 +262,9 @@ export class SerializedShellCoordinator {
     private readonly ledger: TwoPhaseLedger,
     private readonly now: () => Date = () => new Date(),
     private readonly options: CoordinatorOptions = {},
-  ) {}
+  ) {
+    this.journal = new ShellJournal(leaseStore, projectId, now);
+  }
 
   async acquireLease(params: {
     holderId: string;
@@ -240,29 +272,19 @@ export class SerializedShellCoordinator {
     intent: ShellMutationIntent;
     ttlMs?: number;
   }): Promise<{ lease: ExternalShellLease; etag: string }> {
-    const prior = await this.leaseStore.get(SHELL_LEASE_KEY);
-    const generation = prior ? releasedGeneration(prior.body) : 0;
-    if (generation === null) throw new PreconditionFailedError("Shell lease held");
-    const acquired = this.now();
-    const lease: ExternalShellLease = ExternalShellLeaseSchema.parse({
-      lease_generation: generation + 1,
-      holder_id: params.holderId,
-      token_id: params.tokenId,
-      acquired_at: acquired.toISOString(),
-      expires_at: new Date(acquired.getTime() + (params.ttlMs ?? 5 * 60 * 1000)).toISOString(),
-      intent: params.intent,
-    });
-    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, lease, prior?.etag);
-    return { lease, etag: stored.etag };
+    // A caller-managed lease provides no proof about whether a POST was sent.
+    return this.journal.acquire(this.journal.vacancy(await this.journal.snapshot()), params, params.intent);
   }
 
-  async readLease(): Promise<{ lease: ExternalShellLease; etag: string } | null> {
-    const stored = await this.leaseStore.get(SHELL_LEASE_KEY);
-    if (!stored || releasedGeneration(stored.body) !== null) return null;
-    return {
-      lease: ExternalShellLeaseSchema.parse(JSON.parse(stored.body)),
-      etag: stored.etag,
-    };
+  async readLease(): Promise<Held | null> {
+    return this.journal.read();
+  }
+
+  private async assertCurrentLease(etag: string): Promise<void> {
+    // Ownership can still change between this read and the pointer write or provider POST.
+    if ((await this.readLease())?.etag !== etag) {
+      throw new SettlementFreezeError("Lease changed before rollback");
+    }
   }
 
   async waitForPositiveSettlement(params: {
@@ -271,8 +293,9 @@ export class SerializedShellCoordinator {
     maxPolls?: number;
     pollIntervalMs?: number;
   }): Promise<SettlementResult> {
-    const maxPolls = params.maxPolls ?? 10;
-    const pollIntervalMs = params.pollIntervalMs ?? 250;
+    // The production pointer may lead the public alias by about three seconds.
+    const maxPolls = params.maxPolls ?? 60;
+    const pollIntervalMs = params.pollIntervalMs ?? 500;
     const expectedType = params.intent.action === "PROMOTE" ? "promote" : "rollback";
     const prevReqAt = params.intent.prev_last_alias_request?.requestedAt ?? 0;
     const startedMs = Date.parse(params.intent.started_at);
@@ -332,11 +355,13 @@ export class SerializedShellCoordinator {
     const maxRetries = params.maxRetries ?? 5;
     const retryBackoffMs = params.retryBackoffMs ?? 250;
     for (let i = 0; i < maxRetries; i++) {
-      await params.checkAuthorization?.();
+      if (params.checkAuthorization) await params.checkAuthorization();
       const res =
         params.action === "PROMOTE"
           ? await this.vercel.promote(this.projectId, params.targetDeploymentId, params.token)
           : await this.vercel.rollback(this.projectId, params.targetDeploymentId, params.token);
+      // Stop sending. The caller still requires a newer, matching terminal alias job.
+      if (res.alreadyCurrent) return;
       if (params.action === "PROMOTE" && (res.status === 201 || res.status === 202)) return;
       if (params.action === "ROLLBACK" && res.status >= 200 && res.status < 300) return;
       if (res.status === 409) {
@@ -572,7 +597,7 @@ export class SerializedShellCoordinator {
     const { intent } = lease;
 
     // Step 1: Positively settle prior provider intent before mutating anything
-    await this.waitForPositiveSettlement({
+    const priorSettlement = await this.waitForPositiveSettlement({
       intent,
       token: params.newToken,
       pollIntervalMs: params.pollIntervalMs,
@@ -640,19 +665,53 @@ export class SerializedShellCoordinator {
       }
     }
 
+    // The prior owner may have lost the POST response or stopped before release.
+    // Only a correlated successful rollback can finish the original lease here.
+    if (intent.action === "ROLLBACK" && priorSettlement.outcome === "succeeded" &&
+        intent.target_deployment_id === params.rollbackTargetDeploymentId) {
+      if (state.epoch < intent.expected_epoch || state.witnessedSeq !== state.logASeq) {
+        throw new SettlementFreezeError("Rollback epoch not witnessed. Lease retained.");
+      }
+      const phase = lease.dispatch?.phase;
+      const terminal = phase && phase !== "SETTLED"
+        ? await this.journal.advance(existing, "SETTLED", {
+          settlement: { outcome: priorSettlement.outcome, productionDeploymentId: priorSettlement.productionDeploymentId },
+        }) : existing;
+      if (params.primaryDbRecovered && params.primary) {
+        await this.assertCurrentLease(terminal.etag);
+        await params.primary.revertEditionPointersBeforeShellRollback(intent.expected_epoch);
+      }
+      await this.journal.release(terminal);
+      return {
+        status: "rolled_back", opId: intent.op_id, newEpoch: intent.expected_epoch,
+        productionDeploymentId: intent.target_deployment_id,
+      };
+    }
+
     // Step 5: If no decision exists yet, seal ABORT with ref_seq (if PROPOSE exists) OR ref_intent_id (pre-PROPOSE!)
+    const ledger: RecoveryLedger = this.ledger;
+    let unsealed = false;
+    let newEpoch = Math.max(intent.expected_epoch + 1, state.epoch);
     if (!decObj && !sequenced && !hasCommit) {
-      const existingProp = await this.ledger.findProposalForOp(intent.op_id);
-      await this.ledger.abortGrant({
+      const existingProp = await ledger.findProposalForOp(intent.op_id);
+      if (existingProp) newEpoch = Math.max(newEpoch, existingProp.epoch + 1);
+      const request = {
         epoch: intent.expected_epoch,
         op_id: intent.op_id,
         ref_seq: existingProp ? existingProp.seq : undefined,
         ref_intent_id: existingProp ? undefined : intent.intent_id,
-      });
+      };
+      if (typeof ledger.tryAbortGrant === "function" && typeof ledger.getDecisionOutcome === "function") {
+        const abort = await ledger.tryAbortGrant(request);
+        unsealed = !abort.sealed;
+        newEpoch = Math.max(newEpoch, abort.sealed ? abort.entry.epoch : abort.epoch);
+      } else {
+        await ledger.abortGrant(request);
+      }
     }
 
-    // Step 6: Replace lease generation via If-Match + append DUAL-WITNESSED EPOCH_INCREMENT (must witness!)
-    const newEpoch = intent.expected_epoch + 1;
+    // Step 6: Keep the grant identity recoverable until the witnessed epoch
+    // has closed the race with any delayed COMMIT at its original epoch.
     const preRollbackInfo = await this.vercel.getSettlementInfo(this.projectId, params.newToken);
     const prevLive = preRollbackInfo.productionDeploymentId ?? intent.target_deployment_id;
     const rollbackIntent: ShellMutationIntent = {
@@ -675,18 +734,30 @@ export class SerializedShellCoordinator {
       expires_at: new Date(this.now().getTime() + 5 * 60 * 1000).toISOString(),
       intent: rollbackIntent,
     };
-    const updatedStored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, nextLease, etag);
+    const claim = await writeLease(this.leaseStore, SHELL_LEASE_KEY, { ...nextLease, intent }, etag);
 
-    return this.finishRollback(params, nextLease, updatedStored.etag, intent.op_id,
-      `epoch-inc-${newEpoch}-${intent.intent_id}`);
+    await this.witnessRollbackEpoch(newEpoch, `epoch-inc-${newEpoch}-${intent.intent_id}`);
+
+    if (unsealed) {
+      const prior = await ledger.findSequencedDecisionForOp(intent.op_id);
+      const outcome = await ledger.getDecisionOutcome!(intent.op_id);
+      if (prior?.kind === "COMMIT" || ("decision" in outcome && outcome.decision.record.decision === "COMMIT")) {
+        // Retry through the normal COMMIT / primary activation gate with the original intent.
+        throw new SettlementFreezeError("COMMIT raced the epoch fence. Original lease retained.");
+      }
+    }
+
+    // A failed promotion can leave the requested previous deployment live.
+    // Preserve the original identity for recovery because there is no new POST.
+    const unchanged = intent.action === "PROMOTE" && priorSettlement.outcome !== "succeeded" &&
+      priorSettlement.productionDeploymentId === intent.prev_deployment_id &&
+      params.rollbackTargetDeploymentId === intent.prev_deployment_id;
+    const finalLease = unchanged ? { ...nextLease, intent } : nextLease;
+    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, finalLease, claim.etag);
+    return this.finishRollback(params, { lease: finalLease, etag: stored.etag }, newEpoch, intent.op_id);
   }
 
-  private async finishRollback(
-    params: Recovery, nextLease: ExternalShellLease, etag: string, opId: string, epochOpId: string,
-    checkAuthorization?: () => Promise<void>,
-  ) {
-    const rollbackIntent = nextLease.intent;
-    const newEpoch = rollbackIntent.expected_epoch;
+  private async witnessRollbackEpoch(newEpoch: number, epochOpId: string) {
     const epochRes = await this.ledger.recordRestriction({
       epoch: newEpoch,
       op_id: epochOpId,
@@ -698,22 +769,39 @@ export class SerializedShellCoordinator {
         `EPOCH_INCREMENT to ${newEpoch} was NOT confirmed by Witness B; aborting rollback and retaining lease.`,
       );
     }
+  }
 
+  private async finishRollback(
+    params: Recovery, { lease, etag }: Held, newEpoch: number, opId: string,
+    checkAuthorization?: () => Promise<void>,
+  ) {
     // Step 7: Rollback order = pointers first (when primary is up), then shell!
+    await this.assertCurrentLease(etag);
     if (params.primaryDbRecovered && params.primary) {
       await params.primary.revertEditionPointersBeforeShellRollback(newEpoch);
     }
 
+    // A retained promotion intent means the prior deployment was already live.
+    const { intent } = lease;
+    if (intent.action === "PROMOTE") {
+      const confirmed = await this.waitForPositiveSettlement({ intent, token: params.newToken, maxPolls: 1 });
+      if (confirmed.outcome === "succeeded" || confirmed.productionDeploymentId !== intent.prev_deployment_id) {
+        throw new SettlementFreezeError("Previous deployment no longer confirmed. Lease retained.");
+      }
+      await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
+      return { status: "rolled_back" as const, opId, newEpoch, productionDeploymentId: intent.prev_deployment_id };
+    }
+
     // Step 8: Execute Vercel Instant Rollback (POST /v1) with 409 backoff + positive settlement check
     await this.executeProviderMutationWith409Backoff({
-      checkAuthorization,
       action: "ROLLBACK",
+      checkAuthorization,
       targetDeploymentId: params.rollbackTargetDeploymentId,
       token: params.newToken,
       retryBackoffMs: params.retryBackoffMs,
     });
     const settled = await this.waitForPositiveSettlement({
-      intent: rollbackIntent,
+      intent,
       token: params.newToken,
       pollIntervalMs: params.pollIntervalMs,
     });
@@ -724,7 +812,7 @@ export class SerializedShellCoordinator {
     }
 
     // Step 9: Release external lease ONLY after proven positive settlement on target deployment
-    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, nextLease.lease_generation, etag);
+    await releaseLease(this.leaseStore, SHELL_LEASE_KEY, lease.lease_generation, etag);
     return {
       status: "rolled_back" as const,
       opId,
@@ -744,11 +832,9 @@ export class SerializedShellCoordinator {
     const parsed = EmergencyRollbackAuthorizationSchema.safeParse(params.authorization);
     if (!parsed.success) throw new PublicationRejectedError("Invalid emergency authorization");
     const auth = Object.freeze(parsed.data);
-    const prior = await this.leaseStore.get(SHELL_LEASE_KEY);
-    const generation = prior ? releasedGeneration(prior.body) : 0;
-    if (generation === null) throw new PreconditionFailedError("Shell lease held");
+    const slot = this.journal.vacancy(await this.journal.snapshot());
     if (auth.primary_available !== params.primaryDbRecovered || (params.primaryDbRecovered && !params.primary) ||
-        auth.project_id !== this.projectId || auth.lease_generation !== generation + 1 ||
+        auth.project_id !== this.projectId || auth.lease_generation !== slot.generation + 1 ||
         auth.target_deployment_id !== params.rollbackTargetDeploymentId ||
         auth.target_shell_version !== params.rollbackTargetShellVersion || !validShellVersion(auth.target_shell_version) ||
         Date.parse(auth.expires_at) <= this.now().getTime() ||
@@ -776,34 +862,31 @@ export class SerializedShellCoordinator {
     const hash = sha256Hex(canonicalJson(auth));
     const op = `emergency-${hash}`;
     const acquired = this.now();
-    const lease = ExternalShellLeaseSchema.parse({
-      holder_id: params.holderId, token_id: params.tokenId === params.token ? "unlabelled" : params.tokenId,
-      lease_generation: auth.lease_generation, acquired_at: acquired.toISOString(),
-      expires_at: new Date(acquired.getTime() + 300_000).toISOString(),
-      intent: {
-        intent_id: op, op_id: op, action: "ROLLBACK", publication_rev: 0, expected_epoch: state.epoch + 1,
-        target_deployment_id: auth.target_deployment_id, prev_deployment_id: auth.source_deployment_id,
-        prev_last_alias_request: info.lastAliasRequest, started_at: acquired.toISOString(),
-      },
+    if (Date.parse(auth.expires_at) <= acquired.getTime()) {
+      throw new PublicationRejectedError("Emergency authorization expired");
+    }
+    const held = await this.journal.acquire(slot, {
+      holderId: params.holderId, tokenId: params.tokenId === params.token ? "unlabelled" : params.tokenId,
+    }, {
+      intent_id: op, op_id: op, action: "ROLLBACK", publication_rev: 0, expected_epoch: state.epoch + 1,
+      target_deployment_id: auth.target_deployment_id, prev_deployment_id: auth.source_deployment_id,
+      prev_last_alias_request: info.lastAliasRequest, started_at: acquired.toISOString(),
     });
     const checkAuthorization = async () => {
       const current = await this.vercel.getSettlementInfo(this.projectId, params.token);
       if (current.productionDeploymentId !== auth.source_deployment_id ||
-          canonicalJson(current.lastAliasRequest) !== canonicalJson(lease.intent.prev_last_alias_request)) {
+          canonicalJson(current.lastAliasRequest) !== canonicalJson(held.lease.intent.prev_last_alias_request)) {
         throw new SettlementFreezeError("Emergency baseline changed");
       }
+      await this.assertCurrentLease(held.etag);
       if (Date.parse(auth.expires_at) <= this.now().getTime()) {
         throw new PublicationRejectedError("Emergency authorization expired");
       }
     };
-    if (Date.parse(auth.expires_at) <= acquired.getTime()) {
-      throw new PublicationRejectedError("Emergency authorization expired");
-    }
-    const stored = await writeLease(this.leaseStore, SHELL_LEASE_KEY, lease, prior?.etag);
     await checkAuthorization();
+    await this.witnessRollbackEpoch(held.lease.intent.expected_epoch, `epoch-inc-${op}`);
     return this.finishRollback({
       ...params, newHolderId: params.holderId, newTokenId: params.tokenId, newToken: params.token,
-      rollbackTargetDeploymentId: auth.target_deployment_id,
-    }, lease, stored.etag, op, `epoch-inc-${op}`, checkAuthorization);
+    }, held, held.lease.intent.expected_epoch, op, checkAuthorization);
   }
 }

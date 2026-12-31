@@ -3,12 +3,16 @@ Rapt AR Cards — Two-phase WAL, atomic mutex, Vercel staged coordinator, pg-bos
 
 ## Signed ledger recovery
 
-For a fresh signed namespace, configure every reader and writer with the same unique `WAL_CHECKPOINT_LEDGER_ID` and an Ed25519 `WAL_CHECKPOINT_PUBLIC_KEY_PEM` (SPKI). Give only the checkpoint issuer the matching `WAL_CHECKPOINT_PRIVATE_KEY_PEM` (PKCS#8) as a secret. Keep key material outside the repository and storage buckets. Staging and production require the ledger ID and public key. Only local development and tests may omit all three settings. For unsigned configuration set `RAPT_ENVIRONMENT=local` and use distinct bucket names containing the component `local`. Partial or malformed settings fail closed.
+For a fresh signed namespace, configure every reader and writer with the same unique `WAL_CHECKPOINT_LEDGER_ID` and an Ed25519 `WAL_CHECKPOINT_PUBLIC_KEY_PEM` (SPKI). Give only the checkpoint issuer and authorized decision writers the matching `WAL_CHECKPOINT_PRIVATE_KEY_PEM` (PKCS#8) as a secret. Keep key material outside the repository and storage buckets. The R2/B2 configuration loader requires the ledger ID and public key in every environment, including local development. For local testing, use distinct bucket names containing the component `local`. Partial or malformed settings fail closed.
 
 ```ts
 const { logA, witnessB, cipher, checkpoints } = createStoresFromEnv();
 const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints });
 ```
+
+**Decision objects carry proof of origin.** The ledger uses the checkpoint signing pair with a separate decision label. A public-key-only instance can verify, reconcile and record restrictions. Signing a new COMMIT or ABORT requires the private key. Invalid proofs produce a `decision-proof` event through `onCacheEvent` and count as absent. A decision takes effect only when sequenced at its signed epoch with a matching proof. An epoch change voids earlier unsequenced decisions. Use a new operation ID to propose the grant again.
+
+Start a fresh local namespace for this format. Direct construction without `checkpoints` still uses a process-local signing pair. Reserve that mode for disposable test ledgers. Older unsigned objects and proofs from a previous process cannot authorize repair. If a sequenced entry depends on one, replay fails closed. Use explicit checkpoint keys for persistent development ledgers.
 
 Run regular full audits. A verified integrity failure blocks grants and fast recovery across signed instances until a successful full audit. Class 1 restrictions can still be recorded in Log A. See the [storage design](docs/storage/WITNESS-B-DESIGN.md) for permissions, request budgets and recovery limits.
 
@@ -24,15 +28,15 @@ These are exact fake-store counts at both 2,500 and 10,000 entries with one vers
 
 | Instance and position of retried entry | RESTRICT | PROPOSE | COMMIT | ABORT |
 | --- | ---: | ---: | ---: | ---: |
-| Warm, either side of the checkpoint | 5 | 9 | 13 | 13 |
-| Recovered, before checkpoint | 7 | 11 | 15 | 15 |
-| Recovered, after checkpoint | 5 | 9 | 13 | 13 |
-| Cold, before checkpoint | 39 | 43 | 47 | 47 |
-| Cold, after checkpoint | 37 | 41 | 45 | 45 |
+| Warm, either side of the checkpoint | 5 | 9 | 8 | 8 |
+| Recovered, before checkpoint | 7 | 11 | 10 | 10 |
+| Recovered, after checkpoint | 5 | 9 | 8 | 8 |
+| Cold, before checkpoint | 38 | 43 | 42 | 42 |
+| Cold, after checkpoint | 36 | 41 | 40 | 40 |
 
-The retry cost is independent of the distance back to the entry. A first read of an uncached version adds a pinned GET and a confirming list. Cold counts include 32 recovery requests in this fixture. Actual recovery costs vary with checkpoint segments, suffix length, pending operations and pagination. Extra versions at the target key also require verification.
+The retry cost is independent of the distance back to the entry. A first read of an uncached version adds a pinned GET and a confirming list. In this fixture cold recovery adds 31 requests for restrictions and 32 for grants. Restrictions skip pending decision discovery. Actual recovery costs vary with checkpoint segments, suffix length, pending operations and pagination. Extra versions at the target key also require verification.
 
-The verified window advances only on recovery, a full audit or confirmation of a newer restriction or COMMIT. If an instance only looks up or retries while another writer appends, it lists about two more pages per 1,000 new records since the window last moved, regardless of total ledger size. With suffix bodies cached, 0, 1,500 and 2,500 external appends cost 5, 7 and 9 calls for an older restriction retry or 3, 5 and 7 for a lookup of an unknown operation ID. Looking up a committed grant costs 5, 7 and 9, plus one call to read its payload. A new confirmed restriction on that instance resets the counts to their first values. Reading uncached suffix bodies costs extra.
+The verified window advances on recovery, a full audit, witnessed writes and proposal or decision lookups. Lookups advance only through the witnessed height. If another writer appends, the first lookup checks the new suffix, including uncached bodies. A second lookup of an unknown ID then takes three calls with no further writes. An older committed grant takes five calls plus one for its payload. Retrying a restriction at the overlap itself takes three calls and no separate witness point read.
 
 ### Capacity and checkpoint cadence
 
@@ -72,7 +76,7 @@ The following daily projections count only segment downloads for issuance at 60,
 | 500 | 1,900 | 6 GB |
 | 2,000 | 110 | Under 1 GB |
 
-Longer intervals increase cold recovery work. In the one-segment test, a new instance's first withdrawal took 25 requests immediately after issuance, 225 after 100 further withdrawals, and 271 after 54 withdrawals plus 23 proposal/commit pairs (100 records).
+Longer intervals increase cold recovery work. In the one-segment test, a new instance's first withdrawal took 24 requests immediately after issuance, 224 after 100 further withdrawals, and 270 after 54 withdrawals plus 23 proposal/commit pairs (100 records).
 
 ### When full reads still happen
 
@@ -86,14 +90,16 @@ The following measurements use local fakes at 10,000 entries. Counts depend on v
 | New-instance restriction with an unreadable checkpoint segment | Read all of Log A after segment GET retries fail | 10,022 with one withdrawal after issuance |
 | Unavailable locator, delayed older baseline or failed checkpoint or suffix verification | Verify from genesis when acceleration fails. Restrictions can verify Log A and Witness B directly. | Depends on failure point |
 | Cold restriction with Witness B down or fence raised | Verify all of Log A before recording unwitnessed | 10,029 down / 10,021 fenced |
-| Cold restriction with slow Witness B | If the one-second witness budget expires before establishing an overlap, verify all of Log A | Same path as outage, timed only on small ledgers |
+| Cold restriction with slow Witness B | If the one-second witness budget expires before establishing an overlap, verify all of Log A | 2,512 at 2,500 entries and 10,020 at 10,000 with a silent range read |
 | Witness PUT exhausts retries | Read all witness history to resolve an uncertain write | 10,034 |
 | Witness PUT returns no version ID | Read all witness history before rejecting the missing receipt | 10,033 |
 | Warm `witnessEntry()` | Verify the supplied entry against both histories | 20,042 |
-| Legacy custom witness without `getRecord` | A recovered retry outside the overlap needs both histories to verify the missing record | 20,035 RESTRICT / 20,039 PROPOSE / 20,043 COMMIT or ABORT |
+| Legacy custom witness without `getRecord` | A recovered retry outside the overlap needs both histories to verify the missing record | 20,035 RESTRICT / 20,039 PROPOSE / 20,038 COMMIT or ABORT |
+
+A signed image authenticates its covered prefix. Its signature predates the checkpoint COMMIT and cannot establish that Witness B covered that COMMIT or still agrees at the overlap. Without a previously verified boundary, a cold restriction must check the complete Log A chain when B is silent. This exceeds the 34-request target. A recovered writer can use its verified boundary and check the suffix. Both paths leave the restriction unwitnessed during the outage.
 
 Publication calls `reconstruct()` before and after COMMIT. With a missing or malformed locator, the next reconstruction on a recovered instance took 20,038 calls at 10,000 withdrawals and 5,014 at 2,500. The following reconstruction used cached bodies and took 28 and 12 respectively. When idle reconciliation ran first instead, it took 20,041 and 5,017 calls. With a missing locator, reconciliation can reuse a fully audited in-memory prefix.
 
-A checkpoint covering zero entries has no overlap record and does not speed up recovery. Unsigned local recovery and recovery before the first usable checkpoint can require full inventories even with cached bodies. A warm reconstruction before the first checkpoint took 28 calls at 10,000 entries. The retry table assumes healthy signed R2/B2 operation and a current verified window. Recovery failures and ambiguous writes can still require the full reads above.
+A checkpoint covering zero entries has no overlap record and does not speed up recovery. Recovery before the first usable checkpoint can require full inventories even with cached bodies. A warm reconstruction before the first checkpoint took 28 calls at 10,000 entries. The retry table assumes healthy signed R2/B2 operation and a current verified window. Recovery failures and ambiguous writes can still require the full reads above.
 
 Monitor `onCacheEvent` events of kind `read` for fallbacks. If the optional locator is unavailable, callers can recover from verified history. An unavailable checkpoint segment or witness raises `StorageUnavailableError` for grants, lookups and reconciliation without a full scan or shared fence. Authorization errors, malformed replies and unsupported conditional writes also stop those operations. Full replay raises the shared fence on verified integrity failure. A restriction can proceed unwitnessed on unavailability, but direct chain verification errors still surface.

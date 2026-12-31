@@ -1,0 +1,182 @@
+# Ledger payload key rotation and recovery
+
+For `WAL_AES_GCM_KEY_HEX`, the AES-256-GCM key that encrypts ledger payloads,
+its label `WAL_AES_GCM_KEY_ID` (`default` when unset), and the earlier keys in
+`WAL_AES_GCM_HISTORICAL_KEYS_JSON` (a secret JSON object of label to hex key).
+Checked against `main` at `2e1e823`.
+
+Live values and live operations stay inside a protected GitHub Actions
+environment (see [who runs live operations](README.md#who-runs-live-operations)).
+The one exception is setting up this key ([the ledger keys](README.md#the-ledger-keys)):
+the Lead makes it, saves it in the owner's password vault first and only then in
+the GitHub environment.
+
+**No workflow rotates or checks this key yet.** Do not start a rotation until one
+can run the checks in steps 1, 3 and 5. Keep things as they are and escalate to
+the owner. The steps below are the order a rotation must follow. GitHub never
+shows a saved secret again, so the old keys come from the vault. Never trust a
+vault value you have not compared with the one in use.
+
+## Know this first
+
+- Each encrypted object stores the label of its key. A reader needs the right key
+  under that exact label.
+- Payload objects, cache bundles and checkpoint segments are encrypted.
+- **Keep every old key for good.**
+- Judge a key only by a full read ([check it worked](#check-it-worked)), never
+  by whether a process starts or a write succeeds.
+- `Payload authentication failed` means a key, a label or `RAPT_ENVIRONMENT` is
+  wrong or missing. Do not change a key to get past it: escalate. Once the
+  setting is right, restart the process, and send again, with the same `op_id`,
+  every withdrawal or deletion that failed or returned `witnessed: false`.
+- **The second copy of this key lives in the owner's vault,** with its label. A
+  key that exists only in GitHub is a setup fault: tell the owner before real
+  data depends on it. Keep every old key there too. A workflow must never print
+  or upload a key: this repository is public.
+
+## When to rotate
+
+- At once when the key may have leaked.
+- When someone who could read it leaves.
+- On the owner's schedule. None is set. Every rotation adds one more key that you
+  must keep for good.
+
+## Order of steps
+
+The rule: every process can read the new key before any process writes with it.
+
+**Every save of `WAL_AES_GCM_HISTORICAL_KEYS_JSON` goes through a temporary
+name,** because GitHub drops whatever a new object leaves out. Save the new object
+under a temporary name. Have a run confirm, without printing anything, that every
+label in the real object is there with the same value, except a label you mean to
+remove. Only then save it under the real name, check that the two match, and
+delete the temporary one.
+
+1. Run a full read of the ledger (see [Check it worked](#check-it-worked)). If it
+   fails now, stop: [witness fork or gap](witness-fork-or-gap.md). Save a
+   [record of the witness head](README.md#inspecting-the-ledger).
+2. The Lead makes a new random 32-byte key and a label that was never used
+   before (letters, digits, `_`, `.`, `-`), and saves both in the owner's
+   password vault before anything is saved in GitHub.
+3. **Add, do not switch.** Add the new key to `WAL_AES_GCM_HISTORICAL_KEYS_JSON`
+   under the new label. Leave the active key and label as they are.
+4. Restart every process that opens the ledger: publisher, reconciler, takeover,
+   checkpoint job, every reader, and whatever records withdrawals and deletions.
+   Do not go on while one of them still runs the old settings.
+5. **Switch.** Secrets are saved one at a time and GitHub never shows them
+   again. Do exactly this:
+   1. `WAL_AES_GCM_HISTORICAL_KEYS_JSON`: add the old key under its old label
+      (`default` if no label was set). Before the real save, the run must also
+      confirm that this entry is the same as `WAL_AES_GCM_KEY_HEX`. If it is not,
+      the vault does not hold the key in use: delete the temporary secret, change
+      nothing else and escalate. Never change the value under a label that is
+      already there.
+   2. `WAL_AES_GCM_KEY_ID`: the new label.
+   3. `WAL_AES_GCM_KEY_HEX`: the new key.
+   4. In a new run, check without printing anything that the active label is the
+      new one and that the object holds the active key under it.
+   5. Only when that passes, `WAL_AES_GCM_HISTORICAL_KEYS_JSON`: remove the
+      active label.
+
+   From the first save until the last, a process that starts refuses its
+   settings. Send again, with the same `op_id`, any withdrawal or deletion that
+   failed meanwhile.
+6. Restart every process. They may restart one at a time: after step 4 each of
+   them already holds both keys.
+7. [Check it worked](#check-it-worked). Check again, from a fresh process, after
+   the first write that encrypts anything: a publication or a checkpoint.
+
+Set each key from one source. If two processes ever used one label for two
+different keys, stop all publishing, keep both keys and escalate.
+
+## If it leaked
+
+You cannot revoke this key. What it has already encrypted stays readable to
+whoever holds it and a copy of the storage.
+
+1. Find out who could read the Log A bucket. If in doubt, rotate the storage keys
+   ([storage credential rotation](storage-credential-rotation.md)).
+2. Treat the payload contents as exposed: release pointers, reinstatements, and
+   print batch and card credential records. Checkpoints hold all of these, plus
+   withdrawn cards, deleted orders and used approvals. Tell the owner.
+3. If the same person could also **write** to the storage, do not trust the
+   ledger. Write nothing and do not reconcile until it is checked
+   ([witness fork or gap](witness-fork-or-gap.md#before-you-reconcile)).
+4. Hold publications and the checkpoint job until the new key is active. Each
+   run adds data the holder can read. Unless step 3 applies, keep recording
+   withdrawals. If it applies, block cards where they are served ([safe to
+   do](witness-fork-or-gap.md#safe-to-do)).
+5. Changing the key is a separate change that the owner approves. It is not part
+   of incident work ([rules for every incident](README.md#rules-for-every-incident)).
+   No protected workflow exists, so escalate. When one does, it follows the steps
+   above, and step 3 comes first.
+
+## If it is lost
+
+1. Stop all publishing and the checkpoint job. Block the affected cards and
+   orders where they are served ([safe to
+   do](witness-fork-or-gap.md#safe-to-do)), check that the block is in force,
+   and give the owner the list.
+2. If any encrypted write, including a checkpoint, may have used another value,
+   save nothing over it and escalate. Missing historical keys can go unnoticed
+   until a full audit. Keep publishing and checkpoint issuance frozen until the
+   full checks pass. Retain all withdrawals and deletions, retry with their
+   original `op_id` and verify witnessing and primary finalization.
+3. Only if no encrypted write used another value, the Lead or the owner saves
+   the key again from the owner's password vault, straight into GitHub, under
+   the same label.
+4. The full checks are in [check it worked](#check-it-worked). Nothing runs them
+   on a live ledger yet, so escalate.
+
+If the vault has no copy either, records under that label cannot be read again.
+Never make a new key and give it the old label, and do not save another key to
+get processes running.
+
+## Check it worked
+
+A full read decrypts every payload the log refers to. From a fresh process inside
+the environment:
+
+- `reconstruct()` succeeds. Nothing runs this on a live ledger yet. Do not count
+  an `ok` from the operator CLI (once #11 lands). A CLI run does not clear
+  anyone to reconcile or write.
+- `audit()` succeeds too. Only it proves that every record still decrypts. No
+  workflow or command runs it yet.
+- The entries up to your [record of the witness
+  head](README.md#inspecting-the-ledger) are unchanged, and you can account for
+  every entry after it.
+
+| Error | Meaning |
+| --- | --- |
+| `Invalid WAL_AES_GCM_KEY_HEX` | Not 64 hex characters. |
+| `Invalid WAL_AES_GCM_KEY_ID` | A character that is not allowed. |
+| `Invalid WAL_AES_GCM_HISTORICAL_KEYS_JSON` | Bad JSON or value, or the active label is listed. Expected half way through the switch. |
+| `PayloadDecryptionError: Payload authentication failed` | A key or label is missing or wrong, or `RAPT_ENVIRONMENT` differs from the writer's. The message names no object. |
+
+## Roll back
+
+Always keep the new key, for good. A record may already use it.
+
+- **After step 3 or 4:** nothing to undo.
+- **Part way through step 5:** once part 1 is saved, the object holds both keys.
+  To go back, do parts 2 to 5 with the old label and the old key. To go on, do
+  them with the new ones. Then do steps 6 and 7.
+- **After step 5:** do all five parts with old and new swapped, then steps 6 and
+  7. Each running process keeps the keys it started with until it restarts.
+
+The same rules hold if a roll back stops part way.
+
+## Never
+
+- Save a key in GitHub that is not already in the owner's vault.
+- Remove a key from the historical object, except the active one in step 5,
+  part 5.
+- Overwrite `WAL_AES_GCM_KEY_HEX` while the historical object does not hold its
+  current value.
+- Reuse a label for a different key, or write one label twice in the JSON
+  object.
+- Write with a new key before every process can read it.
+- Change `RAPT_ENVIRONMENT` for an existing ledger. The encryption is bound to it.
+- Change this key during a storage key rotation, or to get past a read error.
+- Put the key or the JSON object in a file, chat, ticket, pull request, command
+  line or log.
