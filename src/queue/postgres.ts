@@ -238,6 +238,7 @@ export class PostgresPrintQueue implements QueuePort {
     let response: Promise<T> | undefined;
     try {
       await this.transaction(async db => {
+        await db.executeSql("SET LOCAL idle_in_transaction_session_timeout = '5s'");
         await this.checkBlock(vendor, db);
         response = start();
         // A fast rejection can precede COMMIT. Return the original promise below.
@@ -337,13 +338,13 @@ export class PostgresPrintQueue implements QueuePort {
         replay: job.retryCount > 0 || !!job.sourceRootId || progress(job).replay, redriven: !!job.sourceRootId,
         beforeRequest: async () => {
           await this.throttle(job, !admitted);
-          priorAdmission = admitted;
           admitted = true;
         },
         dispatch: start => {
           // A first create blocked before fetch remains cancellable.
           admitted = priorAdmission;
           return this.dispatch(job.data.vendor, () => {
+            priorAdmission = true;
             admitted = true;
             return start();
           });
@@ -383,7 +384,7 @@ export class PostgresPrintQueue implements QueuePort {
         ? error.deadline : job.createdOn.getTime() + 8 * 3600000;
       if (error instanceof AcceptancePending && Date.now() < deadline) {
         const delay = Math.min(deadline - Date.now(), 300000, 2000 * 2 ** Math.min(8, progress(job).deferrals));
-        await this.defer(job, delay, { pending: true, uncertain: !!error.uncertainCancel });
+        await this.defer(job, delay, { pending: true, uncertain: !!error.uncertainCancel, replay: !!error.uncertainCancel });
         return { id, status: "completed" };
       }
       return this.failed(job, error instanceof AcceptancePending

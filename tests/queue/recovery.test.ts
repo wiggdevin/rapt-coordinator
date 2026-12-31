@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Client } from "pg";
-import type { PgBoss } from "pg-boss";
+import type { Db, PgBoss } from "pg-boss";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AcceptancePending, printHandler, PrintFailure, PrintHttpError, PrintRouter, ProdigiFulfillmentAdapter,
   type PrintStore, type StoredOrder } from "../../src/print/index.js";
@@ -133,6 +133,129 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await vi.waitFor(() => expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: true }), wait);
     expect(alerts).toEqual(["uncertain_cancel"]);
     expect((await queue.stats()).dead).toBe(0);
+  });
+
+  it("waits for an uncommitted vendor hold at dispatch and keeps a blocked create cancellable", async () => {
+    await open();
+    const { work, store, fetchImpl } = setup(false);
+    vi.spyOn(store, "canSubmit").mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+      await sql(`BEGIN; UPDATE ${schema}.vendor_rate SET blocked_until=now()+interval '1 minute'`);
+      return true;
+    });
+    await queue.enqueue(task);
+    await work();
+    // Observe the actual lock wait before committing the hold from this session.
+    await vi.waitFor(async () => {
+      await sql("SELECT pg_stat_clear_snapshot()");
+      expect(await sql(`SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))
+        AND query LIKE '%${schema}.vendor_rate%FOR SHARE%'`)).toHaveLength(1);
+    }, wait);
+    await sql("COMMIT");
+    await vi.waitFor(async () => expect(await sql(`SELECT output->'replay' AS replay FROM ${schema}.job
+      WHERE state='created' AND start_after>now()`)).toEqual([{ replay: false }]), wait);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(await queue.cancel(task)).toBe(true);
+  });
+
+  it("records the one POST when dispatch COMMIT fails after fetch starts", async () => {
+    await open();
+    const { work, store, fetchImpl } = setup(false);
+    const record = vi.spyOn(store, "recordOrder");
+    const reply = Promise.withResolvers<Response>();
+    fetchImpl.mockReturnValueOnce(reply.promise);
+    await queue.enqueue(task);
+    const pool = boss().getDb() as Required<Pick<Db, "beginTransaction">>;
+    const begin = pool.beginTransaction.bind(pool);
+    let timeout: string | undefined;
+    vi.spyOn(pool, "beginTransaction").mockImplementationOnce(async () => {
+      const tx = await begin();
+      return { ...tx, commit: async () => {
+        const { rows } = await tx.db.executeSql("SHOW idle_in_transaction_session_timeout");
+        timeout = rows[0].idle_in_transaction_session_timeout;
+        throw disconnect;
+      } };
+    });
+    try {
+      await work();
+      await vi.waitFor(() => expect(alerts).toEqual(["internal"]), wait);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      expect(timeout).toBe("5s");
+    } finally {
+      reply.resolve(json({ outcome: "Created", order: wire }));
+    }
+    await vi.waitFor(async () => expect(await sql(`SELECT state FROM ${schema}.job
+      WHERE data->>'type'='print.submit'`)).toEqual([{ state: "completed" }]), wait);
+    expect(record).toHaveBeenCalledOnce();
+    expect(record).toHaveBeenCalledWith(task, expect.objectContaining({ vendorOrderId: wire.id }));
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
+  });
+
+  it("preserves retry when a hold commits between cancel actions GET and POST", async () => {
+    await open();
+    const { work, vendor, fetchImpl } = setup();
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }));
+    const run = vendor.cancel.bind(vendor);
+    vi.spyOn(vendor, "cancel").mockImplementation((id, context) => run(id, {
+      ...context, beforeRequest: async () => {
+        await context!.beforeRequest!();
+        // The POST has a slot but has not yet passed its final dispatch check.
+        if (fetchImpl.mock.calls.length === 1)
+          await sql(`UPDATE ${schema}.vendor_rate SET blocked_until=now()+interval '1 minute'`);
+      },
+    }));
+    await queue.enqueue(cancel);
+    await work();
+    await vi.waitFor(async () => expect(await sql(`SELECT state, output->'replay' AS replay FROM ${schema}.job
+      WHERE state<'active' AND start_after>now()`)).toEqual([{ state: "retry", replay: true }]), wait);
+    expect(fetchImpl.mock.calls.map(([, init]) => init?.method)).toEqual(["GET"]);
+    expect(await queue.cancel(cancel)).toBe(false);
+  });
+
+  it("preserves the uncertain cancel alert through an intervening 503", async () => {
+    await open();
+    const { work, saved, fetchImpl } = setup();
+    saved.order.attention = "on_hold";
+    for (let i = 0; i < 2; i++) {
+      if (i) fetchImpl.mockResolvedValueOnce(new Response(null, { status: 503 }));
+      fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+        .mockResolvedValueOnce(new Response(null, { status: 502 }))
+        .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    }
+    await queue.enqueue(cancel);
+    await work();
+    for (const calls of [3, 4, 7]) {
+      await vi.waitFor(async () => {
+        expect(fetchImpl).toHaveBeenCalledTimes(calls);
+        expect((await queue.stats()).retrying).toBe(1);
+      }, wait);
+      expect(await sql(`SELECT output->'cancelAlerted' AS alerted FROM ${schema}.job WHERE state='retry'`))
+        .toEqual([{ alerted: true }]);
+      expect(alerts).toEqual(["uncertain_cancel"]);
+      if (calls < 7) await sql(`UPDATE ${schema}.job SET start_after=now() WHERE state='retry'`);
+    }
+    expect(await sql(`SELECT retry_count FROM ${schema}.job WHERE state='retry'`)).toEqual([{ retry_count: 1 }]);
+  });
+
+  it("defers a held cancel and honors eight seconds after POST 502 and confirmation 404", async () => {
+    await open({ retryLimit: 0 });
+    const { work, saved, store, fetchImpl } = setup();
+    saved.order.attention = "on_hold";
+    let confirmedAt: string | undefined;
+    fetchImpl.mockResolvedValueOnce(json({ outcome: "Ok", cancel: { isAvailable: "Yes" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 502 }))
+      .mockImplementationOnce(async () => {
+        confirmedAt = (await sql("SELECT clock_timestamp()::text AS ts"))[0].ts;
+        return new Response(null, { status: 404, headers: { "Retry-After": "8" } });
+      });
+    await queue.enqueue(cancel);
+    await work();
+    await vi.waitFor(() => expect(alerts).toEqual(["uncertain_cancel"]), wait);
+    expect((await db.query(`SELECT retry_count, output->'replay' AS replay, output->'deferrals' AS deferrals,
+      blocked_until >= $1::timestamptz + interval '8 seconds' AS held
+      FROM ${schema}.vendor_rate CROSS JOIN ${schema}.job WHERE state='retry'`, [confirmedAt])).rows)
+      .toEqual([{ retry_count: 0, replay: true, deferrals: 1, held: true }]);
+    expect(store.recordCancellation).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
   });
 
   it("refuses withdrawal when a cooldown separates cancel POST from confirmation", async () => {
@@ -564,6 +687,7 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
     await vi.waitFor(() => expect(store.recordCancellation).toHaveBeenCalledWith(cancel, { cancelled: true }), wait);
   });
 
+  // The first case is a regression control for a hold already visible at reservation.
   it.each([1, 2])("stops a create when a 429 commits during submission check %i", async pauseAt => {
     await open({ limits: { prodigi: { concurrency: 2, requestsPerHour: 360000 } } });
     const { work, store, fetchImpl } = setup(false);
