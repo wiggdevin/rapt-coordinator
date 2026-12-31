@@ -51,13 +51,15 @@ exist yet:
   with the same `op_id` and payload.
 
 If only Witness B is down, `reconstruct()` fails, but the call can still write
-Log A and return `witnessed: false`. An older matching head establishes only the
-prefix it recorded. If erasure is suspected, the latest verified height is
-unknown, or the entries since then cannot be accounted for, do not append or
-reconcile. Keep the block and its durable retry record. Write to the ledger again
-only after the intact authoritative history is established, with the current
-verified epoch and the original `op_id`. A reconcile alone does not finalize the
-primary: the same `recordRestriction` call, repeated, does.
+Log A and return `witnessed: false`. It also returns that when the Witness B
+reads it makes before appending take over one second in total, or when a signed
+ledger's audit fence is set. An older matching head establishes only the prefix
+it recorded. If erasure is suspected, the latest verified height is unknown, or
+the entries since then cannot be accounted for, do not append or reconcile. Keep
+the block and its durable retry record. Write to the ledger again only after the intact
+authoritative history is established, with the current verified epoch and the
+original `op_id`. A reconcile alone does not finalize the primary: the same
+`recordRestriction` call, repeated, does.
 
 ### Approvals
 
@@ -115,11 +117,13 @@ the requirement on that operation. All of these come before the call:
   escalate. The code does none of this.
 - A fresh `reconstruct()` succeeds and both
   [checks before you reconcile](witness-fork-or-gap.md#before-you-reconcile) pass.
-  Once #9 lands, a full `audit()` from a fresh reader also passes. The takeover
-  reconciles and writes. It runs no audit and does not compare with your last
-  record.
-- Any failed witness read stops the operation. Witness B answers reliably: one
-  miss at the wrong moment wedges the lease.
+  For a signed ledger, a full `audit()` from a fresh reader also passes. The
+  takeover reconciles and writes. It runs no audit and does not compare with
+  your last record.
+- Any failed witness read stops the operation. Witness B answers reliably and
+  fast: the Witness B reads that the epoch step makes before it appends share
+  one second. A miss or a slower answer there wedges the lease, and so does a
+  failed witness write or read-back after it.
 - `getSettlementInfo` works with the new token. `HttpVercelApiClient` sends no
   team ID, and this is untested against a team project.
 - The leased request has
@@ -145,9 +149,10 @@ The call is `coordinator.recoverOrEmergencyRollback`:
 | `primaryPointerActivatedAndApprovalConsumed` | Never `true` without an adapter. The code trusts it, skips the real check and leaves pointers unreverted. |
 | `pollIntervalMs`, `retryBackoffMs` | The 250 ms defaults are too short for a real rollback. 5000 gives about 45 seconds of polling and is untested against Vercel. The call cannot change the 10 polls or the 5 total attempts. |
 
-Do not cancel a run in progress. It can take long. On `main` it verifies the
-whole ledger. Once #9 lands it starts at the last signed checkpoint, so success
-does not check the whole ledger.
+Do not cancel a run in progress. It can take long. On a signed ledger it can
+start at the last signed checkpoint, so success does not check the whole
+ledger.
+
 
 | Result | Meaning and next step |
 | --- | --- |
@@ -220,7 +225,7 @@ from the Vercel console, CLI or API.
   newer than the stored baseline, with status `succeeded`.
 - The takeover returned `rolled_back`, `readLease()` is `null`, and a fresh
   `reconstruct()` succeeds with `epoch` at least `newEpoch` and no orphaned or
-  pending decisions. Once #9 lands, a full `audit()` also passes.
+  pending decisions. For a signed ledger, a full `audit()` also passes.
 - If the lease ended through the
   [manual release](stuck-shell-lease.md#manual-release-last-resort) instead,
   check [that page's list](stuck-shell-lease.md#confirm-recovery).

@@ -7,24 +7,23 @@ Written against Target Architecture v2.7 and checked on 2026-12-31:
 
 | Source | State | Checked at |
 | --- | --- | --- |
-| `main`, with PR 4 (real R2 and B2 stores), PR 5 (contract and staging drill workflow) and PR 6 (print queue) | Merged | `ef5476e` |
-| PR 7, simulated drills | Open | `b1a0174` |
-| PR 9, bounded reads and signed checkpoints | Open | `9df9aad` |
+| `main`, with PR 4 (real R2 and B2 stores), PR 5 (contract and staging drill workflow), PR 6 (print queue) and PR 9 (bounded reads and signed checkpoints) | Merged | `2e1e823` |
+| PR 7, simulated drills | Open | `8b8dbad` |
 | PR 10 (design) and PR 11 (code), read-only operator CLI | Open | `11a7b56`, `9f03b40` |
 
 "PR 4" means a pull request in this repository. Pull requests in `rapt-private`
 are named as such. A step marked **confirm after merge** depends on an open pull
 request. Check that the pull request merged, then check the step, before you rely
-on it. **Once #9 lands** marks what depends on PR 9.
+on it.
 
-There are two kinds of checkpoint. On `main`, `writeBaselineCheckpoint` writes an
-ordinary one, an encrypted snapshot committed to the ledger, and `reconstruct()`
-still checks the whole history. Once #9 lands, every `staging` and `production`
-ledger uses signed checkpoints, with its own ledger ID and Ed25519 keys, and the
-stores do not start without `WAL_CHECKPOINT_LEDGER_ID` and
-`WAL_CHECKPOINT_PUBLIC_KEY_PEM`. Only `local` may omit them. A signed ledger's
-`reconstruct()` can start at the last signed checkpoint, so damage below it can
-go unseen until a full `audit()`.
+There are two kinds of checkpoint. Every `staging` and `production` ledger uses
+signed checkpoints, with its own ledger ID and Ed25519 keys, and the stores do
+not start without `WAL_CHECKPOINT_LEDGER_ID` and
+`WAL_CHECKPOINT_PUBLIC_KEY_PEM`. A signed ledger's `reconstruct()` can start at
+the last signed checkpoint, so damage below it can go unseen until a full
+`audit()`. Only `local` may omit the two settings. Without them,
+`writeBaselineCheckpoint` writes an ordinary checkpoint, an encrypted snapshot
+committed to the ledger, and `reconstruct()` still checks the whole history.
 
 ## What you have today
 
@@ -57,8 +56,8 @@ production outside the coordinator. Cutting off access is different:
 
 ## The ledger keys
 
-These are the payload key, `WAL_AES_GCM_KEY_HEX`, and, once #9 lands, the
-checkpoint signing key. The Lead makes each one, saves it in the owner's
+These are the payload key, `WAL_AES_GCM_KEY_HEX`, and the checkpoint signing
+key. The Lead makes each one, saves it in the owner's
 password vault first, and only then saves it in the GitHub environment. This
 setup step is the one exception to the rule above on live credentials.
 
@@ -127,23 +126,28 @@ resets them at the provider. Record that as not proven and escalate.
    this repository serves playback or receives requests. If the service cannot
    block or keep them, escalate at once.
 2. Freeze ledger writers while you investigate suspected damage. Revoking a
-   Vercel token does not stop a process from writing the ledger. Stop the
-   process. Freezing writers must not stop you keeping incoming requests.
+   Vercel token does not stop a process from writing the ledger, and a raised
+   audit fence does not stop restriction writes. Stop the process. Freezing
+   writers must not stop you keeping incoming requests.
 3. After the block, read before you act. Record what you saw.
 4. Do not edit or delete objects under `log/`, `decisions/`, `payloads/`,
-   `witness/`, `locks/` or `checkpoints/` by hand. Once #9 lands, the same holds
-   for `checkpoint-segments/`, `checkpoint-index/`, `pending/` and `audit/`.
+   `witness/`, `locks/`, `checkpoints/`, `checkpoint-segments/`,
+   `checkpoint-index/`, `pending/` or `audit/` by hand.
 5. An error does not mean nothing was written. Read the state before anything is
    retried.
 6. Never change the payload key, `WAL_AES_GCM_KEY_HEX`, as part of incident work
-   ([the ledger keys](#the-ledger-keys)). Once #9 lands, also never change
-   `WAL_CHECKPOINT_LEDGER_ID` or the checkpoint keys of an existing ledger. One
-   process that can write, with a wrong ledger ID or public key, fails with
-   `Invalid signed checkpoint` and writes `audit/fence.json`. That stops grants
-   everywhere until a full `audit()` with the right settings passes. The audit
-   must be able to write and delete on R2: a read-only inspection cannot clear
-   the fence, even on a healthy ledger. No protected workflow does this yet, so
-   keep grants frozen and escalate.
+   ([the ledger keys](#the-ledger-keys)). Also never change
+   `WAL_CHECKPOINT_LEDGER_ID` or the checkpoint keys of an existing ledger. Once
+   a signed checkpoint exists, one process that can write, with a wrong ledger ID
+   or public key, fails a grant or `reconstruct()` with
+   `Invalid signed checkpoint` and writes `audit/fence.json`. Its withdrawals
+   still succeed, and before the first checkpoint its grants do too, so success
+   proves nothing about these settings. The fence stops grants everywhere until
+   a full check with the right settings passes: `audit()`, or the one inside
+   `writeBaselineCheckpoint`, so keep the checkpoint job stopped. The check must
+   be able to delete on R2: a read-only inspection cannot clear the fence, even
+   on a healthy ledger. No protected workflow does this yet, so keep grants
+   frozen and escalate.
 7. Keep credentials, bucket names, account IDs and customer data out of tickets,
    pull requests and chat.
 8. Before you reopen, verify every pending restriction, its primary finalization,
@@ -173,9 +177,9 @@ Do not write a script to stand in for it.
 reports `ok`. Its first version never holds the payload key, so it does not run
 `reconstruct()` with the cipher and compares no withdrawal or deletion (confirm
 after merge). It runs no `audit()` either. What it never checks is listed as
-`unchecked` and does not change the exit code. Once #9 lands, it reports a
-raised fence as `audit_fence_present`, but it does not check the signed
-checkpoint segments (confirm after merge).
+`unchecked` and does not change the exit code. It reports a raised fence as
+`audit_fence_present`, but it does not check the signed checkpoint segments
+(confirm after merge).
 
 The list below is what a full inspection must do before anyone reconciles or
 writes. It must:
@@ -190,17 +194,17 @@ writes. It must:
    sanitized error classification. A later successful `reconstruct()` does not
    turn it into a pass.
 4. Run `reconstruct()` with the production cipher.
-5. Once #9 lands, for a signed ledger: take the provisioned ledger ID and the
-   trusted public verification key (never the signing key) and run
-   `await ledger.audit()` from a fresh reader. Require full-history success
-   before incident repair, takeover, key cutover or reopening. A reader built
-   without those settings fails on a signed checkpoint with
-   `Invalid baseline checkpoint`, which by itself does not prove damage. Reads of
-   a signed ledger can write: finding damage writes `audit/fence.json`, and a
-   clean `audit()` deletes it. With a read-only key that write fails, and so does
-   the inspection. It then throws `StorageAuthError`, not the damage error.
-   Treat that as possible damage, not as a key fault. A healthy ledger that is
-   already fenced fails the same way.
+5. For a signed ledger: take the provisioned ledger ID and the trusted public
+   verification key (never the signing key) and run `await ledger.audit()` from
+   a fresh reader. Require full-history success before incident repair,
+   takeover, key cutover or reopening. A reader built without those settings
+   fails on a signed checkpoint with `Invalid baseline checkpoint`, which by
+   itself does not prove damage. Reads of a signed ledger can write: a full
+   check that finds damage or wrong checkpoint settings writes
+   `audit/fence.json`, and a clean `audit()` deletes it. With a read-only key
+   that write fails, and so does the inspection. It then throws
+   `StorageAuthError`, not the damage error. Treat that as possible damage, not
+   as a key fault. A healthy ledger that is already fenced fails the same way.
 6. Report a lock only after validating it. `coordinator.readLease()` returns
    `null` when there is no shell lease object or it holds a released marker that
    passes the code's full check, and throws on a malformed one. The `state` field

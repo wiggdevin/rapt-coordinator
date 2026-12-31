@@ -172,6 +172,8 @@ Postgres `DurableDeletionStore` must still be written. Once the fence uses it:
   became `FINAL`. The ledger proof comes first: `reconstruct()` shows
   `deletedOrders.has(orderId)` and `witnessedSeq === logASeq`, and the primary
   shows the delete finalized. The set also holds entries the witness never got.
+  A ledger with signed checkpoints also needs a full `audit()` from a fresh
+  reader, because `reconstruct()` can miss damage below a signed checkpoint.
   (Nothing connects the fence to the ledger yet.)
 - The order is `DELETED` and the receipt is `FINAL` with `finalizedAt`.
 - Every outside copy is `confirmed` or `not_applicable`, with proof on file. The

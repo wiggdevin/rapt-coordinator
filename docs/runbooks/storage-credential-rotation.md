@@ -10,7 +10,7 @@ For the R2 (Log A) and B2 (Witness B) keys. Not the ledger payload key.
 | Witness B | `WITNESS_B_ACCESS_KEY_ID`, `WITNESS_B_SECRET_ACCESS_KEY` |
 | Also needed to run | `RAPT_ENVIRONMENT`, `CLOUDFLARE_ACCOUNT_ID`, `R2_BUCKET_WAL`, `WITNESS_B_ENDPOINT`, `WITNESS_B_BUCKET`, `WITNESS_B_REGION`, `WAL_AES_GCM_KEY_HEX`, optional `RAPT_STORE_PREFIX` |
 | Payload key settings, if the runtime sets them (use the same values) | `WAL_AES_GCM_KEY_ID`, `WAL_AES_GCM_HISTORICAL_KEYS_JSON` (secret) |
-| Checkpoint settings, once #9 lands | `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, needed in `staging` and `production` and unchanged by a storage rotation. `WAL_CHECKPOINT_PRIVATE_KEY_PEM` (secret), for the checkpoint issuer only |
+| Checkpoint settings | `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, needed in `staging` and `production` and unchanged by a storage rotation. `WAL_CHECKPOINT_PRIVATE_KEY_PEM` (secret), for the checkpoint issuer only |
 
 Keys are read once, when the stores are built. Every process that builds them
 needs a restart.
@@ -25,8 +25,10 @@ A scheduled rotation, a suspected leak, or:
   entry is **already stored** when this is thrown, and `recordRestriction` has
   not finalized it on the primary. A revoked or expired key is refused on reads
   too, and then `recordRestriction` stores nothing, not even as
-  `witnessed: false`. (`StorageUnavailableError: S3 unavailable` is an outage,
-  not a key.)
+  `witnessed: false`. The exception is a fenced signed ledger with only the
+  Witness B key refused: it does not read Witness B for a restriction, and
+  stores it in Log A with `witnessed: false`.
+  (`StorageUnavailableError: S3 unavailable` is an outage, not a key.)
 - At start-up: `Missing NAME`, `Invalid NAME` (whitespace such as a pasted
   newline, or a badly formed value) or `Environment mismatch for NAME` (a bucket
   name does not match the environment).
@@ -40,8 +42,8 @@ one step to take by hand, by the Lead or the owner
 [who runs live operations](README.md#who-runs-live-operations).
 
 Use these steps for a leaked key, and for a refused key that you cannot explain.
-Assume someone could write or delete with a leaked key. Once #9 lands, one
-refusal is different: a read-only inspection of a damaged signed ledger throws
+Assume someone could write or delete with a leaked key. One refusal is
+different: a read-only inspection of a damaged or fenced signed ledger throws
 `StorageAuthError` too. Do not revoke a key on that sign alone. Keep writers
 stopped and follow [witness fork or gap](witness-fork-or-gap.md).
 
@@ -55,15 +57,15 @@ stopped and follow [witness fork or gap](witness-fork-or-gap.md).
 2. If the key is leaked, or you cannot rule that out, the Lead or the owner
    revokes it at the provider. Do not wait for step 1 to be confirmed. Do not
    create, roll or copy a replacement by hand. From then on no withdrawal can be
-   written to the ledger, so the service must hold each one. Then
+   witnessed, so the service must hold each one. Then
    [prove the old key is refused](README.md#revoking-a-secret-by-hand). Until a
    protected operation has, record it as not proven. A session opened with a
    deleted Witness B key may last 24 more hours, so check the witness history
    again after that, even if writers are back.
 3. Stop every ledger writer and keep it stopped.
 4. Keep the evidence. Do not edit or delete anything under `log/`, `decisions/`,
-   `payloads/`, `witness/` (every version), `locks/` or `checkpoints/`, or (once
-   #9 lands) `checkpoint-segments/`, `checkpoint-index/`, `pending/` or `audit/`.
+   `payloads/`, `witness/` (every version), `locks/`, `checkpoints/`,
+   `checkpoint-segments/`, `checkpoint-index/`, `pending/` or `audit/`.
    Keep your records of the witness head.
 5. Escalate. Before any writer restarts, a protected operation, which does not
    exist yet, must show all of this:
@@ -118,21 +120,24 @@ the current R2 token: rolling invalidates it, and then there is no way back.
    and is still configured. Build separate stores with the new values, and
    require all of these:
    - The same account, endpoint, region, buckets and `RAPT_STORE_PREFIX` as
-     before.
+     before, and on a signed ledger the same ledger ID and public key. Check
+     these before any ledger call: a wrong ID or public key can fence the whole
+     ledger ([rule 6](README.md#rules-for-every-incident)).
    - Historical reads from the newly built stores: `logA.get` of an old entry,
      and `witnessB.getHistory()`, which lists and reads every version. The head
      matches the record.
-   - `reconstruct()` from a new ledger succeeds. It can reuse cached bytes, so it
-     does not replace the reads above. It also passes with a read-only key, so it
-     does not replace the canaries below. Once #9 lands, a ledger with signed
-     checkpoints also needs a full `audit()` from a fresh reader, with the
-     provisioned ledger ID and trusted public verification key.
+   - `reconstruct()` from a new ledger succeeds. It can reuse cached bytes or
+     start at a signed checkpoint, so it does not replace the reads above. It
+     also passes with a read-only key, so it does not replace the canaries
+     below. A ledger with signed checkpoints also needs a full `audit()` from a
+     fresh reader, with the provisioned ledger ID and trusted public
+     verification key.
    - Canaries under a prefix the ledger never reads. R2: `putIfAbsent`, a second
      `putIfAbsent` refused with `PreconditionFailedError`, `putIfMatch`, and a
      read back. Witness B: a plain `S3Client.request` write that returns a
-     version ID, then that version listed and read back. Once #9 lands, signed
-     checkpoints also delete on R2 (`deleteIfMatch`, for pending markers and the
-     audit fence), so test that too. A key that cannot delete leaves the canaries
+     version ID, then that version listed and read back. Signed checkpoints
+     also delete on R2 (`deleteIfMatch`, for pending markers and the audit
+     fence), so test that too. A key that cannot delete leaves the canaries
      behind.
 4. Cut over: point every process at the new names. Leave the old values where
    they are until step 6 has passed, because a saved secret cannot be read back.
@@ -156,9 +161,9 @@ versions, so without `deleteFiles` it fails and leaves them behind. Never add
 `deleteFiles` to a runtime key, and never put a runtime key in the drill
 settings. Run the drill only to check a rotated `staging` drill key, once that
 key is confirmed to reach staging only ([drill page](failed-staging-drill.md)).
-Run it with `-f suite=live`. Once #9 lands, the `live` drill fails until the
-workflow passes the checkpoint settings. That failure says nothing about the
-key.
+Run it with `-f suite=live`. As the workflow stands, the `live` drill fails
+before any request, because it passes no checkpoint settings. It cannot check a key until
+that changes, and the failure says nothing about the key.
 
 ## Never safe
 
@@ -196,8 +201,8 @@ read fails it with a non-zero exit.
 - `logA.get("log/seq-<recorded head seq, 12 digits>.json")` returns `body` and
   `etag`. The `body`, parsed as JSON, has an `entry_hash` equal to the recorded
   `head_hash`.
-- Once #9 lands, a ledger with signed checkpoints passes a full `audit()` from a
-  fresh reader.
+- A ledger with signed checkpoints passes a full `audit()` from a fresh
+  reader.
 - Every restriction held during the window was written with its original `op_id`,
   returned `witnessed: true` and was finalized on the primary.
   `pendingLogACommits` and `orphanedDecisions` are empty, and every outstanding

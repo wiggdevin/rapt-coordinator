@@ -5,7 +5,7 @@ The drill workflow and the live storage tests are on `main`. The `chaos` and
 
 ## Known problems at the heads checked
 
-Checked with `main` `ef5476e`, PR 7 `b1a0174` and PR 9 `9df9aad`.
+Checked with `main` `2e1e823` and PR 7 `8b8dbad`.
 
 - Until PR 7 merges, `main` has no `chaos` or `load` tests. Those suites, and
   `all`, are red: the gate says `no tests found (or all skipped)` and
@@ -16,11 +16,11 @@ Checked with `main` `ef5476e`, PR 7 `b1a0174` and PR 9 `9df9aad`.
   Read it before you blame `src/` for a red run.
 - `drill-manifest.json` holds expected pass counts. PR 7's counts match its
   tests, so `expected N passes, got M` comes with a failing test in the same file.
-- Once #9 lands, `live` and `all` are red. `staging` then needs
-  `WAL_CHECKPOINT_LEDGER_ID` and `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, and the
-  workflow passes neither. The gate shows only
-  `tests/storage/live/staging.test.ts test #N failed`. The workflow needs a
-  change.
+- `live` and `all` are red. `staging` needs `WAL_CHECKPOINT_LEDGER_ID` and
+  `WAL_CHECKPOINT_PUBLIC_KEY_PEM`, and the workflow passes neither. The
+  settings check passes, then both live tests fail before any request. The gate
+  shows `tests/storage/live/staging.test.ts test #N failed` and never names the
+  missing settings. The workflow needs a change.
 
 ## Start a drill
 
@@ -33,9 +33,10 @@ gh workflow run staging-drills.yml --ref main -f suite=chaos
 The suites are `live`, `chaos`, `load` and `all`. Only `all` on `main` counts as
 the gate; single suites are for diagnosis. `chaos` and `load` need no settings or
 secrets. Use `live` or `all` only once the staging keys are confirmed to reach
-staging only, and the witness endpoint, region and bucket are checked by hand (no
-guard checks where the endpoint points). The full contract is
-`docs/ops/STAGING-DRILLS.md`.
+staging only, and the witness endpoint, region and bucket are checked by hand
+(the code checks only that it is a bare `https://` host and not a Cloudflare R2
+one). The full
+contract is `docs/ops/STAGING-DRILLS.md`.
 
 ## How you notice
 

@@ -69,8 +69,9 @@ body.
    `token_id` and, from `intent`: `op_id`, `intent_id`, `action`,
    `prev_deployment_id`, `target_deployment_id`, `prev_last_alias_request`,
    `expected_epoch`. A `null` from a fresh in-memory store proves nothing.
-2. A `reconstruct()` from a fresh reader that succeeds. Once #9 lands, a signed
-   ledger also needs a full `audit()` from a fresh reader. If either fails, go to
+2. A `reconstruct()` from a fresh reader that succeeds. A signed ledger also
+   needs a full `audit()` from a fresh reader, because `reconstruct()` can
+   start at the last signed checkpoint. If either fails, go to
    [witness fork or gap](witness-fork-or-gap.md). The takeover does not run an
    audit or compare with your last record.
 3. The evidence for `intent.op_id`:
@@ -119,7 +120,7 @@ operation must do, with the holder confirmed gone and both mutation locks held:
 1. If `(await ledger.reconstruct()).pendingLogACommits` holds `intent.op_id`,
    pass the
    [checks before you reconcile](witness-fork-or-gap.md#before-you-reconcile)
-   (and, once #9 lands, a full `audit()` of a signed ledger). Then call
+   (and, for a signed ledger, a full `audit()`). Then call
    `reconcilePendingDecisions(intent.expected_epoch)`.
 2. Read back. Go on only when the `op_id` is no longer pending and
    `findSequencedDecisionForOp(intent.op_id)` shows the `COMMIT` at or below
@@ -156,8 +157,8 @@ intent) stay held until the last step.
 3. The exact prior intent has
    [positively settled](#what-a-protected-inspection-must-show) and Vercel shows
    no promote or rollback running. If not, stop here and escalate.
-4. Before any write: a fresh `reconstruct()` succeeds, once #9 lands a full
-   `audit()` passes, and both
+4. Before any write: a fresh `reconstruct()` succeeds, a full `audit()` of a
+   signed ledger passes, and both
    [checks before you reconcile](witness-fork-or-gap.md#before-you-reconcile)
    pass. After a write, a shortened log can pass the first check.
 5. Read the mutex, the proposal, the sequenced decision and its witness coverage.
@@ -233,10 +234,10 @@ exists yet: keep frozen and escalate.
 - Running `recoverOrEmergencyRollback` only to clear a lease.
 - Promoting or rolling back from the Vercel console, CLI or API. It replaces the
   last alias request, and the leased intent can then never settle.
-- Starting a takeover while Witness B is flaky, or with a token that may be
-  revoked mid-run. The takeover rewrites the lease before it sends the rollback.
-  A failure in between can leave a lease that names a rollback that was never
-  sent.
+- Starting a takeover while Witness B is flaky or slow, or with a token that
+  may be revoked mid-run. The takeover rewrites the lease before it sends the
+  rollback. A failure in between can leave a lease that names a rollback that
+  was never sent.
 - Treating three minutes, a missing 409 or a dead process as proof that Vercel
   settled.
 - Running any recovery step from your own machine with live credentials.
@@ -248,8 +249,8 @@ The protected operation must read all of these back:
 - `readLease()` returns `null`.
 - Production is on the deployment you intended, with a terminal job status.
 - `reconstruct()` succeeds with no orphaned or pending decisions, and
-  `witnessedSeq` equals `logASeq`. Once #9 lands, a full `audit()` from a fresh
-  reader also passes.
+  `witnessedSeq` equals `logASeq`. For a signed ledger, a full `audit()` from a
+  fresh reader also passes.
 - The publication has a witnessed `ABORT`, or a witnessed `COMMIT` that the
   primary activated, with the approval consumed.
 - The primary database pointer matches the live shell.
