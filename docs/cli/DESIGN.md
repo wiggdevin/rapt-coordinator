@@ -16,7 +16,8 @@ library plus a `bin` that runs in two places only:
 2. Inside a `workflow_dispatch` workflow, in the protected `staging` or
    `production` environment, with read-only storage keys that exist only there.
    The output passes the same evidence scan as the drill results before anyone
-   sees it.
+   sees it. That workflow is planned and not built: see
+   [The workflow file](#the-workflow-file).
 
 The library and the `bin` enforce this before either store client is built.
 
@@ -37,9 +38,9 @@ The library and the `bin` enforce this before either store client is built.
 The library also exports `inspect`, which runs a command over stores the caller
 has built, as the tests do with the fakes. It is for tests. It builds no client
 and reads no settings or keys, so it cannot check a target. It therefore refuses
-`production`, and `--replay` with `staging`. Its command, environment and options
-are held to the same forms as arguments, and its report to the same closed
-shapes.
+`production`, and `--replay` with `staging`. Its command and environment are held
+to the known names, each option's value to the same form as an argument, and its
+report to the same closed shapes.
 
 This repository is public, so **treat every byte of output as public**.
 
@@ -126,7 +127,8 @@ in memory only. It never falls back to the runtime's read-write names or to the
 rest of the environment. `readStorageConfig()` checks the form of each value and
 that both bucket names match the environment, before the first request. It also
 requires a payload key, so it gets a random one that can decrypt nothing. A
-payload key setting that is present is refused.
+payload key or signing key setting that has a value is refused. An empty or
+blank one counts as unset, because a workflow sends an unset variable that way.
 
 A workflow turns an unset variable into an empty string. So an empty prefix has
 to be said twice, with `RAPT_OPS_PREFIX_IS_ROOT`.
@@ -282,6 +284,8 @@ command waits and checks once more. What the first look saw is kept:
   different is damage (`log_entry_changed`, `decision_changed`,
   `witness_record_changed`), and no list is then shown as complete. The same
   holds between the two witness reads and the two log listings inside one look.
+  `ledger head` compares the listed sequence numbers and the witness records
+  only: it does not read every entry.
   Nothing in the ledger deletes entries or decisions.
 - **A `COMMIT` that was seen stays binding** until that same operation's `COMMIT`
   is seen both sequenced and witnessed. A later inventory never erases it, however
@@ -326,7 +330,8 @@ that failed after the client's own retries, a refused key, damage.
 
 What a replay saw of work on its way binds the answer as much as the walk does. A
 `COMMIT` it reports as pending that the walk did not see is a finding
-(`commit_pending`). Heads or counts that differ from the walk's make
+(`commit_pending`, when it counts more than the walk did). Heads or counts that
+differ from the walk's make
 `freeze explain` say `unclear`.
 
 A pass does not show who wrote an entry. After a leaked key, compare with your
@@ -416,8 +421,8 @@ and so is a reconcile lock that is malformed or held and unexpired. A reconcile
 lock whose generation cannot be raised is malformed, since it cannot be taken
 over. A time outside 2000 to 2100 gives no age. It does not
 walk the ledger, so it works when the witness does not. It reads entry 1, so an
-empty target is not reported as "no lease". Only the anchor catches another
-ledger.
+empty target is not reported as "no lease", and an entry 1 that is not text is a
+finding. Only the anchor catches another ledger.
 
 ## `freeze explain`
 
@@ -505,9 +510,9 @@ entry's time counts only when there is no object.
 
 It always lists what it did not check: the holder process, its token, the
 primary database, Vercel and, without a passing replay, payloads and baselines.
-With a held lease the summary also says to run again with `--expect` before any
-write, and that without replay this is not the inspection "Before you reconcile"
-asks for.
+With a held lease the summary also says what is still to do before any write,
+until a replay has passed and `--expect` has matched. Where replay is off it says
+that this is not the inspection "Before you reconcile" asks for.
 
 Exit 0 only for `no_lease` with nothing orphaned or unwitnessed and no malformed
 or unexpired held reconcile lock.
