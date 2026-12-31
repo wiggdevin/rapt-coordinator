@@ -1,9 +1,9 @@
 import { AwsClient } from "aws4fetch";
 import { setTimeout as delay } from "node:timers/promises";
 import { PreconditionFailedError, RecoveryFailClosedError, sha256Hex } from "../ledger/wal.js";
-import { checkSize, MAX_OBJECT_BYTES, StorageUnavailableError } from "../ledger/errors.js";
+import { checkSize, MAX_OBJECT_BYTES, StorageAuthError, StorageUnavailableError } from "../ledger/errors.js";
 import { errorCode, parsePage, type ListedObject } from "./listing.js";
-export { StorageUnavailableError };
+export { StorageAuthError, StorageUnavailableError };
 
 export interface S3Options {
   endpoint: string;
@@ -30,9 +30,6 @@ export class ConditionalRequestConflictError extends RecoveryFailClosedError {
   readonly retryable = true;
 }
 
-export class StorageAuthError extends RecoveryFailClosedError {
-  override name = "StorageAuthError";
-}
 export class StorageResponseError extends RecoveryFailClosedError {
   override name = "StorageResponseError";
 }

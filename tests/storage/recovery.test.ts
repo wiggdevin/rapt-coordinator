@@ -314,3 +314,55 @@ it("defers witness confirmation after an unavailable preflight even if B recover
   expect((await ledger.recordRestriction(withdraw)).witnessed).toBe(true);
   expect(fake.versions).toHaveLength(1);
 });
+
+it("enforces epoch increments at append, replay and subsequent COMMIT", async () => {
+  const { ledger, fake, logA, open } = fixture();
+  await ledger.proposeGrant(pointer);
+  const bump = { op_id: "bump", op_type: "EPOCH_INCREMENT" as const, epoch: 1, payload: { new_epoch: 5 } };
+  await expect(ledger.recordRestriction(bump)).rejects.toBeInstanceOf(RecoveryFailClosedError);
+  expect(fake.r2.has(entryKey(2))).toBe(false);
+  await ledger.recordRestriction({ ...bump, epoch: 5 });
+  await expect(ledger.commitGrant(commit)).rejects.toBeInstanceOf(PreconditionFailedError);
+  const fields = { ...bump, kind: "RESTRICT" as const, seq: 2, ts: runtime.now().toISOString(),
+    prev_hash: JSON.parse((await logA.get(entryKey(1)))!.body).entry_hash };
+  const bad = { ...fields, entry_hash: sha256Hex(canonicalJson(fields)) };
+  fake.r2.set(entryKey(2), { body: canonicalJson(bad), etag: '"legacy"' });
+  fake.versions[0]!.body = canonicalJson(toWitness(bad));
+  await expect(open().reconstruct()).rejects.toThrow(/epoch increment/i);
+});
+
+it("remembers partial batch progress before witness loss", async () => {
+  const { fake, logA, witnessB, cipher, remove } = fixture();
+  const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
+  fake.unavailable = true;
+  await ledger.recordRestriction(withdraw);
+  await ledger.recordRestriction({ ...withdraw, op_id: "second" });
+  fake.unavailable = false;
+  const put = witnessB.commitHead.bind(witnessB);
+  witnessB.commitHead = async (...args) => {
+    if (args[0].seq === 2) fake.failWrites = true;
+    return put(...args);
+  };
+  await expect(ledger.reconcilePendingDecisions(1)).rejects.toBeInstanceOf(StorageUnavailableError);
+  expect(await witnessB.getHead()).toMatchObject({ seq: 1 });
+  remove(entryKey(2));
+  remove(entryKey(1));
+  fake.unavailable = true;
+  await expect(ledger.recordRestriction({ ...withdraw, op_id: "third" })).rejects.toThrow(/truncated/);
+});
+
+it.each(["log/", "payloads/", "decisions/", "versions"])("discards wrong cached bytes in %s once", async prefix => {
+  const { fake, ledger, open, cipher, events } = fixture();
+  await ledger.proposeGrant(pointer);
+  await ledger.commitGrant(commit);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const key = [...fake.r2.keys()].find(k => k.startsWith("checkpoints/"))!;
+  const context = { epoch: 4, op_type: "CACHE", op_id: key.slice(-69, -5) };
+  const object = fake.r2.get(key)!;
+  const bundle = JSON.parse(cipher.decrypt(object.body, context));
+  if (prefix === "versions") bundle.versions[0][1] = "bad";
+  else bundle.objects.find(([k]: [string]) => k.startsWith(prefix))[1].body = "bad";
+  object.body = cipher.encrypt(JSON.stringify(bundle), context);
+  expect((await open().reconstruct()).editions.has("ed")).toBe(true);
+  expect(events).toEqual([{ kind: "read", sequence: 4, size: Buffer.byteLength(object.body) }]);
+});

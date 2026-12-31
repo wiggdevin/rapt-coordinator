@@ -76,11 +76,12 @@ export abstract class VersionedWitnessStore implements WitnessStore {
 
   // A verified append extends this single-use prefix for the next adjacent
   // record. Every PUT still receives its own pinned version verification.
-  async commitBatch(records: WitnessHead[], verified: WitnessHead[]) {
+  async commitBatch(records: WitnessHead[], verified: WitnessHead[], onWitnessed?: (head: WitnessHead) => void) {
     let proof = verified;
     for (const record of records) {
       if (record.seq !== (proof.at(-1)?.seq ?? 0) + 1) throw new RecoveryFailClosedError("Witness B gap");
       const head = await this.commitHead(record, proof);
+      onWitnessed?.(head);
       proof = [Object.freeze(head)];
       this.proofs.add(proof);
     }

@@ -25,3 +25,7 @@ export class StorageSizeError extends RecoveryFailClosedError {
 export function checkSize(body: string) {
   if (Buffer.byteLength(body) > MAX_OBJECT_BYTES) throw new StorageSizeError("Storage request exceeds size limit");
 }
+
+export class StorageAuthError extends RecoveryFailClosedError {
+  override name = "StorageAuthError";
+}

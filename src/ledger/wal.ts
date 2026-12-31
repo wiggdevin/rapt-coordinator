@@ -12,13 +12,13 @@ import {
   WitnessHead,
 } from "../contract/jan-v1-contract.js";
 
-import { checkSize, RecoveryFailClosedError, StorageUnavailableError, PrimaryHookError } from "./errors.js";
+import { StorageAuthError, checkSize, RecoveryFailClosedError, StorageUnavailableError, PrimaryHookError } from "./errors.js";
 import type { PayloadCipher } from "./cipher.js";
 import { acquireReconcileLock } from "./lease.js";
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
 import type { CacheEvent } from "./cache.js";
 export type { CacheEvent, SerializedBaselineSnapshot };
-import { checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, toWitness, type Prefix } from "./protocol.js";
+import { checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, toWitness, type Prefix } from "./protocol.js";
 
 export class PreconditionFailedError extends Error {
   readonly status = 412;
@@ -52,7 +52,7 @@ export interface WitnessStore {
   primeVersions?(versions: Array<[string, string]>): void;
   getHead(): Promise<WitnessHead | null>;
   commitHead(head: WitnessHead, verified?: WitnessHead[]): Promise<WitnessHead>;
-  commitBatch?(records: WitnessHead[], verified: WitnessHead[]): Promise<void>;
+  commitBatch?(records: WitnessHead[], verified: WitnessHead[], onWitnessed?: (head: WitnessHead) => void): Promise<void>;
 }
 
 export class InMemoryObjectStore implements ConditionalObjectStore {
@@ -275,7 +275,7 @@ export class TwoPhaseLedger {
     }
     const pending = entries.slice(history.length, entry.seq);
     if (pending.length > 1 && this.witnessB.commitBatch) {
-      await this.witnessB.commitBatch(pending.map(toWitness), history);
+      await this.witnessB.commitBatch(pending.map(toWitness), history, head => this.reader.witnessed(head));
       this.reader.witnessed(toWitness(entry));
       return toWitness(entry);
     }
@@ -396,6 +396,7 @@ export class TwoPhaseLedger {
     checkIds(params);
     checkIds(params.payload);
     RestrictPayloadSchemas[params.op_type].parse(params.payload);
+    checkEpoch(params);
     const hook = this.options.primaryHook;
     try {
       await hook?.markPendingDurable(params.op_type, params.payload);
@@ -585,11 +586,19 @@ export class TwoPhaseLedger {
   private async readLedger() {
     const { cache } = this.reader;
     const missingCache = await cache.prime(this.options.cipher);
-    let { entries, history } = await this.reader.read();
-    if (!cache.verifyAnchor(entries, history)) {
-      cache.discard();
-      ({ entries, history } = await this.reader.read());
+    try {
+      return await this.replay(missingCache);
+    } catch (error) {
+      if (!(error instanceof RecoveryFailClosedError) || error instanceof StorageAuthError ||
+          error instanceof StorageUnavailableError || !cache.discard()) throw error;
+      return this.replay();
     }
+  }
+
+  private async replay(missingCache = false) {
+    const { cache } = this.reader;
+    const { entries, history } = await this.reader.read();
+    if (!cache.verifyAnchor(entries, history)) throw new RecoveryFailClosedError("Invalid cache anchor");
     const logASeq = entries.length;
     const witnessedSeq = history.length;
     const decisionMap = new Map<string, { record: DecisionMutex; hash: string }>();

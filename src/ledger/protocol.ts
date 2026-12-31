@@ -29,10 +29,17 @@ export function checkIds(data: Record<string, unknown>) {
   }
 }
 
+export function checkEpoch(entry: Pick<LogAEntry, "op_type" | "epoch" | "payload">) {
+  if (entry.op_type === "EPOCH_INCREMENT" && !(entry.epoch >= Number(entry.payload?.new_epoch))) {
+    throw new RecoveryFailClosedError("Invalid epoch increment");
+  }
+}
+
 function decode(body: string) {
   try {
     const entry = LogAEntrySchema.parse(JSON.parse(body));
     checkIds(entry);
+    checkEpoch(entry);
     if (entry.payload) checkIds(entry.payload);
     const { entry_hash, ...rest } = entry;
     if (sha256Hex(canonicalJson(rest)) !== entry_hash) throw new RecoveryFailClosedError("Corrupt entry_hash");
