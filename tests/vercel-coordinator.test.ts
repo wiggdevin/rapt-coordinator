@@ -107,6 +107,7 @@ describe("compareSemver", () => {
     ["1.01.0", "1.2.0"], ["1.0.01", "1.0.2"], ["1.2", "1.2.1"],
     ["1.2.3-01", "1.2.3-2"], ["1.0.0-010", "1.0.0-99"],
     ["1.2.3-", "1.2.3"], ["1.2.3-+b", "1.2.3"], ["1.2.0", "1.2.3."],
+    ["1.0.0-a-2", "1.0.0-b-1"],
     ["1.0.0-rc-1", "1.0.0-rc-2"],
     ["1.0.0-rc-1", "1.0.0"],
     ["1.0.0+build.1", "1.0.1"],
@@ -119,7 +120,10 @@ describe("compareSemver", () => {
     expect(compareSemver(later, earlier)).toBeGreaterThan(0);
   });
 
-  it.each([["1.2", "1.2.0"], ["1", "1.0.0"], ["1.2.3-1", "1.2.3-01"]])(
+  it.each([
+    ["1.2", "1.2.0"], ["1", "1.0.0"], ["1.2.3-1", "1.2.3-01"],
+    [" 1.0.0", "1.0.0"],
+  ])(
     "compares legacy equivalents %s and %s both ways", (a, b) => {
       expect(compareSemver(a, b)).toBe(0);
       expect(compareSemver(b, a)).toBe(0);
@@ -127,6 +131,7 @@ describe("compareSemver", () => {
   );
 
   it.each([
+    ["1.2.3+build.5", "1.2.3"],
     ["1.0.0+build.1", "1.0.0+build.2"],
     ["1.0.0+build-1", "1.0.0"],
     ["1.0.0-rc-1.2+build.3", "1.0.0-rc-1.2"],
@@ -673,11 +678,13 @@ const legacyMinimums = [
   "v1.0.0", "01.0.0", "1.x", "unknown", ">=1.0.0", "", "1.2.3.", "１.０.０", " 1.0.0", "1.0.0 ",
 ];
 
-it.each([...legacyMinimums, "1", "1.2", "1.0.0-01", "1.0.0-", "1.0.0-+b", "1.0.0-a..b", "1.0.0+b..c"])(
+it.each([...legacyMinimums, "1.01.0", "1.0.01", "1", "1.2", "1.0.0-01", "1.0.0-", "1.0.0-+b", "1.0.0-a..b", "1.0.0+b..c"])(
   "refuses malformed publication minimum %j before taking a lease", async minimum => {
     const { forward, provider, fake } = publication();
     const promote = vi.spyOn(provider, "promote");
-    await expect(forward(minimum)).rejects.toThrow("Invalid minShellVersion " + JSON.stringify(minimum));
+    const result = forward(minimum);
+    await expect(result).rejects.toBeInstanceOf(PublicationRejectedError);
+    await expect(result).rejects.toThrow("Invalid minShellVersion " + JSON.stringify(minimum));
     expect(fake.r2.has(SHELL_LEASE_KEY)).toBe(false);
     expect(promote).not.toHaveBeenCalled();
   },
