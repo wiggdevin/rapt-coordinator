@@ -1,8 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ConditionalRequestConflictError, StorageResponseError, UnsupportedConditionalError } from "../../src/storage/index.js";
-import { StorageAuthError, StorageUnavailableError } from "../../src/ledger/errors.js";
+import { StorageAuthError, StorageUnavailableError, WitnessReadError } from "../../src/ledger/errors.js";
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { createStoresFromEnv } from "../../src/config/index.js";
+import { DecisionProof } from "../../src/ledger/decision.js";
 import { Checkpoints, serialize } from "../../src/ledger/checkpoint.js";
 import { LogReader, entryKey, toWitness } from "../../src/ledger/protocol.js";
 import { TwoPhaseLedger, AesGcmPayloadCipher, PayloadDecryptionError, RecoveryFailClosedError, canonicalJson, decisionKey, sha256Hex,
@@ -30,6 +32,7 @@ function seeded(n: number, fixture = setup()) {
   const { fake } = fixture;
   fake.pageSize = 1000;
   // Extend a fully witnessed fixture when testing repeats from the start of history.
+  const proof = new DecisionProof(fixture.checkpoints);
   const head = fake.versions[0];
   let prev_hash = head ? JSON.parse(head.body).head_hash : "0".repeat(64);
   for (let seq = fake.versions.length + 1; seq <= n; seq++) {
@@ -37,7 +40,8 @@ function seeded(n: number, fixture = setup()) {
     const op_id = String(seq);
     const ts = runtime.now().toISOString();
     const common = { seq, prev_hash, op_id, ts, epoch: 1 };
-    const body = canonicalJson({ op_id, ref_intent_id: op_id, decision: "ABORT", decided_at: ts });
+    const body = seq % 5 === 0 ? proof.seal({ epoch: 1,
+      record: { op_id, ref_intent_id: op_id, decision: "ABORT", decided_at: ts } }) : "";
     const fields = seq % 5 === 0
       ? { ...common, kind: "ABORT" as const, ref_intent_id: op_id, decision_hash: sha256Hex(body) }
       : { ...common, kind: "RESTRICT" as const, op_type: restrict.op_type, payload: { copy_id: op_id } };
@@ -51,13 +55,13 @@ function seeded(n: number, fixture = setup()) {
 }
 
 it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", async n => {
-  const { fake, ledger, open, checkpoints } = seeded(n);
+  const { fake, ledger, open } = seeded(n);
   expect((await ledger.audit()).withdrawnCopies.size).toBe(n * 4 / 5);
   fake.requests.length = 0;
   await ledger.proposeGrant({ ...grant, payload: { copy_id: "1" } });
   await ledger.commitGrant({ op_id: "allow", epoch: 1, ref_seq: n + 1 });
   const warm = fake.requests.length;
-  expect(warm).toBe(28);
+  expect(warm).toBe(29);
   fake.requests.length = 0;
   await ledger.reconcilePendingDecisions(1);
   const beforeCheckpoint = fake.requests.length;
@@ -66,7 +70,7 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   const segments = ((await ledger.getProposalPayload("baseline"))!.chunks as string[]).length;
   await ledger.recordRestriction(restrict);
   fake.requests.length = 0;
-  const cold = open({ ...checkpoints, privateKey: undefined }).ledger;
+  const cold = open().ledger;
   const state = await cold.reconstruct();
   const recovery = fake.requests.length;
   expect(state.logASeq).toBe(n + 5);
@@ -83,7 +87,7 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   await cold.proposeGrant({ ...grant, op_id: "after" });
   await cold.commitGrant({ op_id: "after", epoch: 1, ref_seq: n + 6 });
   const resumed = fake.requests.length;
-  expect(resumed).toBe(28);
+  expect(resumed).toBe(29);
   const measure = async (work: () => Promise<unknown>) => {
     fake.requests.length = 0;
     await work();
@@ -133,8 +137,8 @@ it.each([2500, 10000, 50000])("bounds verified storage calls at %i entries", asy
   const counts = { same, propose, recover, commit, lookup, abort, first, during, offline };
   console.info({ n, segments, warm, beforeCheckpoint, recovery, idle, resumed, ...counts });
   expect(counts).toEqual({
-    same: 42 + segments, propose: 41 + segments, recover: 34 + segments,
-    commit: 17, lookup: 13, abort: 17, first: 50 + segments, during: 9, offline: 6,
+    same: 42 + segments, propose: 42 + segments, recover: 34 + segments,
+    commit: 16, lookup: 10, abort: 16, first: 49 + segments, during: 9, offline: 6,
   });
 }, 360000);
 
@@ -236,7 +240,7 @@ it("falls back on an unavailable index but refuses a witness outage", async () =
   await expect(open().ledger.reconstruct()).rejects.toBeInstanceOf(RecoveryFailClosedError);
 });
 
-it("forbids unsigned checkpoints and requires a signing key only at issuance", async () => {
+it("forbids unsigned checkpoints and requires a signing key at issuance", async () => {
   const { ledger, open, checkpoints } = setup();
   const reader = open({ ...checkpoints, privateKey: undefined }).ledger;
   await ledger.recordRestriction(restrict);
@@ -306,7 +310,7 @@ it("advances the warm overlap after signed recovery without losing operation ide
     const op_id = "grant-" + i;
     const { entry } = await warm.proposeGrant({ ...grant, op_id });
     await warm.commitGrant({ op_id, epoch: 1, ref_seq: entry.seq });
-    expect(fake.requests.length).toBe(28);
+    expect(fake.requests.length).toBe(29);
   }
   expect((await warm.proposeGrant({ ...grant, op_id: "grant-0" })).entry.seq).toBe(4);
   expect(await warm.reconstruct()).toEqual(await warm.audit());
@@ -853,7 +857,7 @@ it.each(["missing segment", "damaged segment", "checkpoint payload", "suffix dec
     const result = await open().ledger.recordRestriction({ ...restrict, op_id: "new" });
     expect(result.witnessed).toBe(true);
     expect(JSON.parse(fake.r2.get("run/" + entryKey(6))!.body)).toMatchObject({ kind: "RESTRICT", op_id: "new" });
-    expect(events).toEqual([{ kind: "read", sequence: 0, size: 0 }]);
+    expect(events).toEqual(fault === "pending marker" ? [] : [{ kind: "read", sequence: 0, size: 0 }]);
   });
 
 it.each([StorageAuthError, StorageResponseError, UnsupportedConditionalError, StorageUnavailableError])(
@@ -893,18 +897,25 @@ it.each([
   [10000, 60, 60], [10000, 100, 10], [10000, 100, 100], [50000, 60, 60], [10000, 200, 10],
 ])("witnesses a first withdrawal at %i entries with %i ms R2 and %i ms B2", async (n, r2, b2) => {
   const { ledger, fake, open } = seeded(n);
+  // Each enabled async store adds work to every promise on Node 22, even after its ledger is idle.
+  const contexts = vi.spyOn(AsyncLocalStorage.prototype, "run");
+  onTestFinished(() => contexts.mockRestore());
   await ledger.writeBaselineCheckpoint(1, "cp1");
   const segments = (await ledger.getProposalPayload("cp1"))!.chunks as string[];
+  const proof = vi.spyOn(DecisionProof.prototype, "read");
+  onTestFinished(() => proof.mockRestore());
   const fetch = fake.fetch;
   fake.requests.length = 0;
   fake.fetch = async req => {
-    if (fake.requests.length >= 24 + segments.length) throw new Error("Unexpected full scan");
+    if (fake.requests.length >= 23 + segments.length) throw new Error("Unexpected full scan");
     const ms = new URL(req.url).hostname === "witness.invalid" ? b2 : r2;
     await new Promise(resolve => setTimeout(resolve, ms));
     return fetch(req);
   };
   expect((await open().ledger.recordRestriction(restrict)).witnessed).toBe(true);
-  expect(fake.requests).toHaveLength(24 + segments.length);
+  expect(fake.requests).toHaveLength(23 + segments.length);
+  expect({ stores: new Set(contexts.mock.contexts).size, coldProofs: proof.mock.calls.length })
+    .toEqual({ stores: 1, coldProofs: 1 });
 }, 120000);
 
 it.each(["new", "recovered"])("gives a silent witness one second on a %s instance", async mode => {
@@ -1075,15 +1086,15 @@ it.each([2500, 10000])("bounds identical retries before and after a checkpoint a
     for (const mode of ["warm", "recovered", "cold"]) {
       // A fresh instance loads this one-segment checkpoint and six-entry
       // suffix. Only a pre-checkpoint version still needs a pinned GET and relist.
-      const recovery = mode === "cold" ? 32 : 0;
       const uncached = mode !== "warm" && side === "before" ? 2 : 0;
-      const expected = { RESTRICT: 5, PROPOSE: 9, COMMIT: 13, ABORT: 13 };
+      const expected = { RESTRICT: 5, PROPOSE: 9, COMMIT: 8, ABORT: 8 };
       for (const { retry, result } of cases) {
         const instance = mode === "warm" ? ledger : open().ledger;
         if (mode === "recovered") await instance.reconstruct();
         fake.requests.length = 0;
         expect(await retry(instance)).toEqual(result);
         const kind = result.entry.kind;
+        const recovery = mode === "cold" ? (kind === "RESTRICT" ? 31 : 32) : 0;
         expect(fake.requests.length, [mode, side, kind].join(" ")).toBe(expected[kind] + recovery + uncached);
       }
     }
@@ -1131,9 +1142,9 @@ it("rejects changed arguments for historical retries without appending", async (
 });
 
 it.each([
-  { withdrawals: 0, grants: 0, calls: 25 },
-  { withdrawals: 100, grants: 0, calls: 225 },
-  { withdrawals: 54, grants: 23, calls: 271 },
+  { withdrawals: 0, grants: 0, calls: 24 },
+  { withdrawals: 100, grants: 0, calls: 224 },
+  { withdrawals: 54, grants: 23, calls: 270 },
 ])("measures a cold withdrawal after $withdrawals withdrawals and $grants grants", async ({ withdrawals, grants, calls }) => {
   const { ledger, fake, open } = await checkpointFixture();
   fake.pageSize = 1000;
@@ -1196,3 +1207,52 @@ it("propagates a failed witness point read without scanning the ledger", async (
   await expect(ledger.recordRestriction(restrict)).rejects.toBeInstanceOf(StorageAuthError);
   expect(history).not.toHaveBeenCalled();
 });
+
+it("retries the verified overlap in exactly three calls without a witness point read", async () => {
+  const { ledger, fake, witnessB } = await checkpointFixture();
+  const params = { ...restrict, op_id: "overlap" };
+  const result = await ledger.recordRestriction(params);
+  const point = vi.spyOn(witnessB, "getRecord");
+  fake.requests.length = 0;
+  expect(await ledger.recordRestriction(params)).toEqual(result);
+  expect(fake.requests).toHaveLength(3);
+  expect(point).not.toHaveBeenCalled();
+});
+
+it("wraps a custom getRecord failure without exposing its message", async () => {
+  const { open } = await checkpointFixture();
+  const { ledger, witnessB } = open();
+  await ledger.reconstruct();
+  vi.spyOn(witnessB, "getRecord").mockRejectedValueOnce(new Error("adapter details"));
+  const error = await ledger.recordRestriction(restrict).catch(e => e);
+  expect(error).toBeInstanceOf(WitnessReadError);
+  expect(error.message).toBe("Witness B unreachable");
+});
+
+it.each(["proposal", "abort", "proposal lookup", "decision lookup"])(
+  "moves the verified overlap after a %s across external writes", async operation => {
+    const f = await checkpointFixture();
+    const { ledger, fake } = f;
+    await ledger.reconstruct();
+    seeded(1503, f);
+    if (operation === "proposal") await ledger.proposeGrant(grant);
+    else if (operation === "abort") await ledger.abortGrant({ epoch: 1, op_id: "cancel", ref_intent_id: "i" });
+    else if (operation === "proposal lookup") await ledger.findProposalForOp("unknown");
+    else await ledger.findSequencedDecisionForOp("unknown");
+    fake.requests.length = 0;
+    expect(await ledger.findProposalForOp("unknown")).toBeNull();
+    expect(fake.requests).toHaveLength(3);
+  }, 15000);
+
+it.each([2500, 10000])("checks all %i prior log entries on a cold withdrawal with a silent witness", async n => {
+  const { ledger, fake, open } = seeded(n);
+  await ledger.writeBaselineCheckpoint(1, "base");
+  const cold = open();
+  vi.spyOn(cold.witnessB, "getHistoryFrom").mockImplementation(() => new Promise(() => {}));
+  fake.requests.length = 0;
+  expect((await cold.ledger.recordRestriction(restrict)).witnessed).toBe(false);
+  const bodies = new Set(fake.requests.filter(r => r.method === "GET" && r.key.startsWith("run/log/")).map(r => r.key));
+  expect(bodies.size).toBe(n + 2);
+  expect(bodies.has("run/" + entryKey(1))).toBe(true);
+  expect(fake.requests).toHaveLength(n === 2500 ? 2512 : 10020);
+}, 60000);
