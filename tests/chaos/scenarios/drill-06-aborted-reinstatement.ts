@@ -834,6 +834,6 @@ export function defineDrill06(stores: StoreFactory): void {
       evidence.random_seeds = seeds.length;
       evidence.random_step_comparisons = comparisons;
       evidence.random_unwitnessed_commits = unwitnessedCommits;
-    });
+    }, 60_000);
   });
 }

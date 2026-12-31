@@ -40,7 +40,6 @@ import {
 } from "../../../src/contract/jan-v1-contract.js";
 import {
   AesGcmPayloadCipher,
-  PlaintextTestCipher,
   ReconstructedLedgerState,
   RecoveryFailClosedError,
   TwoPhaseLedger,
@@ -63,6 +62,7 @@ import {
   resolvePlay,
   stateDigest,
 } from "../support/index.js";
+import { PlaintextTestCipher } from "../support/plaintext-cipher.js";
 
 const DRILL = "drill-10-scan-matrix-dr-restore";
 

@@ -10,7 +10,6 @@ import { createHash } from "node:crypto";
 import {
   AesGcmPayloadCipher,
   ConditionalObjectStore,
-  PlaintextTestCipher,
   PreconditionFailedError,
   RecoveryFailClosedError,
   StoredObject,
@@ -29,6 +28,7 @@ import {
   unresolved,
 } from "../chaos/support/index.js";
 import { LoadConfig, runLoad } from "./harness.js";
+import { PlaintextTestCipher } from "../chaos/support/plaintext-cipher.js";
 
 const fixtureCipher = () =>
   new AesGcmPayloadCipher(createHash("sha256").update("rapt-load-findings-fixture").digest(), "staging");
