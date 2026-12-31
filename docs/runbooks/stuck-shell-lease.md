@@ -108,12 +108,38 @@ escalate.
 | A rollback that succeeded but kept its lease | Production is on the target | If it remains compatible, only the [release](#manual-release-last-resort) is left. If a reinstated edition needs a newer shell, keep the lease for a [compatible takeover](emergency-rollback.md#compatibility-retry). |
 | Matching promote succeeded, no `COMMIT` | An unpublished shell is live | The takeover in [emergency rollback](emergency-rollback.md). If the publication failed with `Stale epoch`, do not run it: keep frozen and escalate. |
 | Matching promote failed or was skipped, production still on `prev_deployment_id`, no `COMMIT` | Nothing changed in production | Seal and verify the `ABORT`, then the [release](#manual-release-last-resort). |
-| Matching rollback failed or was skipped | The takeover did not roll back | The [emergency rollback](emergency-rollback.md) takeover again, once production is confirmed unchanged. |
+| Matching rollback failed or was skipped | The takeover did not roll back | Confirm production is unchanged. Follow [compatibility retry](emergency-rollback.md#compatibility-retry) for a new takeover. A changed target requires signed authorization. |
 | Takeover at `EPOCH_WITNESSED` or `REJECTED` with only definite 401, 403 or 409 refusals | No send is outstanding. Pointers may have reverted. | Keep the lease. Verify the witnessed epoch and baseline, then use [compatibility retry](emergency-rollback.md#compatibility-retry) for a signed compatible replacement. |
 | No matching request and no proof of an idle takeover | The intent cannot be settled | **Do not clear this yourself.** Keep the locks. Human verification. No resend and no release. |
 
 A takeover (`recoverOrEmergencyRollback`) is a production rollback. Never run
 one only to clear a lease.
+
+### Interrupted dispatch
+
+The coordinator writes `DISPATCHING` **before** the HTTP POST. A crash between
+those steps looks the same as a lost reply. Fence the holder and keep both
+locks. Use the [read-only settlement checks](#what-a-protected-inspection-must-show).
+Without a matching terminal request and matching production, escalate for
+provider verification. Even a signed replacement, unchanged baseline or
+expired lease cannot justify a resend, retarget or release. With positive
+settlement, follow the matching row above.
+
+### Reinstatement
+
+Keep edition and copy reinstatements frozen while a shell lease is held or
+primary pointer reconciliation is pending. Verify the live shell meets the
+edition minimum. For a witnessed `REINSTATE_EDITION` or `REINSTATE_COPY`
+proposal, the protected writer must use
+`coordinator.commitReinstatement({ epoch, op_id, ref_seq })` and verify
+`witnessed: true` before restoring access.
+
+The coordinator checks the shell store before calling `commitGrant`. The WAL
+has no shell store dependency. Direct WAL decisions bypass this check and
+reconciliation can still finish an existing decision. Serialize reinstatement
+with shell acquisition through commit and witness confirmation. The vacancy
+check alone cannot exclude a concurrent acquisition. Never withdraw an edition
+to finish a takeover.
 
 ### A COMMIT the primary has not activated
 
@@ -192,12 +218,6 @@ intent) stay held until the last step.
    only if the lease is still the one that `readLease()` returned. The release
    call is not a check: confirm every step above before it. Never write or
    delete the object by hand.
-
-Before reinstating a withdrawn edition, confirm that no shell lease is held
-and that the live shell meets or exceeds the edition's minimum shell version.
-The coordinator checks active minimums before pointer reversion and every
-rollback send. A compatibility refusal keeps the lease for a compatible
-target. Never withdraw an edition to finish a takeover.
 
 A later publication needs a **new** `opId` and `intentId`. Never reuse an
 aborted `opId`.
