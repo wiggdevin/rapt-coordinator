@@ -6,6 +6,7 @@ import { cleanup, guard, removed, requests, started } from "./stores.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
+const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel" };
 async function run() {
   const diagnostic = env.SUITE === "providers";
   const dir = join(env.RUNNER_TEMP!, diagnostic ? "results" : "provider-proofs");
@@ -22,7 +23,7 @@ async function run() {
           [key, value - before[key as keyof typeof requests]] as const).filter(([, count]) => count > 0);
         proofs.push({
           drill, run_id: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, commit_sha: env.GITHUB_SHA,
-          adapters: Object.fromEntries(counts.map(([key]) => [key, key === "logA" ? "r2" : key === "witnessB" ? "b2" : key])),
+          adapters: Object.fromEntries(counts.map(([key]) => [key, adapters[key as keyof typeof adapters]])),
           requests: Object.fromEntries(counts),
           checks, started_at, ended_at: new Date().toISOString(),
         });

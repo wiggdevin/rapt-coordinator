@@ -12,7 +12,7 @@ The guard runs before any request. Each drill has its own directory below
 
 | Drill | Guarantee checked against R2 and B2 |
 | --- | --- |
-| 02 | Exit the writer immediately after a successful decision PUT. Reconcile from a fresh coordinator twice and verify a single witnessed COMMIT. |
+| 02 | Exit the writer immediately after a successful decision PUT. Recover a single witnessed COMMIT, witness the takeover epoch and reject the previous holder’s late COMMIT. |
 | 06 | Lose the response to an ABORT witness write. Advance the witness and verify the copy remains withdrawn on cold replay. |
 | 07 | Remove a witnessed restriction. Verify that reconstruction detects the missing tail and the durable audit fence blocks a new grant. |
 

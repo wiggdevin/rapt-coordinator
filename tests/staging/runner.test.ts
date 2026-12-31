@@ -92,6 +92,9 @@ it.each(["providers", "all"])("recovers after process exit and verifies both sto
   expect(Math.max(requests.logA, requests.witnessB)).toBeLessThan(2000);
   expect(removed.witnessB).toBe(fake.requests.filter(r => r.witness && r.method === "PUT").length);
   expect(removed.logA).toBeGreaterThan(0);
+  const writes = fake.requests.filter(r => r.method === "PUT" && r.key.includes("drill-02-"));
+  expect(writes.some(r => r.key.endsWith("/decisions/late.json"))).toBe(false);
+  expect(writes.filter(r => r.key.includes("/log/seq-"))).toHaveLength(5);
   expect(fake.requests.filter(r => r.method === "PUT" && /drill-06.*witness\/0+3.json/.test(r.key))).toHaveLength(2);
   verifyCleanup();
   const dir = join(cwd, SUITE === "providers" ? "results" : "provider-proofs");

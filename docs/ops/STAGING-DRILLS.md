@@ -112,8 +112,6 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 
 ## Provider proof
 
-**Not built yet.** The workflow has no provider step and passes neither `PROVIDERS_OUTCOME` nor `PROVIDER_DIGEST`, so `all` always fails today. The rest of this section is the contract for that step.
-
 Keep the provider step in the same job as the gate.
 [provider-manifest.json](provider-manifest.json) lists the required providers
 and checks. Log A uses R2 and Witness B uses B2. The `postgres-disposable`
