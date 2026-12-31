@@ -1,5 +1,12 @@
 # January contract 1.1.0
 
+## Next minor version
+
+`ExternalShellLease` gains an optional `dispatch` journal for the project, intent
+context, phase, epoch witness, refusal codes and settlement. Current coordinators
+do not create it. Readers reject unknown journal keys and phases. Each addition
+requires a new minor contract version. Deploy all readers before the first writer.
+
 ## Changes in 1.1.0
 
 The provisional Prodigi schemas now retain optional quote `items[].unitCost`,
@@ -8,7 +15,6 @@ and list `hasMore`. These additions follow the print adapter and its tests.
 The sandbox quote includes a unit price. The lifecycle capture records the
 date keys and an empty shipment list. Populated shipments, date values,
 order warnings, pagination and quote-only warnings still need live checks.
-The core records are unchanged.
 
 The 1.1.0 Prodigi schemas preserve 1.0.0 schema access with one exception.
 The top-level `issues` field on the `CreatedWithIssues` quote branch converts
