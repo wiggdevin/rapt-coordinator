@@ -4,6 +4,7 @@ import { PrintHttpError, PrintRouter, ProdigiFulfillmentAdapter, printHandler, t
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "pg";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PostgresPrintQueue, type PrintTask, printKey } from "../../src/queue/index.js";
@@ -182,13 +183,26 @@ describe.skipIf(!url)("pg-boss print queue", { timeout: wait.timeout + 5000 }, (
 
   it("serializes cold starts, prioritizes cleanup and charges no slots for local work", async () => {
     freshSchema();
-    const opts = { max: 3, schedule: false, limits: { prodigi: { concurrency: 1, requestsPerHour: 700 } } };
+    // Serialize fetch statements on one connection. SKIP LOCKED can otherwise
+    // bypass any higher-priority job that a competing fetch has locked.
+    const opts = { max: 1, schedule: false, limits: { prodigi: { concurrency: 1, requestsPerHour: 700 } } };
     const [q, other] = await Promise.all([open(opts), open(opts)]);
     const types = ["print.cancel", "print.vendor-deletion", "print.submit", "print.reconcile"] as const;
     for (const type of [...types].reverse()) await q.enqueue({ ...task, type });
     const seen: string[] = [];
-    await q.work(async t => { seen.push(t.type); });
-    await vi.waitFor(() => expect(seen).toEqual(types), wait);
+    let active = 0, peak = 0;
+    await q.work(async t => {
+      peak = Math.max(peak, ++active);
+      seen.push(t.type);
+      await sleep(50);
+      active--;
+    });
+    await vi.waitFor(async () => {
+      expect(await q.stats()).toMatchObject({ pending: 0, active: 0, retrying: 0, dead: 0 });
+    }, wait);
+    expect(peak).toBe(1);
+    expect(new Set(seen.slice(0, 2))).toEqual(new Set(["print.cancel", "print.vendor-deletion"]));
+    expect(seen.slice(2)).toEqual(["print.submit", "print.reconcile"]);
     expect(await query(`select * from ${schema}.vendor_rate`)).toHaveLength(0);
     // PostgreSQL 16 cannot subtract an infinite timestamp from a finite one.
     const [column] = await query(`select column_default from information_schema.columns
@@ -201,6 +215,37 @@ describe.skipIf(!url)("pg-boss print queue", { timeout: wait.timeout + 5000 }, (
     let horizon = 0;
     for (let i = 0; i < policy.retry_limit; i++) horizon += Math.min(policy.retry_delay * 2 ** i, policy.retry_delay_max);
     expect(horizon).toBeGreaterThanOrEqual(8 * 3600);
+  });
+
+  it.each([1, 4])("limits one vendor to %i concurrent handlers across two instances", async concurrency => {
+    freshSchema();
+    const opts = { limits: { prodigi: { concurrency, requestsPerHour: 700 } } };
+    const [first, second] = await Promise.all([open(opts), open(opts)]);
+    const ids = Array.from({ length: 40 }, (_, i) => String(i));
+    for (const orderId of ids) await first.enqueue({ ...task, orderId });
+
+    const completed: string[] = [];
+    let active = 0, peak = 0;
+    // Hold the first wave until all slots fill, even on a slow runner.
+    const release = Promise.withResolvers<void>();
+    try {
+      await Promise.all([first, second].map(q => q.work(async ({ orderId }) => {
+        peak = Math.max(peak, ++active);
+        await release.promise;
+        await sleep(200);
+        active--;
+        completed.push(orderId);
+      })));
+      await vi.waitFor(() => expect(peak).toBeGreaterThanOrEqual(concurrency), wait);
+    } finally {
+      release.resolve();
+    }
+    await vi.waitFor(async () => {
+      expect(await first.stats()).toMatchObject({ pending: 0, active: 0, retrying: 0, dead: 0 });
+    }, wait);
+    expect(completed).toHaveLength(ids.length);
+    expect(new Set(completed)).toEqual(new Set(ids));
+    expect(peak).toBe(concurrency);
   });
 
   it("dead-letters permanent errors immediately and recovers acceptance on scoped redrive", async () => {
