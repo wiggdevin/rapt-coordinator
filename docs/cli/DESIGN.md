@@ -1,10 +1,8 @@
 # Operator CLI design (`rapt-ops`)
 
 A read-only command-line tool for incidents. "PR 5" and similar mean pull
-requests in this repository. Written against `main` `2e1e823`, which has PR 4,
-PR 5, PR 6 and PR 9. What depends on PR 9 was checked again after it merged.
-PR 8 (`c68e703`) is unmerged, and the runbooks named below arrive with it, in
-`docs/runbooks/`.
+requests in this repository. Written against `main` `1bff653`. The operator
+runbooks are available in `docs/runbooks/` on `main`.
 
 ## Where it runs
 
@@ -117,9 +115,9 @@ The target comes from the environment. There is no flag for it.
 | `RAPT_OPS_LEDGER_ANCHOR` | A head recorded earlier, `SEQ:HASH` |
 | `WAL_CHECKPOINT_LEDGER_ID`, `WAL_CHECKPOINT_PUBLIC_KEY_PEM` | The runtime's ledger ID and public checkpoint key |
 
-The last two are public values, and `readStorageConfig()` requires them outside
-`local`, so no live command starts without them. The CLI passes them on and never
-prints them. `WAL_CHECKPOINT_PRIVATE_KEY_PEM`, the signing key, is refused.
+`readStorageConfig()` requires the ledger ID and public verification key in
+every environment, including local development. Persistent local ledgers need
+their own verification settings. The CLI never accepts a signing key.
 
 The CLI builds a fresh settings object from these names and nothing else, and
 maps the four `RAPT_OPS_*` credentials to the names `readStorageConfig()` reads,
@@ -174,12 +172,16 @@ the command line and prints none.
 each (`RAPT_OPS_LOCAL_LOG_ACCESS_KEY_ID`,
 `RAPT_OPS_LOCAL_LOG_SECRET_ACCESS_KEY`,
 `RAPT_OPS_LOCAL_WITNESS_ACCESS_KEY_ID`,
-`RAPT_OPS_LOCAL_WITNESS_SECRET_ACCESS_KEY`), and optionally
+`RAPT_OPS_LOCAL_WITNESS_SECRET_ACCESS_KEY`), the ledger ID and the public key
+(`RAPT_OPS_LOCAL_WAL_CHECKPOINT_LEDGER_ID` and
+`RAPT_OPS_LOCAL_WAL_CHECKPOINT_PUBLIC_KEY_PEM`), and optionally
 `RAPT_OPS_LOCAL_REGION` and `RAPT_OPS_LOCAL_PREFIX`. For `--replay`:
 `RAPT_OPS_LOCAL_WAL_KEY_HEX` and optionally `RAPT_OPS_LOCAL_WAL_KEY_ID` and
-`RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON`. Local mode takes no checkpoint
-setting. A local store is read with the
-`staging` cipher context.
+`RAPT_OPS_LOCAL_WAL_HISTORICAL_KEYS_JSON`.
+`readStorageConfig()` requires the ledger ID and public verification key in
+every environment, including local development. Persistent local ledgers need
+their own verification settings. The CLI never accepts a signing key. A local
+store is read with the `staging` cipher context.
 
 ## Output
 
@@ -274,9 +276,9 @@ then the log is still checked on its own.
 | The witness is not longer than the log | The whole ledger |
 | The payload object exists and matches `payload_sha256` | `PROPOSE` |
 | Points to its own operation's earlier `PROPOSE`, and a `COMMIT`'s epoch is not below it | `COMMIT`, `ABORT` with `ref_seq` |
-| The decision object exists, matches `decision_hash`, and agrees on value and reference | `COMMIT`, `ABORT` |
+| The signed decision envelope verifies for this ledger and matches the entry's decision hash, signed epoch, value, reference and applicable proposal hash. | `COMMIT`, `ABORT` |
 | At most one `PROPOSE` and one sequenced decision per operation | Full run |
-| Every object in `decisions/` parses and matches its key | Full run |
+| Every object in `decisions/` is checked with `DecisionProof.read` using the ledger ID and public verification key, and invalid or unverifiable proofs prevent an `ok` result. | Full run |
 
 An open proposal is valid, and so is an `ABORT` that names only an intent.
 
@@ -287,6 +289,9 @@ damage (`decision_unwitnessed_proposal`), because reconcile refuses it. Before i
 and reads again, so a write in progress is not flagged. What is still there is
 printed with a note that a slower write can look like this.
 
+Report invalid and superseded decision proofs separately from valid orphaned
+decisions, and retain every observed COMMIT as incident evidence.
+
 **Two listings are not one snapshot.** When the second look differs from the
 first (the witness or the log grew, or an entry has arrived for a decision), the
 command waits and checks once more. What the first look saw is kept:
@@ -296,8 +301,9 @@ command waits and checks once more. What the first look saw is kept:
   different is damage (`log_entry_changed`, `decision_changed`,
   `witness_record_changed`), and no list is then shown as complete. The same
   holds between the two witness reads and the two log listings inside one look.
-  `ledger head` compares the listed sequence numbers and the witness records
-  only: it does not read every entry.
+  `ledger head` compares listed sequence numbers and witness records across
+  inventories and rechecks the anchor entry's hash whenever an anchor was
+  supplied.
   Nothing in the ledger deletes entries or decisions.
 - **A `COMMIT` that was seen stays binding** until that same operation's `COMMIT`
   is seen both sequenced and witnessed. A later inventory never erases it, however
@@ -547,7 +553,7 @@ must do.
 | The runbooks ask | This version |
 | --- | --- |
 | A protected environment, read-only keys, no writes | The CLI attempts no write. The environment, its rules and the keys are planned and not verified. |
-| Verify the ledger and both destinations | **Partly.** The settings are checked and the anchor checks Log A. Witness B is checked against the log, so an empty or foreign one shows as findings. That both are the approved destinations is not verified. `lease show` does not read Witness B. |
+| Verify the ledger and both destinations | **Partly.** The settings are checked and the anchor checks Log A. Witness B is checked against the log, so an empty or foreign one shows as findings. That both are the approved destinations is not verified. `lease show` reads Witness B only when the anchor entry is missing and the log-prefix listing is empty. |
 | Any failed witness read fails the inspection | Met, also when a later read in the same run works, and in a replay. The one replay failure that is tried again is not a failed read, and needs a witness that moved forward. |
 | `reconstruct()` with the production cipher | **Not met.** The Lead ruled that this version never holds the payload key. |
 | A full `audit()` of a signed ledger | Not in this version. |
