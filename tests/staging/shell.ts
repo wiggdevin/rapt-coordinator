@@ -44,6 +44,17 @@ async function version(host: string): Promise<Version> {
   return value.version;
 }
 
+async function checkRefusal(response: Response) {
+  assert(response.status === 401 || response.status === 403);
+  assert((await response.json())?.error?.invalidToken === true);
+}
+
+export class DrillCoordinator extends SerializedShellCoordinator {
+  override waitForPositiveSettlement(params: Parameters<SerializedShellCoordinator["waitForPositiveSettlement"]>[0]) {
+    return super.waitForPositiveSettlement({ ...params, maxPolls: params.maxPolls ?? 60 });
+  }
+}
+
 export async function shellFixture(drill: string) {
   const info = async () => {
     const value = await read("/v9/projects/" + project + "?rollbackInfo=true");
@@ -91,11 +102,11 @@ export async function shellFixture(drill: string) {
       assert.equal(id, project);
       const res = await api("/v10/projects/" + project + "/promote/" + target, "POST", auth);
       if (res.status === 409) conflicts++;
-      await res.body?.cancel();
       if (auth === invalid) {
-        assert([401, 403].includes(res.status));
+        await checkRefusal(res);
         throw denied;
       }
+      await res.body?.cancel();
       return { status: res.status };
     },
     async rollback(id, target, auth) {
@@ -112,7 +123,7 @@ export async function shellFixture(drill: string) {
   async function publish(target: Version, operation: string) {
     const prefix = drill + "/" + operation;
     const { ledger, logA } = open(prefix);
-    const coordinator = new SerializedShellCoordinator(project, provider, logA, ledger);
+    const coordinator = new DrillCoordinator(project, provider, logA, ledger);
     const deployment = ids.get(target)!;
     const now = Date.now();
     let activated = false;
@@ -130,7 +141,14 @@ export async function shellFixture(drill: string) {
       },
       primary: {
         async validatePreconditions() {
-          if (!initial) assert.equal(await version(address), target);
+          if (!initial) {
+            // The public address may briefly lag a successful alias job.
+            for (let attempt = 0; attempt < 6; attempt++) {
+              if (await version(address).catch(() => undefined) === target) break;
+              if (attempt === 5) assert.fail();
+              await sleep(500);
+            }
+          }
           initial = false;
           return { ok: true };
         },
@@ -145,7 +163,8 @@ export async function shellFixture(drill: string) {
       return;
     }
     if (operation === "conflict") {
-      await assert.rejects(result, SettlementFreezeError);
+      await assert.rejects(result, error => error instanceof SettlementFreezeError &&
+        error.message.includes("repeatedly returned 409"));
       assert.equal(conflicts, 5);
       assert.equal(await live(), target);
       assert.equal((await coordinator.readLease())?.lease.intent.op_id, operation);
@@ -163,20 +182,27 @@ export async function shellFixture(drill: string) {
     assert.equal(await coordinator.readLease(), null);
   }
 
-  async function restore(original: Version) {
+  async function restore(original: Version, failure?: unknown) {
     restoring = true;
     try {
-      // A lost response can still change the alias. Observe settlement first.
-      for (let attempt = 0; attempt < 3; attempt++) {
+      if (await live() !== original) await publish(original, "restore");
+      assert.equal(await live(), original);
+    } catch (restoreError) {
+      // Storage can be unavailable after the forward POST. Only restore
+      // this staging project's known baseline. A rescue never earns proof.
+      const baseline = ids.get(original)!;
+      while (Date.now() < started + 360_000 && requests.vercel < 500) {
         try {
-          if (await live() !== original) await publish(original, "restore-" + attempt);
-          assert.equal(await live(), original);
-          return;
-        } catch (error) {
-          if (attempt === 2) throw error;
-          await sleep(500);
-        }
+          const state = await info();
+          if (state.productionDeploymentId !== baseline) {
+            const { status } = await provider.promote(project, baseline, token);
+            if (status === 201 && await live() === original) break;
+          } else if (await live() === original) break;
+        } catch { /* Re-read the target after a failed read or uncertain POST. */ }
+        const remaining = started + 360_000 - Date.now();
+        if (remaining > 0) await sleep(Math.min(500, remaining));
       }
+      throw failure ?? restoreError;
     } finally { restoring = false; }
   }
   return { ids, live, publish, restore, provider, project, token };
@@ -184,17 +210,20 @@ export async function shellFixture(drill: string) {
 
 export async function settlement() {
   const { live, publish, restore } = await shellFixture(shell);
+  let failure: unknown;
   try {
     if (await live() === "b") await publish("a", "normalize");
     const readBack = await api("/v9/projects/" + project + "?rollbackInfo=true", "GET", invalid);
-    await readBack.body?.cancel();
-    assert([401, 403].includes(readBack.status));
+    await checkRefusal(readBack);
     // Take a valid baseline and lease, then pass the invalid token to the coordinator's POST.
     await publish("b", "denial");
     await publish("b", "forward");
     await publish("b", "conflict");
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    await restore("a");
+    await restore("a", failure);
   }
   return { alias_settled: true, conflict_frozen: true, invalid_token_refused: true };
 }

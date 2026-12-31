@@ -32,7 +32,8 @@ is live and whether the lease is held
 | `Invalid baseline checkpoint` | Without signed checkpoints: a checkpoint does not fit the witness, for example an empty or older Witness B. On a signed ledger: a reader built without the signed-checkpoint settings. Check those settings before you call it damage. |
 | `Invalid signed checkpoint` | On a signed ledger: an empty or older Witness B, a missing or changed checkpoint segment, or a wrong ledger ID or public key. Stop publishing, check the settings and escalate. |
 | `Full audit required after ...` | On a signed ledger, stop every ledger writer, the checkpoint job included. Keep every withdrawal and deletion, and escalate. Never delete `audit/fence.json`. |
-| `Atomic decision mutex mismatch for ...`, `Invalid decision record`, `Decision key mismatch` | A `decisions/` object is missing, changed or disagrees with the log. |
+| `Atomic decision mutex mismatch for ...` | A `decisions/` object is missing, changed or disagrees with the log, or the reader has wrong or missing checkpoint settings. Check the ledger ID and public key against their records. Write nothing and escalate. |
+| `Decision signing key required`, `Decision key mismatch` | The checkpoint signing key, which also signs decisions, is missing or does not match the public key. Check the settings. Write nothing and escalate. |
 | `Duplicate PROPOSE for op_id ... at seq N`, `Duplicate sequenced decision for op_id ...`, `ABORT ... ref_seq mismatch ...`, `COMMIT ... invalid proposal association ...` | The log itself is invalid. Write nothing and escalate. |
 | `Payload authentication failed` | Wrong or missing payload key or key label, or a `RAPT_ENVIRONMENT` different from the writer's. |
 | `Ledger reconstruction failed` | Any other failure inside `reconstruct()`. |
@@ -46,6 +47,9 @@ Related signals:
   retried.
 - For every restriction that returned `witnessed: false`, follow step 7 of
   "Safe to do".
+- An `onCacheEvent` event of kind `decision-proof` means that a `decisions/`
+  object was not accepted. Do not take empty `orphanedDecisions` as proof that
+  there is none. Escalate.
 - On a signed ledger, treat a storage error followed by
   `Full audit required after ...` as damage. Stop every ledger writer.
 - A `COMMIT` that returns `witnessed: false` is already decided. See
@@ -104,8 +108,9 @@ escalate. See [who runs live operations](README.md#who-runs-live-operations).
    - inspect as in [inspecting the ledger](README.md#inspecting-the-ledger). A
      failed witness read fails the inspection. On a damaged witness `getHead()`
      throws: record the error name.
-   - run `reconstruct()` with the production cipher. A ledger built without one
-     throws `Payload cipher required`.
+   - check the ledger ID and public key of a signed ledger against their
+     records, then run `reconstruct()` with them and the production cipher. A
+     ledger built without a cipher throws `Payload cipher required`.
    - copy to private storage, with list and get only: `log/`, `decisions/`,
      `payloads/`, every version of every `witness/` object, `checkpoints/`,
      `checkpoint-segments/`, `checkpoint-index/`, `pending/`, `audit/` and

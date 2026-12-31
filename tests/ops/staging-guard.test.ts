@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("f27ccadb2a2d6dfac9f7863a6a729ac0a52b2252709b5a02b91b62cf4bbf4880");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("f64dd65846288c06643d8704dd5e814e66f29a6fa60c3af1d4193a02450f0ff4");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -95,11 +95,11 @@ it.each([
   expect(() => checkConfiguration(names, pkg, workflow.replace(original, changed))).toThrow();
 });
 
-it("confines four shell secrets to the guarded provider step", () => {
+it("confines shell and isolation secrets to the guarded provider step", () => {
   const mapped = workflow.split("env: &storage")[1]!.split("run:")[0]!;
   expect(mapped).toContain("RAPT_ENVIRONMENT: ${{ vars.RAPT_ENVIRONMENT }}");
   const secrets = Object.keys(storage);
-  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(22);
+  expect(workflow.match(/secrets\.\w+/g)).toHaveLength(32);
   for (const key of secrets) {
     const condition = "(inputs.suite == 'live' || inputs.suite == 'all')";
     expect(mapped.split("\n").map(line => line.trim())).toContain(
@@ -110,7 +110,16 @@ it("confines four shell secrets to the guarded provider step", () => {
   const liveStep = workflow.split("id: live")[1]!.split("- name: Ten chaos")[0]!;
   expect(liveStep).toContain("env: *storage");
   const provider = workflow.split("id: providers")[1]!.split("id: live")[0]!;
-  for (const key of [...secrets, "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
+  const isolation = [
+    "AGENT_R2_ACCESS_KEY_ID", "AGENT_R2_SECRET_ACCESS_KEY", "AGENT_R2_BUCKET",
+    "AGENT_WITNESS_B_ACCESS_KEY_ID", "AGENT_WITNESS_B_SECRET_ACCESS_KEY", "AGENT_WITNESS_B_BUCKET",
+    "AGENT_VERCEL_TOKEN", "AGENT_VERCEL_PROJECT_ID", "R2_BUCKET_MEDIA", "R2_BUCKET_EDGE",
+  ];
+  for (const key of isolation) {
+    writeFileSync(join(cwd, "results/summary.json"), JSON.stringify({ value: "synthetic-value" }));
+    expect(run("scan", { [key]: "synthetic-value" }, false)).toBe(key);
+  }
+  for (const key of [...secrets, ...isolation, "VERCEL_PROJECT_ID", "VERCEL_TEAM_ID", "VERCEL_PRODUCTION_PROJECT_ID", "VERCEL_TOKEN"]) {
     expect(provider).toContain(key + ": ${{ secrets." + key + " }}");
   }
   expect(provider).toContain("node docs/ops/staging-guard.mjs scan-providers");
@@ -210,9 +219,53 @@ it("reports only the setting name for encoded values, JSON escapes and URL compo
   expect(run("scan", env, false)).toBe("R2_SECRET_ACCESS_KEY");
 });
 
+it("screens escaped JSON keys and string values before writing proofs", () => {
+  const secret = 'fixture"quoted';
+  for (const obj of [{ nested: [secret] }, { [secret]: 1 }]) {
+    const input = JSON.stringify(obj);
+    expect(input).not.toContain(secret);
+    const result = spawnSync(process.execPath, [guard, "screen"], {
+      input, encoding: "utf8", env: { AGENT_VERCEL_TOKEN: secret },
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr.trim()).toBe("AGENT_VERCEL_TOKEN");
+    expect(result.stdout).toBe("");
+  }
+});
+
 it("keeps the main-only job and installs without scripts", () => {
   expect(workflow).toMatch(/^  drills:\n    if: github\.ref == 'refs\/heads\/main'$/m);
   expect(workflow).toMatch(/^      - run: npm ci --ignore-scripts$/m);
+});
+
+function privateRevision(yaml: string) {
+  const step = yaml.split("\n      - ").find(s => s.includes("repository: wiggdevin/rapt-private"));
+  return step?.match(/^          ref: ([a-f0-9]{40})$/m)?.[1];
+}
+
+it("pins every workflow action to exactly 40 hexadecimal digits", () => {
+  for (const file of readdirSync(".github/workflows").filter(name => name.endsWith(".yml"))) {
+    const yaml = readFileSync(join(".github/workflows", file), "utf8");
+    for (const line of yaml.split("\n")) {
+      if (/^\s*(?:-\s*)?["']?uses["']?\s*:/.test(line)) {
+        expect(line, file).toMatch(/:\s*["']?[^\s@]+@[a-f0-9]{40}["']?\s*(?:#.*)?$/i);
+      }
+    }
+  }
+});
+
+it("pins the second checkout to a full commit for all only", () => {
+  const revision = privateRevision(workflow);
+  expect(revision).toBeDefined();
+  for (const ref of ["main", revision!.slice(0, 7)]) {
+    expect(privateRevision(workflow.replace(revision!, ref))).toBeUndefined();
+  }
+  const steps = workflow.split("\n      - ").filter(s => s.includes("drill libraries"));
+  expect(steps).toHaveLength(2);
+  for (const step of steps) expect(step).toContain("if: inputs.suite == 'all'");
+  expect(steps[0]).toContain("persist-credentials: false");
+  expect(workflow.indexOf("Build drill libraries")).toBeLessThan(workflow.indexOf("live-settings.sh create"));
+  expect(steps[1]).toContain("npm ci --ignore-scripts\n          npm run build");
 });
 
 it("allows only the read-only workflow permissions, including quoted keys", () => {
