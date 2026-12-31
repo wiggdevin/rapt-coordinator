@@ -8,15 +8,21 @@ import { failedResponse, resetResponse } from "./stores.js";
 import { cleanup, guard, removed, requests, started } from "./stores.js";
 import { databaseDrills, guardPostgres, scan } from "./postgres.js";
 import { isolation, isolationName, isolationConfigured } from "./isolation.js";
+import { EdgeCleanupFailure } from "./edge.js";
+import { edgeChildDiagnostic } from "./private.js";
 import { drills, writer } from "./drills.js";
 
 const env = process.env;
 const adapters = { logA: "r2", witnessB: "b2", postgres: "postgres-disposable", vercel: "vercel", media: "r2-media", edgeStorage: "r2-edge", edge: "edge-delivery" };
 let stage = "preflight";
-function report(error: unknown) {
+function report(failure: unknown) {
+  const cleanupFailed = failure instanceof EdgeCleanupFailure;
+  const error = cleanupFailed ? failure.cause : failure;
   const classes = [AssertionError, StorageAuthError, StorageResponseError, StorageUnavailableError, RecoveryFailClosedError];
   const kind = classes.find(type => error instanceof type)?.name ?? "Error";
-  const line = "Provider drill failed: " + stage + " " + kind + failedResponse + "\n";
+  const detail = edgeChildDiagnostic(error) ?? kind + failedResponse;
+  const prefix = "Provider drill failed: " + stage + " ";
+  const line = prefix + detail + "\n" + (cleanupFailed ? prefix + "edge cleanup failed\n" : "");
   // The writer's stderr is discarded. Only this fixed diagnostic reaches the parent.
   writeSync(process.argv[2] === "writer" ? 3 : 2, line);
   process.exitCode = 1;
