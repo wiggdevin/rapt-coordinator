@@ -166,7 +166,7 @@ it("repairs orphaned COMMIT and intent ABORT without listing historical decision
 });
 
 it.each(["hint", "missing", "stale"])("handles a %s checkpoint index by verifying authoritative history", async mode => {
-  const { ledger, fake, open } = setup();
+  const { ledger, fake, open, events } = setup();
   await ledger.recordRestriction(restrict);
   await ledger.writeBaselineCheckpoint(1, "base");
   const old = fake.r2.get("run/" + hint)!;
@@ -175,7 +175,9 @@ it.each(["hint", "missing", "stale"])("handles a %s checkpoint index by verifyin
   if (mode === "hint") fake.r2.get("run/" + hint)!.body = "malformed";
   if (mode === "missing") fake.r2.delete("run/" + hint);
   if (mode === "stale") fake.r2.set("run/" + hint, old);
+  events.length = 0;
   expect((await open().ledger.reconstruct()).withdrawnCopies).toEqual(new Set(["c", "d"]));
+  if (mode === "missing") expect(events).toEqual([{ kind: "read", sequence: 2, size: 0 }]);
 });
 
 it.each(["key", "domain", "segment", "boundary", "decision", "commit", "fork", "suffix"])("fails closed on invalid %s", async mode => {
@@ -790,11 +792,12 @@ const operations = {
 };
 const expected = { restrict: "RESTRICT", propose: "PROPOSE", commit: "COMMIT", abort: "ABORT", proposal: "PROPOSE", decision: "COMMIT" };
 
-for (const fault of ["wrong hash", "absent sequences", "older baseline", "damaged segment"]) {
+for (const fault of ["missing locator", "wrong hash", "absent sequences", "older baseline", "damaged segment"]) {
   it.each(Object.keys(operations) as (keyof typeof operations)[])(
     "uses verified recovery for %s with " + fault, async operation => {
       const { ledger, fake, open, events } = fault === "older baseline" ? await delayedBaseline() : await checkpointFixture();
       const { entry } = await ledger.proposeGrant(grant);
+      if (fault === "missing locator") fake.r2.delete("run/" + hint);
       if (fault === "wrong hash") changeHint(fake, { hash: sha256Hex("wrong") });
       if (fault === "absent sequences") changeHint(fake, { proposal: 999, commit: 1000 });
       if (fault === "damaged segment") fake.r2.get([...fake.r2.keys()].find(k => k.includes("checkpoint-segments/"))!)!.body += "!";

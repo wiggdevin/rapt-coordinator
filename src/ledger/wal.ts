@@ -252,6 +252,13 @@ export class TwoPhaseLedger {
     if (this.payloadFailure) throw this.payloadFailure;
   }
 
+  private reportMissingLocator(prefix: Prefix) {
+    // Before the first checkpoint an absent locator is expected.
+    const proposal = prefix.entries.find(e => e.op_type === "BASELINE_CHECKPOINT");
+    if (proposal) this.reader.cache.missing(proposal.seq);
+    return prefix;
+  }
+
   private async preflight(opId: string, budget?: WitnessBudget, ref = Infinity): Promise<Prefix> {
     await this.waitForPrime();
     const fenced = await this.fence?.read();
@@ -264,9 +271,10 @@ export class TwoPhaseLedger {
         if (window) {
           const result = await this.replay(false, window);
           this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
-        } else if (!budget) {
+        } else {
           // A missing locator cannot establish that no checkpoint exists.
-          return this.readLedger(true);
+          const direct: Promise<Prefix> = budget ? this.reader.read(true, true, ref, budget) : this.readLedger(true);
+          return direct.then(prefix => this.reportMissingLocator(prefix));
         }
       } catch (error) {
         if (!budget && !canReplay(error)) throw error;
@@ -775,9 +783,9 @@ export class TwoPhaseLedger {
       // when only the optional locator is unavailable.
       if (!reconstructing || !(error instanceof StorageUnavailableError)) throw error;
       this.reader.cache.missing(0);
-      return undefined;
+      return null; // Already reported the failed read.
     });
-    if (!hint) return;
+    if (!hint) return hint;
     const obj = await this.logA.get(entryKey(hint.proposal));
     if (!obj) throw new RecoveryFailClosedError("Checkpoint proposal missing");
     const proposal = decode(obj.body);
@@ -806,6 +814,7 @@ export class TwoPhaseLedger {
     if (this.checkpoints) {
       const observed = await this.fence!.read();
       if (!audit && observed) throw new AuditFencedError(observed);
+      let missingLocator = false;
       if (!audit) {
         let sequence = 0;
         try {
@@ -823,6 +832,7 @@ export class TwoPhaseLedger {
             const prefix = await this.reader.suffix(prior.boundary);
             return await this.replay(false, { base: prior.base, prefix });
           }
+          missingLocator = window === undefined;
         } catch (error) {
           if (!canReplay(error)) throw error;
           this.reader.cache.missing(sequence);
@@ -833,6 +843,7 @@ export class TwoPhaseLedger {
         if (error instanceof LedgerIntegrityError) await this.fence!.raise(error);
         throw error;
       });
+      if (missingLocator) this.reportMissingLocator(result);
       await this.fence!.clear(observed);
       this.audited = undefined;
       const boundary = result.entries.at(-1);
