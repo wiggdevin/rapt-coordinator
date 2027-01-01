@@ -4,11 +4,9 @@ import { PrintEventSchema, type PrintJob } from "../contract/jan-v1-contract.js"
 import type { PrintFulfillmentAdapter, PrintOrderResult, PrintQuote, PrintVendorDeletionResult, Shipment } from "./adapter.js";
 import { normalize } from "./address.js";
 import { parse, PrintFailure, PrintHttpError, requestJson, UncertainCancel, unreadableReply, type PrintRequest, type Transport } from "./http.js";
+import { orderId, permittedAsset, prodigiBaseUrl, PRODIGI_SKU_DIRECT, validId } from "./prodigi-rules.js";
 
 export const PRODIGI_SKU_US_BLANK_ENVELOPE = "GLOBAL-GRE-MOH-7X5-BLA";
-const LIVE = "https://api.prodigi.com/v4.0";
-const SANDBOX = "https://api.sandbox.prodigi.com/v4.0";
-const DIRECT = "GLOBAL-GRE-MOH-7X5-DIR";
 
 export interface ProdigiDeletionDispatch {
   dispatchDeletionTicket(vendorOrderId: string): Promise<{ ticketId: string; expectedCompletionDays: number }>;
@@ -119,33 +117,9 @@ export function defaultProdigiSku() {
 export function prepareProdigi(job: PrintJob) {
   const parsed = normalize({ ...job, sku: job.sku?.trim() || defaultProdigiSku() });
   if (parsed.fulfillment_mode === "direct_gift_mail"
-    ? parsed.recipient.country_code !== "GB" || parsed.sku !== DIRECT
+    ? parsed.recipient.country_code !== "GB" || parsed.sku !== PRODIGI_SKU_DIRECT
     : parsed.sku.toUpperCase().endsWith("-DIR")) throw new PrintFailure("validation");
   return parsed;
-}
-
-function permittedAsset(asset: URL) {
-  if (asset.protocol !== "https:" || asset.username || asset.password || /%(?:2f|5c|25)/i.test(asset.pathname))
-    return false;
-  // Reject invalid UTF-8 and dot segments hidden by path parameters.
-  try {
-    const path = decodeURIComponent(asset.pathname);
-    if (/\p{Cc}/u.test(path) || /\/\.{1,2};/.test(path)) return false;
-  } catch { return false; }
-  return process.env.PRINT_ASSET_ALLOWED_HOSTS?.split(",").some(entry => {
-    const rule = entry.trim();
-    const slash = rule.indexOf("/");
-    if (slash <= 0 || rule.slice(0, slash).toLowerCase() !== asset.host) return false;
-    const prefix = rule.slice(slash).replace(/\/+$/, "");
-    if (!prefix || !asset.pathname.startsWith(prefix + "/")) return false;
-    return /[^\s/\p{Default_Ignorable_Code_Point}]/u.test(decodeURIComponent(asset.pathname.slice(prefix.length + 1)));
-  });
-}
-
-const orderId = z.string().regex(/^[A-Za-z0-9_-]{1,120}$/);
-function validId(id: string) {
-  if (!orderId.safeParse(id).success) throw new PrintFailure("validation");
-  return id;
 }
 
 function token(secret: string, ref: string, generation: number) {
@@ -158,11 +132,7 @@ export class ProdigiFulfillmentAdapter implements PrintFulfillmentAdapter {
   private readonly baseUrl: string;
 
   constructor(private readonly config: ProdigiAdapterConfig = {}) {
-    this.baseUrl = (config.baseUrl?.trim() || process.env.PRODIGI_BASE_URL?.trim() ||
-      (config.sandbox === false ? LIVE : SANDBOX)).replace(/\/+$/, "");
-    if (![LIVE, SANDBOX].includes(this.baseUrl) ||
-        (config.sandbox !== undefined && config.sandbox !== (this.baseUrl === SANDBOX)))
-      throw new PrintFailure("configuration");
+    this.baseUrl = prodigiBaseUrl(config);
   }
 
   private request(path: string, body?: object, context?: PrintRequest, key?: string) {

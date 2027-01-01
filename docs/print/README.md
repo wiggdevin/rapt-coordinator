@@ -301,6 +301,31 @@ Return a retryable response for `callback_pending` (binding not saved yet)
 and `callback_throttled`. An invalid token is `invalid_callback`. Deduplicate
 event_id and compare occurred_at atomically before updating state.
 
+### Prodigi for the private service
+
+`ProdigiPrinter` (`src/print/port.ts`) is the printer behind the private service's `PrintVendorPort`. That service keeps the
+orders, decides when to send, stop and ask, and repeats what failed. So this class has no queue, no store and no callback, and
+the pipeline above does not run for its orders. It is not connected to a process yet.
+
+| Setting | Meaning |
+|---|---|
+| `products` | Our product codes with the printer's. An order with a code that is missing here is never sent |
+| `Rejected` | `PrintRejectedError` of the running copy of the private service. Another copy of that class is not recognized |
+| `PRODIGI_API_KEY`, `PRODIGI_BASE_URL`, `PRINT_ASSET_ALLOWED_HOSTS` | As above |
+| `onFailure` | Gets the call and a code of each failure, for the log. Neither quotes the order or the printer |
+
+- One order has one item for each card, 100 at most, because each card has its own file.
+- Only an address that no card can be sent to is a rejection. Everything else that fails means "not known", an HTTP 400 as well:
+  the printer does not say whether the address was the reason.
+- `refused` needs the printer's own "no longer available" and an order that is still going on.
+- An order is `shipped` once the printer calls it complete and every parcel left and has an id. Otherwise it stays in production
+  and needs attention.
+- `attention` is `asset_download`, `vendor_issues` or `unknown_status`. What exactly is wrong is in the printer's dashboard.
+- After a 429, every call fails at once until the time that the printer asked for is over, or for a minute. Each process
+  keeps this to itself and forgets it at a restart.
+- Raise `REQUEST_VERSION` with every change to the request. An order that was handed over under another version is looked up,
+  and not sent again.
+
 ### Deletion
 
 The [v4 reference](https://www.prodigi.com/print-api/docs/v4/) specifies

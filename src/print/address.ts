@@ -1,4 +1,4 @@
-import { type PrintJob, PrintJobSchema } from "../contract/jan-v1-contract.js";
+import { PrintAddressSchema, type PrintAddress, type PrintJob, PrintJobSchema } from "../contract/jan-v1-contract.js";
 import { PrintFailure } from "./http.js";
 
 // Assigned ISO 3166-1 alpha-2 codes (IANA tzdata iso3166.tab). Intl also accepts aliases.
@@ -13,8 +13,8 @@ TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW`.spli
 
 const states = new Set(("AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC AS GU MP PR VI AA AE AP").split(" "));
 
-export function normalize(job: PrintJob) {
-  const r = job.recipient;
+/** The address as it is sent. `validation` means that nobody can be sent a card there as it is written. */
+export function normalizeRecipient(r: PrintAddress): PrintAddress {
   if (Object.values(r).some(value => value && /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]/u.test(value)))
     throw new PrintFailure("validation");
   const rawCountry = r.country_code.trim();
@@ -31,7 +31,13 @@ export function normalize(job: PrintJob) {
   };
   if (Object.values(recipient).some(v => v && v.length > 100) ||
       recipient.postal_code.length > 20) throw new PrintFailure("validation");
-  const parsed = PrintJobSchema.safeParse({ ...job, recipient });
+  const parsed = PrintAddressSchema.safeParse(recipient);
+  if (!parsed.success) throw new PrintFailure("validation");
+  return parsed.data;
+}
+
+export function normalize(job: PrintJob) {
+  const parsed = PrintJobSchema.safeParse({ ...job, recipient: normalizeRecipient(job.recipient) });
   if (!parsed.success) throw new PrintFailure("validation");
   return parsed.data;
 }
