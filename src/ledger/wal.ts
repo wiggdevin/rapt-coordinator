@@ -546,6 +546,7 @@ export class TwoPhaseLedger {
     await this.checkGrant();
     // From the last verified boundary on, and an older entry through the signed index. Anything else could come from memory after the
     // log lost it, so it needs both histories.
+    await this.waitForPrime();
     let prefix = this.checkpoints && await this.preflight(entry.op_id);
     if (!prefix?.boundary || !atSeq(prefix, entry.seq)) prefix = await this.reader.read();
     const stored = atSeq(prefix, entry.seq);
