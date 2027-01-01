@@ -188,25 +188,28 @@ it("believes only a locator that names a checkpoint in the log, and repairs any 
   const locator = "checkpoint-index/latest.json";
   const entry = (seq: number) => log(fake)[seq - 1];
   await start().issuer.check();
+  await start().cards.record(batch(1)); // 503 and 504
   const good = fake.r2.get(locator)!.body;
-  expect(await start().ledger.checkpointPosition()).toEqual({ witnessedSeq: 502, coveredSeq: 500 });
+  expect(await start().ledger.checkpointPosition()).toEqual({ witnessedSeq: 504, coveredSeq: 500 });
   const wrong = [
     "{",
     JSON.stringify({ proposal: 90_000, commit: 90_001, hash: "0".repeat(64) }),
     JSON.stringify({ proposal: 501, commit: 502, hash: "0".repeat(64) }),
     JSON.stringify({ proposal: 499, commit: 500, hash: entry(500).entry_hash }),
     JSON.stringify({ proposal: 500, commit: 502, hash: entry(502).entry_hash }),
+    JSON.stringify({ proposal: 503, commit: 504, hash: entry(504).entry_hash }),
+    JSON.stringify({ proposal: 501, commit: 504, hash: entry(504).entry_hash }),
   ];
   const now = { r2: new Map(fake.r2), versions: [...fake.versions] };
   for (const body of wrong) {
     fake.r2.set(locator, { body, etag: '"1"' });
     const first = start();
-    expect(await first.ledger.checkpointPosition(), body).toEqual({ witnessedSeq: 502, coveredSeq: 0 });
+    expect(await first.ledger.checkpointPosition(), body).toEqual({ witnessedSeq: 504, coveredSeq: 0 });
     await first.issuer.check();
-    expect(JSON.parse(fake.r2.get(locator)!.body), body).toMatchObject({ proposal: 503, commit: 504 });
+    expect(JSON.parse(fake.r2.get(locator)!.body), body).toMatchObject({ proposal: 505, commit: 506 });
     // So the next process knows.
     await start().issuer.check();
-    expect(log(fake), body).toHaveLength(504);
+    expect(log(fake), body).toHaveLength(506);
     fake.r2.clear();
     for (const [key, value] of now.r2) fake.r2.set(key, value);
     fake.versions.splice(0, Infinity, ...now.versions);
@@ -235,6 +238,13 @@ it("does not believe a locator whose commit is not the one that was verified", a
   fake.r2.set(key, { ...stored, body: JSON.stringify({ ...forged, entry_hash }) });
   fake.r2.set("checkpoint-index/latest.json", { body: JSON.stringify({ proposal: 501, commit: 502, hash: entry_hash }), etag: '"1"' });
   expect(await ledger.checkpointPosition()).toEqual({ witnessedSeq: 503, coveredSeq: 0 });
+});
+
+it("does not count a checkpoint that Witness B has not seen", async () => {
+  const { fake, start } = await due();
+  await start().issuer.check();
+  fake.versions.pop();
+  expect(await start().ledger.checkpointPosition()).toEqual({ witnessedSeq: 501, coveredSeq: 0 });
 });
 
 it("does not issue again and again if the locator cannot be written", async () => {
