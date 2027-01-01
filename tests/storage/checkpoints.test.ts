@@ -405,6 +405,77 @@ async function windowMeetsUncovered() {
   return { ...made, kept, loseInLogA };
 }
 
+/** A ledger on a shorter history, and `meet`: another read of this process sees the longer one, is interrupted, and then it is gone. */
+async function anotherReadMeetsUncovered() {
+  const made = await windowMeetsUncovered();
+  const { ledger, logA, witnessB } = made.open();
+  const { r2, versions } = made.fake;
+  const later = [...r2].filter(([key]) => key.startsWith("run/log/") && key > "run/" + entryKey(versions.length));
+  made.loseInLogA();
+  const meet = async () => {
+    const own = [...r2].filter(([key]) => later.some(([name]) => name === key));
+    for (const [key, obj] of later) r2.set(key, obj);
+    const down = vi.spyOn(witnessB, "getHistory").mockRejectedValueOnce(new StorageUnavailableError());
+    await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+    down.mockRestore();
+    for (const [key] of later) r2.delete(key);
+    for (const [key, obj] of own) r2.set(key, obj);
+  };
+  return { ...made, ledger, logA, witnessB, meet };
+}
+
+it("lets no work that had begun go on once another read met such a checkpoint", async () => {
+  for (const work of ["propose", "window", "reconcile", "lookup", "audit"] as const) {
+    const { ledger, logA, fake, meet } = await anotherReadMeetsUncovered();
+    await (work === "reconcile" ? ledger.audit() : ledger.reconstruct());
+    if (work === "reconcile") fake.r2.delete("run/" + hint); // so it starts at what the audit read
+    let met = 0;
+    const once = async (now: boolean) => { if (now && !met++) await meet(); };
+    const put = logA.putIfAbsent.bind(logA), get = logA.get.bind(logA), list = logA.list.bind(logA), listObjects = logA.listObjects!.bind(logA);
+    vi.spyOn(logA, "putIfAbsent").mockImplementation(async (key, body) => {
+      await once(work === "propose" && key.startsWith("payloads/"));
+      return put(key, body);
+    });
+    vi.spyOn(logA, "list").mockImplementation(async prefix => { await once((work === "window" || work === "reconcile") && prefix === "pending/"); return list(prefix); });
+    vi.spyOn(logA, "get").mockImplementation(async key => { await once(work === "lookup" && key === entryKey(2)); return get(key); });
+    vi.spyOn(logA, "listObjects").mockImplementation(async (prefix, after) => {
+      await once(work === "audit" && prefix === "decisions/");
+      return listObjects(prefix, after);
+    });
+    const before = [fake.versions.length, [...fake.r2.keys()].filter(key => key.startsWith("run/log/")).length];
+    await expect({
+      propose: () => ledger.proposeGrant({ ...grant, op_id: "after" }),
+      window: () => ledger.reconstruct(),
+      reconcile: () => ledger.reconcilePendingDecisions(1),
+      lookup: () => ledger.findProposalForOp("one"),
+      audit: () => ledger.audit(),
+    }[work](), work).rejects.toThrow("Invalid signed checkpoint");
+    expect([met > 0, fake.r2.has("run/audit/fence.json")], work).toEqual([true, true]);
+    expect([fake.versions.length, [...fake.r2.keys()].filter(key => key.startsWith("run/log/")).length], work).toEqual(before);
+  }
+});
+
+it("witnesses no grant while such a checkpoint is open, and lets a withdrawal wait for nothing", async () => {
+  for (const work of ["entry", "withdrawal"]) {
+    const { ledger, witnessB, fake, meet } = await anotherReadMeetsUncovered();
+    const batch = vi.spyOn(witnessB, "commitBatch").mockRejectedValue(new StorageUnavailableError());
+    const head = vi.spyOn(witnessB, "commitHead").mockRejectedValue(new StorageUnavailableError());
+    await expect(ledger.proposeGrant({ ...grant, op_id: "after" })).rejects.toBeInstanceOf(StorageUnavailableError);
+    batch.mockRestore();
+    head.mockRestore();
+    const entry = (await ledger.findProposalForOp("after"))!;
+    await meet();
+    const versions = fake.versions.length;
+    if (work === "entry") await expect(ledger.witnessEntry(entry)).rejects.toThrow("Invalid signed checkpoint");
+    else {
+      const full = vi.spyOn(witnessB, "getHistory");
+      expect(await ledger.recordRestriction({ ...restrict, op_id: "waits" })).toMatchObject({ witnessed: false, entry: { seq: entry.seq + 1 } });
+      expect(full).not.toHaveBeenCalled();
+    }
+    expect([fake.versions.length, fake.r2.has("run/audit/fence.json")], work).toEqual([versions, work === "entry"]);
+  }
+});
+
 it("remembers what a checkpoint covered if only the window saw it", async () => {
   for (const work of ["read", "propose"]) {
     const { open, fake, loseInLogA } = await windowMeetsUncovered();
@@ -425,14 +496,13 @@ it("still remembers it after the full read was interrupted or a withdrawal went 
       await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
       loseInLogA();
     } else {
-      await ledger.recordRestriction({ ...restrict, op_id: "went-on", payload: { copy_id: "went-on" } });
-      // Everything after B's remaining records is gone, also the withdrawal.
-      fake.versions.splice(0, fake.versions.length - 6);
+      const wentOn = await ledger.recordRestriction({ ...restrict, op_id: "went-on", payload: { copy_id: "went-on" } });
+      expect([wentOn.witnessed, fake.versions.length]).toEqual([false, 6]);
       loseInLogA();
     }
     expect(fake.r2.has("run/audit/fence.json"), between).toBe(false);
     await expect(then === "read" ? ledger.reconstruct() : ledger.proposeGrant({ ...grant, op_id: "after" }), between + then)
-      .rejects.toThrow(between === "interrupted" ? "Invalid signed checkpoint" : "Witness B regressed");
+      .rejects.toThrow("Invalid signed checkpoint");
     expect(fake.r2.has("run/audit/fence.json"), between).toBe(true);
     // An audit by the process that knows of it does not end the fence either.
     await expect(ledger.audit(), between).rejects.toThrow();

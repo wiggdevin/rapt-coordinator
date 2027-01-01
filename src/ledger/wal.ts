@@ -301,10 +301,19 @@ export class TwoPhaseLedger {
     }
   }
 
-  /** Throws while an integrity failure fences the ledger, or if this instance cannot read its payloads. */
+  /**
+   * Throws while an integrity failure fences the ledger, or if this instance cannot read its payloads. Another read may have met a
+   * checkpoint that covers more than B showed, so this also waits until a full read has found all of that.
+   */
   async checkGrant() {
     await this.fence?.check();
     if (this.payloadFailure) throw this.payloadFailure;
+    if (this.checkpoints?.uncovered.size) await this.readLedger("full");
+  }
+
+  /** No reading counts while it is open whether a record is lost. A withdrawal does not ask. */
+  private settled(prefix: Prefix): Prefix | Promise<Prefix> {
+    return this.checkpoints?.uncovered.size ? this.readLedger("full") : prefix;
   }
 
   private reportMissingLocator(prefix: Prefix) {
@@ -314,12 +323,16 @@ export class TwoPhaseLedger {
     return prefix;
   }
 
-  private async preflight(opId: string, budget?: WitnessBudget, ref = Infinity): Promise<Prefix> {
+  private async preflight(opId: string, budget?: WitnessBudget, ref?: number): Promise<Prefix> {
+    const prefix = await this.look(opId, budget, ref);
+    return budget ? prefix : this.settled(prefix);
+  }
+
+  private async look(opId: string, budget?: WitnessBudget, ref = Infinity): Promise<Prefix> {
     await this.waitForPrime();
     const fenced = await this.fence?.read();
     if (!budget && this.payloadFailure) throw this.payloadFailure;
     if (fenced && !budget) throw new AuditFencedError(fenced);
-    if (!budget && this.checkpoints?.uncovered.size) return this.readLedger("full");
     let offline = !!fenced || budget?.expired;
     if (this.checkpoints && !this.active && !this.audited && !offline) {
       const attempt = { sequence: 0 };
@@ -464,7 +477,12 @@ export class TwoPhaseLedger {
     throw new PreconditionFailedError("Exceeded max concurrent Log A append retries");
   }
 
-  private async cover(entry: LogAEntry, prefix: Prefix): Promise<WitnessHead> {
+  /** For a withdrawal, `restricting` never waits for a full read. What is not witnessed now, the next reconciliation does. */
+  private async cover(entry: LogAEntry, prefix: Prefix, restricting = false): Promise<WitnessHead> {
+    const checkGrant = async () => {
+      if (restricting && this.checkpoints?.uncovered.size) throw new StorageUnavailableError("A full read has to come first");
+      await this.checkGrant();
+    };
     const { history, entries } = prefix;
     const offset = prefix.boundary?.seq ?? 0;
     checkWitness(atSeq(prefix, entry.seq), toWitness(entry));
@@ -503,7 +521,7 @@ export class TwoPhaseLedger {
       await this.witnessB.commitBatch(pending.map(toWitness), history, head => {
         checkWitness(pending[verified++], head);
         this.reader.witnessed(head);
-      }, fence && (() => this.checkGrant()));
+      }, fence && checkGrant);
       if (verified !== pending.length) throw new RecoveryFailClosedError("Incomplete witness batch");
       this.reader.witnessed(toWitness(entry));
       return toWitness(entry);
@@ -511,7 +529,7 @@ export class TwoPhaseLedger {
     for (const next of pending) {
       try {
         if (next.kind === "RESTRICT") await this.fence?.check();
-        else await this.checkGrant();
+        else await checkGrant();
         const result = await this.witnessB.commitHead(toWitness(next), next.seq === height(history) + 1 ? history : undefined);
         checkWitness(next, result);
         this.reader.witnessed(result);
@@ -540,7 +558,7 @@ export class TwoPhaseLedger {
   private async confirm({ entry, prefix }: { entry: LogAEntry; prefix: Prefix }) {
     try {
       if (prefix.unavailable) return { entry: structuredClone(entry), witnessed: false };
-      const witnessHead = await this.cover(entry, prefix);
+      const witnessHead = await this.cover(entry, prefix, entry.kind === "RESTRICT");
       await this.retire(entry);
       this.advanceVerified(prefix, entry.seq);
       return { entry: structuredClone(entry), witnessed: true, witnessHead };
@@ -574,7 +592,7 @@ export class TwoPhaseLedger {
     const { record, epoch, proposalHash } = decision;
     // A cold lookup needs the verified chain, without discovering other mutexes.
     await this.waitForPrime();
-    const prefix = this.active ? await this.preflight(opId) : await this.reader.read();
+    const prefix = this.active ? await this.preflight(opId) : await this.settled(await this.reader.read());
     const prior = this.finished(prefix, opId);
     const prop = record.ref_seq && atSeq(prefix, record.ref_seq);
     if ((record.ref_seq && (!prop || prop.kind !== "PROPOSE" || prop.op_id !== opId ||
@@ -1091,8 +1109,10 @@ export class TwoPhaseLedger {
           if (window) {
             readSequence = window.proposal.seq;
             const result = await this.replay(false, window);
-            this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
-            return result;
+            if (!this.checkpoints.uncovered.size) {
+              this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
+              return result;
+            }
           }
           // Before the first published checkpoint, repair can start at
           // the last fully verified state held by this same instance.
@@ -1100,7 +1120,8 @@ export class TwoPhaseLedger {
           if (window === undefined && reconciliation && prior) {
             attempt.sequence = prior.boundary.seq;
             const prefix = await this.reader.suffix(prior.boundary);
-            return await this.replay(false, { base: prior.base, prefix });
+            const result = await this.replay(false, { base: prior.base, prefix });
+            if (!this.checkpoints.uncovered.size) return result;
           }
           missingLocator = window === undefined;
         } catch (error) {
@@ -1185,12 +1206,14 @@ export class TwoPhaseLedger {
   /**
    * B is read before Log A, so a checkpoint issued in between covers more than that look at B showed. It was proposed only after B held
    * all of it. So the next full read has to find everything that it covers, in both stores. Otherwise a record is lost. This also holds
-   * if a window met the checkpoint, and if a full read was interrupted since.
+   * if a window met the checkpoint, if a full read was interrupted since, and if another read of this process met it meanwhile.
    */
   private async replayAll(everyImage: boolean) {
     for (let looks = 0; looks < 5; looks++) {
-      try { return await this.replay(false, undefined, false, everyImage); }
-      catch (error) { if (!(error instanceof UncoveredCheckpointError)) throw error; }
+      try {
+        const result = await this.replay(false, undefined, false, everyImage);
+        if (!this.checkpoints!.uncovered.size) return result;
+      } catch (error) { if (!(error instanceof UncoveredCheckpointError)) throw error; }
     }
     throw new WitnessReadError("New checkpoints kept coming during the read");
   }
@@ -1206,9 +1229,9 @@ export class TwoPhaseLedger {
     if (!cache.verifyAnchor(entries, history)) throw new RecoveryFailClosedError("Invalid cache anchor");
     const logASeq = offset + entries.length;
     const witnessedSeq = height(history);
-    for (const covered of uncovered) {
+    for (const [key, covered] of uncovered) {
       if (witnessedSeq < covered.seq || entries[covered.seq - 1]?.entry_hash !== covered.head) throw new LedgerIntegrityError(covered.message);
-      this.checkpoints!.uncovered.delete(covered);
+      this.checkpoints!.uncovered.delete(key);
     }
     const decisionMap = new Map<string, VerifiedDecision>();
     const decisions = window ? await this.scopedDecisions(entries, window.base, restricting)
