@@ -371,6 +371,46 @@ it("does not take a checkpoint for damage that another process issued between it
   }
 });
 
+it("remembers what a checkpoint covered if both stores lose it before the second look", async () => {
+  for (const lost of ["B", "both", "both, and others came"]) {
+    const { open, fake } = await threeCheckpoints();
+    const { ledger, witnessB } = open();
+    const other = open().ledger;
+    fake.versions.splice(0, 3);
+    const newest = fake.versions.length;
+    const history = witnessB.getHistory.bind(witnessB);
+    let looks = 0;
+    vi.spyOn(witnessB, "getHistory").mockImplementation(async (...args) => {
+      if (++looks === 2 && lost !== "B") {
+        for (let seq = newest + 1; fake.r2.delete("run/" + entryKey(seq)); seq++);
+        for (let i = 0; i < 5 && lost !== "both"; i++) {
+          await other.recordRestriction({ ...restrict, op_id: `other-${i}`, payload: { copy_id: `other-${i}` } });
+        }
+      }
+      return history(...args);
+    });
+    await expect(ledger.audit(), lost).rejects.toThrow("Invalid signed checkpoint");
+    expect([looks, fake.r2.has("run/audit/fence.json")], lost).toEqual([2, true]);
+  }
+});
+
+it("gives up without a fence if every look meets a newer checkpoint", async () => {
+  const { ledger: other, open, fake } = await threeCheckpoints();
+  const { ledger, logA } = open();
+  const list = logA.listObjects!.bind(logA);
+  let looks = 0;
+  vi.spyOn(logA, "listObjects").mockImplementation(async (prefix, after) => {
+    if (prefix === "log/seq-") {
+      const id = `between-${++looks}`;
+      await other.recordRestriction({ ...restrict, op_id: id + "-copy", payload: { copy_id: id } });
+      await other.writeBaselineCheckpoint(1, id);
+    }
+    return list(prefix, after);
+  });
+  await expect(ledger.audit()).rejects.toBeInstanceOf(WitnessReadError);
+  expect([looks, fake.r2.has("run/audit/fence.json")]).toEqual([5, false]);
+});
+
 it("raises the fence if B really lacks what a checkpoint covers", async () => {
   const { open, fake } = await threeCheckpoints();
   fake.versions.splice(0, 3); // the newest: the third checkpoint and the last record it covers

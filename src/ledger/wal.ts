@@ -1183,27 +1183,32 @@ export class TwoPhaseLedger {
 
   /**
    * B is read before Log A, so a checkpoint issued in between covers more than that look at B showed. It was proposed only after B held
-   * all of it. So a second look decides: the same checkpoint again is damage, and only a later one is worth another look.
+   * all of it. So the next look has to find everything that it covers, in both stores. Otherwise a record is lost.
    */
   private async replayAll(everyImage: boolean) {
-    for (let seen = 0; ;) {
-      try { return await this.replay(false, undefined, false, everyImage); }
+    let covered: UncoveredCheckpointError | undefined;
+    for (let looks = 0; looks < 5; looks++) {
+      try { return await this.replay(false, undefined, false, everyImage, covered); }
       catch (error) {
-        if (!(error instanceof UncoveredCheckpointError) || error.proposalSeq <= seen) throw error;
-        seen = error.proposalSeq;
+        if (!(error instanceof UncoveredCheckpointError)) throw error;
+        covered = error;
       }
     }
+    throw new WitnessReadError("New checkpoints kept coming during the read");
   }
 
   private async replay(missingCache = false, window?: {
     prefix: Prefix; base: Checkpoint; proposal?: LogAEntry; payload?: Record<string, unknown>;
-  }, restricting = false, everyImage = false) {
+  }, restricting = false, everyImage = false, covered?: UncoveredCheckpointError) {
     const { cache } = this.reader;
     const { entries, history, boundary } = window?.prefix ?? await this.reader.read();
     const offset = boundary?.seq ?? 0;
     if (!cache.verifyAnchor(entries, history)) throw new RecoveryFailClosedError("Invalid cache anchor");
     const logASeq = offset + entries.length;
     const witnessedSeq = height(history);
+    if (covered && (witnessedSeq < covered.seq || entries[covered.seq - 1]?.entry_hash !== covered.head)) {
+      throw new LedgerIntegrityError(covered.message);
+    }
     const decisionMap = new Map<string, VerifiedDecision>();
     const decisions = window ? await this.scopedDecisions(entries, window.base, restricting)
       : await cache.fetchAll(await cache.inventory("decisions/"));
