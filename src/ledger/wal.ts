@@ -25,7 +25,7 @@ export type { CacheEvent, SerializedBaselineSnapshot };
 import { DecisionProof, DecisionSigningKeyError, type VerifiedDecision } from "./decision.js";
 import { VersionedWitnessStore } from "./witness.js";
 import { AuditFence, AuditFencedError } from "./audit-fence.js";
-import { capture, indexEntry, type OperationIndex, serialize, Checkpoints, type Checkpoint, type CheckpointKeys } from "./checkpoint.js";
+import { capture, indexEntry, type OperationIndex, serialize, Checkpoints, type Checkpoint, type CheckpointKeys, type SignedManifest } from "./checkpoint.js";
 export type { CheckpointKeys };
 import { mapReads } from "./parallel.js";
 import { RestrictPayloadSchemas, decode, atSeq, height, checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, WitnessBudget, toWitness, type Prefix } from "./protocol.js";
@@ -1204,6 +1204,7 @@ export class TwoPhaseLedger {
 
     const proposals = new Map<string, { entry: LogAEntry; payload: Record<string, unknown> }>();
     const baselines = new Map<string, SerializedBaselineSnapshot>();
+    const images = new Map<string, { manifest: SignedManifest; proposal: LogAEntry }>();
     const sequencedDecisions = new Set<string>();
     const aborts = new Set<string>();
     const pendingLogACommits = new Set<string>();
@@ -1218,13 +1219,13 @@ export class TwoPhaseLedger {
           if (e.seq === window?.proposal?.seq) {
             baselines.set(e.op_id, window.base.snapshot);
           } else if (this.checkpoints) {
-            const base = await this.checkpoints.load(payload, e, witnessedSeq);
-            const seq = base.snapshot.checkpoint_seq;
+            const manifest = this.checkpoints.verify(payload, e, witnessedSeq);
+            const seq = manifest.checkpoint_seq;
             const anchor = seq === offset ? boundary : entries[seq - offset - 1];
-            if (base.head !== (seq === 0 ? GENESIS_HASH : anchor?.entry_hash)) {
+            if (manifest.head !== (seq === 0 ? GENESIS_HASH : anchor?.entry_hash)) {
               throw new LedgerIntegrityError("Signed baseline hash mismatch");
             }
-            baselines.set(e.op_id, base.snapshot);
+            images.set(e.op_id, { manifest, proposal: e });
           } else baselines.set(e.op_id, parseBaseline(payload, e.seq, witnessedSeq));
         }
         const key = e.payload_blob_key;
@@ -1295,7 +1296,10 @@ export class TwoPhaseLedger {
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i]!;
       if (e.kind === "COMMIT" && e.seq <= witnessedSeq && !aborts.has(e.op_id)) {
-        const snap = baselines.get(e.op_id);
+        // The state comes from the newest image alone, so it is the only one downloaded.
+        const image = images.get(e.op_id);
+        images.delete(e.op_id);
+        const snap = image ? (await this.checkpoints!.restore(image.manifest, image.proposal, witnessedSeq)).snapshot : baselines.get(e.op_id);
         if (snap) {
           if (missingCache) cache.missing(e.seq);
           selected = snap;
@@ -1303,6 +1307,8 @@ export class TwoPhaseLedger {
         }
       }
     }
+    // A full audit still misses a deleted segment of any other checkpoint.
+    if (!window) await this.checkpoints?.requireSegments([...images.values()].map(({ manifest }) => manifest));
 
     let startIndex = 0;
     if (selected) {

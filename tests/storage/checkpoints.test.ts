@@ -226,6 +226,79 @@ it("rejects missing committed segments even with an intact discovery index", asy
   await expect(open().ledger.reconstruct()).rejects.toThrow("Invalid signed checkpoint");
 });
 
+/** Three committed checkpoints, and the requests for segments that `work` makes. */
+async function threeCheckpoints() {
+  const fixture = setup();
+  const { ledger, fake } = fixture;
+  fake.pageSize = 1000;
+  const segments: string[][] = [];
+  for (const id of ["one", "two", "three"]) {
+    await ledger.recordRestriction({ ...restrict, op_id: id + "-copy", payload: { copy_id: id } });
+    await ledger.writeBaselineCheckpoint(1, id);
+    segments.push((await ledger.getProposalPayload(id))!.chunks as string[]);
+  }
+  const reads = async (work: () => Promise<unknown>) => {
+    fake.requests.length = 0;
+    await work();
+    return fake.requests.filter(({ key }) => key.startsWith("run/checkpoint-segments/")).map(({ key }) => key.slice(24));
+  };
+  // A listing has no key of its own.
+  const listings = () => fake.requests.filter(({ key, method, witness }) => !key && method === "GET" && !witness).length;
+  return { ...fixture, segments, reads, listings };
+}
+
+it("downloads only the newest checkpoint in an audit and in the next issuance", async () => {
+  const { ledger, open, segments, reads } = await threeCheckpoints();
+  const copies = new Set(["one", "two", "three"]);
+  const cold = open().ledger;
+  expect(await reads(async () => expect((await cold.audit()).withdrawnCopies).toEqual(copies))).toEqual(segments[2]);
+  const issued = await reads(() => ledger.writeBaselineCheckpoint(1, "four"));
+  expect(issued.slice(0, -1)).toEqual(segments[2]);
+  expect(segments.flat()).not.toContain(issued.at(-1)); // its own upload
+  expect((await open().ledger.audit()).withdrawnCopies).toEqual(copies);
+});
+
+it("still fails an audit for a superseded checkpoint that lost a segment or its manifest", async () => {
+  for (const part of ["segment", "manifest"]) {
+    const { ledger, fake, segments } = await threeCheckpoints();
+    fake.r2.delete(part === "segment" ? "run/checkpoint-segments/" + segments[0]![0]
+      : [...fake.r2.keys()].find(k => k.includes("payloads/one-"))!);
+    await expect(ledger.audit()).rejects.toThrow(part === "segment" ? "Invalid signed checkpoint" : "payload");
+    expect(fake.r2.has("run/audit/fence.json")).toBe(true);
+  }
+});
+
+it("reads the contents of a superseded segment only if recovery starts from it", async () => {
+  const { ledger, open, fake, segments } = await threeCheckpoints();
+  fake.r2.get("run/checkpoint-segments/" + segments[0]![0])!.body += "!";
+  expect((await ledger.audit()).logASeq).toBe(9);
+  fake.r2.get("run/checkpoint-segments/" + segments[2]![0])!.body += "!";
+  await expect(open().ledger.audit()).rejects.toThrow("Invalid signed checkpoint");
+});
+
+it("lists segments only for a full replay that has other checkpoints", async () => {
+  const { open, reads, listings, ledger } = await threeCheckpoints();
+  await reads(() => open().ledger.audit());
+  const many = listings();
+  const single = setup();
+  single.fake.pageSize = 1000;
+  await single.ledger.recordRestriction(restrict);
+  await single.ledger.writeBaselineCheckpoint(1, "only");
+  single.fake.requests.length = 0;
+  await single.open().ledger.audit();
+  expect(many - single.fake.requests.filter(({ key, method, witness }) => !key && method === "GET" && !witness).length).toBe(1);
+  // An undecided checkpoint after the newest one is neither downloaded nor listed during recovery.
+  vi.spyOn(ledger, "commitGrant").mockRejectedValueOnce(new Error("interrupt"));
+  await expect(ledger.writeBaselineCheckpoint(1, "undecided")).rejects.toThrow("interrupt");
+  const chunks = (await ledger.getProposalPayload("undecided"))!.chunks as string[];
+  const cold = open();
+  const list = vi.spyOn(cold.logA, "listObjects");
+  const recovery = await reads(() => cold.ledger.reconstruct());
+  expect(list.mock.calls.map(([prefix]) => prefix)).not.toContain("checkpoint-segments/");
+  expect(recovery.some(key => chunks.includes(key))).toBe(false);
+  expect(recovery).toHaveLength(1);
+});
+
 it("falls back on an unavailable index but refuses a witness outage", async () => {
   const { ledger, fake, open, events } = setup();
   await ledger.recordRestriction(restrict);

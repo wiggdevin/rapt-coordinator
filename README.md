@@ -57,24 +57,24 @@ The publication pointer uses a 64-character bundle hash, shell version `1.0.0`, 
 
 At 32 segments and above, issuance and verified manifest reads report `onCacheEvent` with kind `checkpoint-segments`, the covered sequence and the segment count in `size`. Plan capacity changes at that warning. Issuance and loading refuse images above 64 segments.
 
-**Use one issuer and start with one checkpoint every 500 appended records.** Checking superseded checkpoints without downloading their segments remains a production prerequisite.
+**Use one issuer and start with one checkpoint every 500 appended records.**
 
-Each full audit downloads every segment of every earlier checkpoint. Issuance audits once before signing, again after reconciling orphaned decisions or an unwitnessed suffix, and again if it aborts abandoned checkpoint proposals. At fixed cadence, the total bytes downloaded per audit grow quadratically as both checkpoint size and checkpoint count increase.
+A full audit checks the manifest of every checkpoint: who signed it, what it covers, and its head hash against Log A. It then downloads the segments of the **newest committed one** only, because the state comes from that image alone. One listing (a request per 1,000 segments) shows that no segment of the others is missing. Changed bytes in a superseded segment stay unnoticed until recovery starts from that checkpoint, which checks every digest. Issuance audits once before signing, again after reconciling orphaned decisions or an unwitnessed suffix, and again if it aborts abandoned checkpoint proposals. The bytes downloaded per audit grow with the size of the newest checkpoint and no longer with their number.
 
 The local fake started with 8,000 withdrawals and 2,000 intent ABORTs, all with UUID identifiers. Between issuances, the writer added 40 withdrawals and 10 intent ABORTs. Each column measures a single issuance with a warm cache and one audit. The measurements cover body bytes only.
 
 | Decimal MB per issuance | 2nd | 5th | 10th | 20th |
 | --- | ---: | ---: | ---: | ---: |
-| GET responses including listings | 5.9 | 15.7 | 32.3 | 66.9 |
-| GET responses including listings plus PUT uploads | 9.1 | 18.9 | 35.7 | 70.4 |
+| GET responses including listings | 6.6 | 6.7 | 6.9 | 7.2 |
+| GET responses including listings plus PUT uploads | 9.8 | 10.0 | 10.2 | 10.7 |
 
-The following daily projections count only segment downloads for issuance at 60,000 entries with 2,000 new records per day at 427 bytes per entry (the larger batch grant). Independent audits add their own downloads.
+The following daily projections count only segment downloads for issuance at 60,000 entries with 2,000 new records per day at 427 bytes per entry (the larger batch grant), which is seven segments or 26 MB. Independent audits add their own downloads.
 
 | Records per checkpoint | Segment reads per day | Download per day |
 | ---: | ---: | ---: |
-| 50 | 189,000 | 615 GB |
-| 500 | 1,900 | 6 GB |
-| 2,000 | 110 | Under 1 GB |
+| 50 | 280 | 1 GB |
+| 500 | 28 | 0.1 GB |
+| 2,000 | 7 | 0.03 GB |
 
 Longer intervals increase cold recovery work. In the one-segment test, a new instance's first withdrawal took 24 requests immediately after issuance, 224 after 100 further withdrawals, and 270 after 54 withdrawals plus 23 proposal/commit pairs (100 records).
 
@@ -84,8 +84,8 @@ The following measurements use local fakes at 10,000 entries. Counts depend on v
 
 | Path | What is read and why | Measured requests |
 | --- | --- | ---: |
-| Explicit audit | Both histories, referenced data and all earlier checkpoint segments | 22,035 in the audit fixture |
-| Warm checkpoint issuance | Full audit before signing, including every prior image | 56 plus each prior segment GET |
+| Explicit audit | Both histories, referenced data, the newest checkpoint's segments and a listing of the others | 22,035 in the audit fixture |
+| Warm checkpoint issuance | Full audit before signing, including the newest prior image | 57 to 58 with one prior segment |
 | Cold start, or any `reconstruct()` or reconciliation, with a missing or invalid locator | Replay from genesis to discover the verified baseline | Cold 20,049 missing / 20,058 invalid. Recovered 20,038 for reconstruction |
 | New-instance restriction with an unreadable checkpoint segment | Read all of Log A after segment GET retries fail | 10,022 with one withdrawal after issuance |
 | Unavailable locator, delayed older baseline or failed checkpoint or suffix verification | Verify from genesis when acceleration fails. Restrictions can verify Log A and Witness B directly. | Depends on failure point |
