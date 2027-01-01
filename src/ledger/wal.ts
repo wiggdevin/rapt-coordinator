@@ -25,7 +25,7 @@ export type { CacheEvent, SerializedBaselineSnapshot };
 import { DecisionProof, DecisionSigningKeyError, type VerifiedDecision } from "./decision.js";
 import { VersionedWitnessStore } from "./witness.js";
 import { AuditFence, AuditFencedError } from "./audit-fence.js";
-import { capture, indexEntry, type OperationIndex, serialize, Checkpoints, type Checkpoint, type CheckpointKeys } from "./checkpoint.js";
+import { capture, indexEntry, type OperationIndex, serialize, Checkpoints, UncoveredCheckpointError, type Checkpoint, type CheckpointKeys, type SignedManifest } from "./checkpoint.js";
 export type { CheckpointKeys };
 import { mapReads } from "./parallel.js";
 import { RestrictPayloadSchemas, decode, atSeq, height, checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, WitnessBudget, toWitness, type Prefix } from "./protocol.js";
@@ -301,10 +301,22 @@ export class TwoPhaseLedger {
     }
   }
 
-  /** Throws while an integrity failure fences the ledger, or if this instance cannot read its payloads. */
-  async checkGrant() {
+  /**
+   * Throws while an integrity failure fences the ledger, or if this instance cannot read its payloads. Another read may have met a
+   * checkpoint that covers more than B showed, so this also waits until a full read has found all of that. A withdrawal that comes
+   * past a pending grant is `restricting`: it never waits for that read, and leaves the grant for later.
+   */
+  async checkGrant(restricting = false) {
     await this.fence?.check();
     if (this.payloadFailure) throw this.payloadFailure;
+    if (!this.checkpoints?.uncovered.size) return;
+    if (restricting) throw new StorageUnavailableError("A full read has to come first");
+    await this.readLedger("full");
+  }
+
+  /** No reading counts while it is open whether a record is lost. A withdrawal does not ask. */
+  private settled(prefix: Prefix): Prefix | Promise<Prefix> {
+    return this.checkpoints?.uncovered.size ? this.readLedger("full") : prefix;
   }
 
   private reportMissingLocator(prefix: Prefix) {
@@ -314,7 +326,12 @@ export class TwoPhaseLedger {
     return prefix;
   }
 
-  private async preflight(opId: string, budget?: WitnessBudget, ref = Infinity): Promise<Prefix> {
+  private async preflight(opId: string, budget?: WitnessBudget, ref?: number): Promise<Prefix> {
+    const prefix = await this.look(opId, budget, ref);
+    return budget ? prefix : this.settled(prefix);
+  }
+
+  private async look(opId: string, budget?: WitnessBudget, ref = Infinity): Promise<Prefix> {
     await this.waitForPrime();
     const fenced = await this.fence?.read();
     if (!budget && this.payloadFailure) throw this.payloadFailure;
@@ -329,13 +346,13 @@ export class TwoPhaseLedger {
           this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
         } else {
           // A missing locator cannot establish that no checkpoint exists.
-          const direct: Promise<Prefix> = budget ? this.reader.read(true, true, ref, budget) : this.readLedger(true);
+          const direct: Promise<Prefix> = budget ? this.reader.read(true, true, ref, budget) : this.readLedger("full");
           return window === undefined ? direct.then(prefix => this.reportMissingLocator(prefix)) : direct;
         }
       } catch (error) {
         if (!budget && !canReplay(error)) throw error;
         this.reader.cache.fallback(error, attempt.sequence);
-        if (!budget) return this.readLedger(true);
+        if (!budget) return this.readLedger("full");
         // A withdrawal needs verified chain continuity, not a working
         // accelerator or replayable grants. Let the direct read decide.
         offline = error instanceof StorageUnavailableError;
@@ -463,7 +480,9 @@ export class TwoPhaseLedger {
     throw new PreconditionFailedError("Exceeded max concurrent Log A append retries");
   }
 
-  private async cover(entry: LogAEntry, prefix: Prefix): Promise<WitnessHead> {
+  /** For a withdrawal, `restricting` never waits for a full read. What is not witnessed now, the next reconciliation does. */
+  private async cover(entry: LogAEntry, prefix: Prefix, restricting = false): Promise<WitnessHead> {
+    const check = async (next: LogAEntry) => next.kind === "RESTRICT" ? this.fence?.check() : this.checkGrant(restricting);
     const { history, entries } = prefix;
     const offset = prefix.boundary?.seq ?? 0;
     checkWitness(atSeq(prefix, entry.seq), toWitness(entry));
@@ -502,15 +521,14 @@ export class TwoPhaseLedger {
       await this.witnessB.commitBatch(pending.map(toWitness), history, head => {
         checkWitness(pending[verified++], head);
         this.reader.witnessed(head);
-      }, fence && (() => this.checkGrant()));
+      }, fence && (() => check(pending[verified]!)));
       if (verified !== pending.length) throw new RecoveryFailClosedError("Incomplete witness batch");
       this.reader.witnessed(toWitness(entry));
       return toWitness(entry);
     }
     for (const next of pending) {
       try {
-        if (next.kind === "RESTRICT") await this.fence?.check();
-        else await this.checkGrant();
+        await check(next);
         const result = await this.witnessB.commitHead(toWitness(next), next.seq === height(history) + 1 ? history : undefined);
         checkWitness(next, result);
         this.reader.witnessed(result);
@@ -539,7 +557,7 @@ export class TwoPhaseLedger {
   private async confirm({ entry, prefix }: { entry: LogAEntry; prefix: Prefix }) {
     try {
       if (prefix.unavailable) return { entry: structuredClone(entry), witnessed: false };
-      const witnessHead = await this.cover(entry, prefix);
+      const witnessHead = await this.cover(entry, prefix, entry.kind === "RESTRICT");
       await this.retire(entry);
       this.advanceVerified(prefix, entry.seq);
       return { entry: structuredClone(entry), witnessed: true, witnessHead };
@@ -573,7 +591,7 @@ export class TwoPhaseLedger {
     const { record, epoch, proposalHash } = decision;
     // A cold lookup needs the verified chain, without discovering other mutexes.
     await this.waitForPrime();
-    const prefix = this.active ? await this.preflight(opId) : await this.reader.read();
+    const prefix = this.active ? await this.preflight(opId) : await this.settled(await this.reader.read());
     const prior = this.finished(prefix, opId);
     const prop = record.ref_seq && atSeq(prefix, record.ref_seq);
     if ((record.ref_seq && (!prop || prop.kind !== "PROPOSE" || prop.op_id !== opId ||
@@ -875,8 +893,8 @@ export class TwoPhaseLedger {
   }
 
   private async issueCheckpoint(epoch: number, opId: string) {
-    // Checkpoint creation is a full audit, never an extension of a cached hint.
-    let audited = await this.readLedger(true);
+    // Checkpoint creation replays the whole log, never an extension of a cached hint. Like every grant, it refuses a fenced ledger.
+    let audited = await this.readLedger("full");
     const completed = this.finished(audited, opId);
     if (audited.superseded.has(opId)) throw new SupersededByEpochError(audited.state.epoch);
     if (!completed && epoch > (audited.state.logASeq ? audited.state.epoch : 1)) {
@@ -884,7 +902,7 @@ export class TwoPhaseLedger {
     }
     if (audited.state.witnessedSeq !== audited.state.logASeq || audited.state.orphanedDecisions.size) {
       await this.reconcilePendingDecisions(audited.state.epoch);
-      audited = await this.readLedger(true);
+      audited = await this.readLedger("full");
     }
     if (this.checkpoints) {
       // A later issuance retires abandoned manifests before taking its image.
@@ -902,7 +920,7 @@ export class TwoPhaseLedger {
           await this.checkpoints.retire(entry.op_id);
         }
       }
-      if (abandoned.length) audited = await this.readLedger(true);
+      if (abandoned.length) audited = await this.readLedger("full");
     }
     const cur = audited.state;
     if (cur.witnessedSeq !== cur.logASeq || cur.orphanedDecisions.size) {
@@ -955,7 +973,7 @@ export class TwoPhaseLedger {
     let failure: unknown;
     const lock = await acquireReconcileLock(this.logA, () => this.now());
     try {
-      const initial = await this.readLedger(false, "discover");
+      const initial = await this.readLedger("window", "discover");
       // Validate every reference before appending any orphan. The chain and
       // each witnessed proposal digest were verified by readLedger.
       for (const dec of initial.state.orphanedDecisions.values()) {
@@ -992,7 +1010,7 @@ export class TwoPhaseLedger {
         if (fullPrefix) fullPrefix = appended.prefix.boundary ? undefined : appended.prefix;
       }
       const prefix = initial.state.orphanedDecisions.size
-        ? await this.readLedger(false, fullPrefix ? "full" : "discover") : initial;
+        ? await this.readLedger("window", fullPrefix ? "full" : "discover") : initial;
       const pending = prefix.entries.slice(height(prefix.history) - (prefix.boundary?.seq ?? 0));
       if (pending.length) {
         lock.check();
@@ -1030,9 +1048,12 @@ export class TwoPhaseLedger {
     }
   }
 
-  /** Explicit full-history verification, including mutations below the last checkpoint. */
+  /**
+   * Explicit full-history verification, including mutations below the last checkpoint and the contents of every checkpoint.
+   * Nothing else takes the audit fence down, because nothing else reads all of that.
+   */
   async audit() {
-    return (await this.readLedger(true)).state;
+    return (await this.readLedger("audit")).state;
   }
 
   private async signedPrefix(attempt: { sequence: number }, budget?: WitnessBudget) {
@@ -1069,16 +1090,17 @@ export class TwoPhaseLedger {
     return { base, prefix, proposal, payload };
   }
 
-  private async readLedger(audit = false, reconciliation?: "discover" | "full") {
-    return this.withReports(() => this.readPass(audit, reconciliation));
+  /** `window` starts from the last checkpoint if it can. `full` replays the whole log, and `audit` also reads superseded checkpoints. */
+  private async readLedger(depth: "window" | "full" | "audit" = "window", reconciliation?: "discover" | "full") {
+    return this.withReports(() => this.readPass(depth, reconciliation));
   }
 
-  private async readPass(audit: boolean, reconciliation?: "discover" | "full") {
+  private async readPass(depth: "window" | "full" | "audit", reconciliation?: "discover" | "full") {
     if (this.checkpoints) {
       const observed = await this.fence!.read();
-      if (!audit && observed) throw new AuditFencedError(observed);
+      if (depth !== "audit" && observed) throw new AuditFencedError(observed);
       let missingLocator = false;
-      if (!audit && reconciliation !== "full") {
+      if (depth === "window" && reconciliation !== "full" && !this.checkpoints.uncovered.size) {
         const attempt = { sequence: 0 };
         let readSequence = 0;
         try {
@@ -1086,8 +1108,10 @@ export class TwoPhaseLedger {
           if (window) {
             readSequence = window.proposal.seq;
             const result = await this.replay(false, window);
-            this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
-            return result;
+            if (!this.checkpoints.uncovered.size) {
+              this.advance(window.prefix, result.state.witnessedSeq, window.base.operations);
+              return result;
+            }
           }
           // Before the first published checkpoint, repair can start at
           // the last fully verified state held by this same instance.
@@ -1095,7 +1119,8 @@ export class TwoPhaseLedger {
           if (window === undefined && reconciliation && prior) {
             attempt.sequence = prior.boundary.seq;
             const prefix = await this.reader.suffix(prior.boundary);
-            return await this.replay(false, { base: prior.base, prefix });
+            const result = await this.replay(false, { base: prior.base, prefix });
+            if (!this.checkpoints.uncovered.size) return result;
           }
           missingLocator = window === undefined;
         } catch (error) {
@@ -1104,7 +1129,7 @@ export class TwoPhaseLedger {
         }
       }
       // Keep the last verified overlap available to concurrent withdrawals.
-      const result = await this.replay().catch(async error => {
+      const result = await this.replayAll(depth === "audit").catch(async error => {
         if (error instanceof LedgerIntegrityError) await this.fence!.raise(error);
         throw error;
       });
@@ -1177,15 +1202,37 @@ export class TwoPhaseLedger {
     return decisions;
   }
 
+  /**
+   * B is read before Log A, so a checkpoint issued in between covers more than that look at B showed. It was proposed only after B held
+   * all of it. So the next full read has to find everything that it covers, in both stores. Otherwise a record is lost. This also holds
+   * if a window met the checkpoint, if a full read was interrupted since, and if another read of this process met it meanwhile.
+   */
+  private async replayAll(everyImage: boolean) {
+    for (let looks = 0; looks < 5; looks++) {
+      try {
+        const result = await this.replay(false, undefined, false, everyImage);
+        if (!this.checkpoints!.uncovered.size) return result;
+      } catch (error) { if (!(error instanceof UncoveredCheckpointError)) throw error; }
+    }
+    throw new WitnessReadError("New checkpoints kept coming during the read");
+  }
+
   private async replay(missingCache = false, window?: {
     prefix: Prefix; base: Checkpoint; proposal?: LogAEntry; payload?: Record<string, unknown>;
-  }, restricting = false) {
+  }, restricting = false, everyImage = false) {
     const { cache } = this.reader;
+    // Taken before B is read. A checkpoint that another read meets meanwhile may cover more than this one sees.
+    const uncovered = window ? [] : [...this.checkpoints?.uncovered ?? []];
     const { entries, history, boundary } = window?.prefix ?? await this.reader.read();
     const offset = boundary?.seq ?? 0;
     if (!cache.verifyAnchor(entries, history)) throw new RecoveryFailClosedError("Invalid cache anchor");
     const logASeq = offset + entries.length;
     const witnessedSeq = height(history);
+    for (const [key, covered] of uncovered) {
+      if (witnessedSeq < covered.seq || entries[covered.seq - 1]?.entry_hash !== covered.head) throw new LedgerIntegrityError(covered.message);
+      // Met again since this read began: that one needs a read of its own.
+      if (this.checkpoints!.uncovered.get(key) === covered) this.checkpoints!.uncovered.delete(key);
+    }
     const decisionMap = new Map<string, VerifiedDecision>();
     const decisions = window ? await this.scopedDecisions(entries, window.base, restricting)
       : await cache.fetchAll(await cache.inventory("decisions/"));
@@ -1204,6 +1251,7 @@ export class TwoPhaseLedger {
 
     const proposals = new Map<string, { entry: LogAEntry; payload: Record<string, unknown> }>();
     const baselines = new Map<string, SerializedBaselineSnapshot>();
+    const images = new Map<string, { manifest: SignedManifest; proposal: LogAEntry }>();
     const sequencedDecisions = new Set<string>();
     const aborts = new Set<string>();
     const pendingLogACommits = new Set<string>();
@@ -1218,13 +1266,13 @@ export class TwoPhaseLedger {
           if (e.seq === window?.proposal?.seq) {
             baselines.set(e.op_id, window.base.snapshot);
           } else if (this.checkpoints) {
-            const base = await this.checkpoints.load(payload, e, witnessedSeq);
-            const seq = base.snapshot.checkpoint_seq;
+            const manifest = this.checkpoints.verify(payload, e, witnessedSeq);
+            const seq = manifest.checkpoint_seq;
             const anchor = seq === offset ? boundary : entries[seq - offset - 1];
-            if (base.head !== (seq === 0 ? GENESIS_HASH : anchor?.entry_hash)) {
+            if (manifest.head !== (seq === 0 ? GENESIS_HASH : anchor?.entry_hash)) {
               throw new LedgerIntegrityError("Signed baseline hash mismatch");
             }
-            baselines.set(e.op_id, base.snapshot);
+            images.set(e.op_id, { manifest, proposal: e });
           } else baselines.set(e.op_id, parseBaseline(payload, e.seq, witnessedSeq));
         }
         const key = e.payload_blob_key;
@@ -1295,7 +1343,10 @@ export class TwoPhaseLedger {
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i]!;
       if (e.kind === "COMMIT" && e.seq <= witnessedSeq && !aborts.has(e.op_id)) {
-        const snap = baselines.get(e.op_id);
+        // The state comes from the newest image alone, so it is the only one downloaded.
+        const image = images.get(e.op_id);
+        images.delete(e.op_id);
+        const snap = image ? (await this.checkpoints!.restore(image.manifest, image.proposal, witnessedSeq)).snapshot : baselines.get(e.op_id);
         if (snap) {
           if (missingCache) cache.missing(e.seq);
           selected = snap;
@@ -1303,6 +1354,14 @@ export class TwoPhaseLedger {
         }
       }
     }
+    for (const [opId, { manifest, proposal }] of images) {
+      // Reconciliation witnesses a pending commit next. What B holds counts as verified, so its image has to be whole.
+      if (!everyImage && !pendingLogACommits.has(opId)) continue;
+      await this.checkpoints!.restore(manifest, proposal, witnessedSeq);
+      images.delete(opId);
+    }
+    // The others are not downloaded, but none of their segments may be gone. A withdrawal depends on none of them and does not wait for it.
+    if (!restricting) await this.checkpoints?.requireSegments([...images.values()].map(({ manifest }) => manifest));
 
     let startIndex = 0;
     if (selected) {

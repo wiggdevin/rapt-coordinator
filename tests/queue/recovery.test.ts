@@ -126,7 +126,8 @@ describe.skipIf(!connectionString)("print recovery", { timeout: 15000 }, () => {
       await vi.waitFor(async () => expect(await sql(`SELECT retry_count, start_after BETWEEN now()+interval '4 minutes'
         AND now()+interval '5 minutes' AS capped FROM ${schema}.job WHERE state='retry' AND output->>'deferrals'='${count}'`))
         .toEqual([{ retry_count: 0, capped: true }]), wait);
-      expect(alerts).toEqual(["uncertain_cancel"]);
+      // The alert goes out after the COMMIT that shows the row above.
+      await vi.waitFor(() => expect(alerts).toEqual(["uncertain_cancel"]), wait);
       expect(store.recordCancellation).not.toHaveBeenCalled();
       await sql(`UPDATE ${schema}.job SET start_after=now() WHERE state='retry'`);
     }

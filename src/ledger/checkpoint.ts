@@ -24,6 +24,7 @@ const manifest = z.object({
   chunks: z.array(digest).min(1),
   signature: z.string(),
 }).strict();
+export type SignedManifest = z.infer<typeof manifest>;
 
 const positions = z.array(z.tuple([z.string(), z.number().int().safe().positive()]));
 const refs = z.array(z.tuple([z.string(), z.number().int().safe().positive(), digest]));
@@ -43,7 +44,7 @@ function encode(index: Index) {
   return Array.from(index, ([id, { seq, hash }]) => [id, seq, hash]);
 }
 
-function restore(rows: z.infer<typeof refs>): Index {
+function restoreIndex(rows: z.infer<typeof refs>): Index {
   return new Map(rows.map(([id, seq, hash]) => [id, { seq, hash }]));
 }
 
@@ -78,6 +79,11 @@ function invalid(): never {
   throw new LedgerIntegrityError("Invalid signed checkpoint");
 }
 
+/** A sound checkpoint that covers more than B was seen to hold. Either B lost records, or the checkpoint is newer than that look at B. */
+export class UncoveredCheckpointError extends LedgerIntegrityError {
+  constructor(readonly seq: number, readonly head: string) { super("Invalid signed checkpoint"); }
+}
+
 export function serialize(cur: ReconstructedLedgerState): SerializedBaselineSnapshot {
   return {
     checkpoint_seq: cur.witnessedSeq,
@@ -109,6 +115,8 @@ export function capture(snapshot: SerializedBaselineSnapshot, entries: LogAEntry
 
 export class Checkpoints {
   readonly #keys: CheckpointKeys;
+  /** What `verify` met and no full read has found in both stores since. */
+  readonly uncovered = new Map<string, UncoveredCheckpointError>();
   // Two base64 encodings (binary slice, then AES envelope) still fit below 4 MiB.
   protected readonly segmentBytes: number = 2 * 1024 * 1024;
 
@@ -182,15 +190,40 @@ export class Checkpoints {
     return { ...fields, signature: signature.toString("base64") };
   }
 
-  async load(payload: unknown, proposal: LogAEntry, witnessedSeq: number): Promise<Checkpoint> {
+  /** Checks who signed a checkpoint and what it covers, without its segments. */
+  verify(payload: unknown, proposal: LogAEntry, witnessedSeq: number): SignedManifest {
     const parsed = manifest.safeParse(payload);
     if (!parsed.success) invalid();
     const { signature, ...fields } = parsed.data;
     const { op_id, epoch, chunks, head, checkpoint_seq } = fields;
     if (fields.ledgerId !== this.#keys.ledgerId || op_id !== proposal.op_id || epoch !== proposal.epoch ||
-        checkpoint_seq >= proposal.seq || checkpoint_seq > witnessedSeq ||
+        checkpoint_seq >= proposal.seq ||
         !verify(null, Buffer.from(canonicalJson(fields)), this.#keys.publicKey, Buffer.from(signature, "base64"))) invalid();
+    if (checkpoint_seq > witnessedSeq) {
+      const error = new UncoveredCheckpointError(checkpoint_seq, head);
+      this.uncovered.set(`${checkpoint_seq}:${head}`, error);
+      throw error;
+    }
     this.checkSegments(checkpoint_seq, chunks.length);
+    return parsed.data;
+  }
+
+  /** Every segment must still be there. Its contents are only checked by `restore`. */
+  async requireSegments(manifests: SignedManifest[]) {
+    if (!manifests.length) return;
+    const stored = new Set((await this.log.listObjects!(chunkKey(""))).map(({ key }) => key));
+    for (const key of manifests.flatMap(({ chunks }) => chunks.map(chunkKey))) {
+      // A failed check fences the ledger, so one incomplete listing is not enough.
+      if (!stored.has(key) && !await this.log.get(key)) invalid();
+    }
+  }
+
+  async load(payload: unknown, proposal: LogAEntry, witnessedSeq: number): Promise<Checkpoint> {
+    return this.restore(this.verify(payload, proposal, witnessedSeq), proposal, witnessedSeq);
+  }
+
+  /** Downloads the image of a manifest that `verify` returned for the same proposal. */
+  async restore({ op_id, epoch, chunks, head, checkpoint_seq }: SignedManifest, proposal: LogAEntry, witnessedSeq: number): Promise<Checkpoint> {
     const parts = await mapReads(chunks, async (hash, index) => {
       const obj = await this.log.get(chunkKey(hash));
       if (!obj || Buffer.byteLength(obj.body) > 4 * 1024 * 1024 || sha256Hex(obj.body) !== hash) invalid();
@@ -201,8 +234,8 @@ export class Checkpoints {
       const restored = image.parse(JSON.parse(Buffer.concat(parts).toString("utf8")));
       const snapshot = parseBaseline(restored.snapshot, proposal.seq, witnessedSeq);
       if (snapshot.checkpoint_seq !== checkpoint_seq) invalid();
-      return { snapshot, head, operations: { proposed: restore(restored.proposed),
-        decided: restore(restored.decided), restricted: restore(restored.restricted) }, open: restored.open,
+      return { snapshot, head, operations: { proposed: restoreIndex(restored.proposed),
+        decided: restoreIndex(restored.decided), restricted: restoreIndex(restored.restricted) }, open: restored.open,
         editions: new Map(restored.editions), copies: new Map(restored.copies) };
     } catch { return invalid(); }
   }
