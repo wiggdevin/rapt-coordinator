@@ -1307,7 +1307,7 @@ export class TwoPhaseLedger {
         }
       }
     }
-    // A full audit still misses a deleted segment of any other checkpoint.
+    // The others are not downloaded, but a full audit must still fail if one of their segments was deleted.
     if (!window) await this.checkpoints?.requireSegments([...images.values()].map(({ manifest }) => manifest));
 
     let startIndex = 0;
