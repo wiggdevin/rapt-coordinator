@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { RecoveryFailClosedError, SupersededByEpochError, canonicalJson, sha256Hex, type TwoPhaseLedger } from "../ledger/wal.js";
+import { PreconditionFailedError, RecoveryFailClosedError, SupersededByEpochError, canonicalJson, sha256Hex, type TwoPhaseLedger } from "../ledger/wal.js";
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,150}$/);
 const grantSchema = z.discriminatedUnion("opType", [
@@ -17,19 +17,20 @@ const grantSchema = z.discriminatedUnion("opType", [
 /** The same shape as `CardGrant` in rapt-private (`src/cards/ledger.ts`). */
 export type CardGrant = z.infer<typeof grantSchema>;
 
-/** Each one needs an epoch that began within the moment between two writes of one grant. */
-const MAX_TRIES = 10;
+/** Decisions one call may lose. Each needs an epoch that began within the moment between two writes of one grant. */
+const MAX_VOIDED = 10;
 const REMEMBERED = 50_000;
 
 /** Gives rapt-private's worker the ledger, as its `CardLedgerPort`. See docs/cards/README.md. */
 export class CardLedger {
-  /** Grants that are final, by operation, with a digest of what was granted. Final stays final, so this may be kept. */
+  /** Grants that are final, by operation, with a digest of what was granted. They count for as long as the ledger is not fenced. */
   private readonly final = new Map<string, string>();
   private readonly running = new Map<string, Promise<void>>();
 
   /** `onFailure` gets the grant's id and the class of the error, and nothing it said. */
   constructor(
-    private readonly ledger: Pick<TwoPhaseLedger, "findGrant" | "proposeGrant" | "commitGrant" | "getDecisionOutcome">,
+    private readonly ledger: Pick<TwoPhaseLedger, "checkGrant" | "findGrant" | "getProposalPayload" | "proposeGrant" | "commitGrant" |
+      "getDecisionOutcome" | "reconcilePendingDecisions">,
     private readonly onFailure: (opId: string, failure: string) => void = () => {},
   ) {}
 
@@ -44,8 +45,16 @@ export class CardLedger {
     }
     const grant = read.data;
     const digest = sha256Hex(canonicalJson([grant.opType, grant.payload]));
-    if (this.final.get(grant.opId) === digest) return;
+    if (this.final.get(grant.opId) === digest) {
+      try {
+        return await this.ledger.checkGrant();
+      } catch (error) {
+        this.report(grant.opId, error);
+        throw error;
+      }
+    }
     // The worker stops waiting after ten seconds and comes back. The first call goes on until then, and the next one joins it.
+    // It always ends, because the stores cut off every request and give each one a fixed number of tries.
     const key = `${grant.opId} ${digest}`;
     let work = this.running.get(key);
     if (!work) {
@@ -59,28 +68,55 @@ export class CardLedger {
   }
 
   private async grant({ opId, opType, payload }: CardGrant): Promise<void> {
-    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+    let voided = 0;
+    for (let attempt = 1; voided < MAX_VOIDED; attempt++) {
       const op_id = attempt === 1 ? opId : `${opId}.${attempt}`;
-      if (await this.tryGrant({ op_id, op_type: opType, payload })) return;
+      const result = await this.tryGrant({ op_id, op_type: opType, payload });
+      if (result === "final") return;
+      // One that was void already costs nothing, or ten of them would stop this grant for good.
+      if (result === "voided") voided++;
     }
     throw new RecoveryFailClosedError("Every try of this grant is void");
   }
 
-  /** Whether the grant is final. False only if this operation is void forever. */
-  private async tryGrant(grant: { op_id: string; op_type: CardGrant["opType"]; payload: CardGrant["payload"] }): Promise<boolean> {
-    const { op_id } = grant;
-    const { proposal, epoch } = await this.ledger.findGrant(op_id);
+  /** `void` and `voided` are forever: found so, or made so during this call. */
+  private async tryGrant(
+    grant: { op_id: string; op_type: CardGrant["opType"]; payload: CardGrant["payload"] },
+  ): Promise<"final" | "void" | "voided"> {
+    const { op_id, op_type, payload } = grant;
+    const { proposal, epoch, witnessedSeq } = await this.ledger.findGrant(op_id);
+    if (proposal) {
+      // Also for a void one: what follows it must be the same card.
+      if (proposal.op_type !== op_type || canonicalJson(await this.ledger.getProposalPayload(op_id)) !== canonicalJson(payload)) {
+        throw new PreconditionFailedError("Conflicting contents under this grant's name");
+      }
+      if (await this.isVoid(op_id)) return "void";
+    }
     try {
-      // A proposal is found again only under its own epoch. A new one gets the current epoch: a higher one would raise the ledger's.
-      const { entry } = await this.ledger.proposeGrant({ ...grant, epoch: proposal?.epoch ?? epoch });
-      const { witnessed } = await this.ledger.commitGrant({ epoch, op_id, ref_seq: entry.seq });
+      // Proposing again stores the payload again, so that is only for a proposal B has not seen. It is found again only
+      // under its own epoch. A new one gets the current epoch: a higher one would raise the ledger's.
+      const { seq } = proposal && proposal.seq <= witnessedSeq ? proposal
+        : (await this.ledger.proposeGrant({ ...grant, epoch: proposal?.epoch ?? epoch })).entry;
+      const { witnessed } = await this.ledger.commitGrant({ epoch, op_id, ref_seq: seq });
       if (!witnessed) throw new RecoveryFailClosedError("Grant is not witnessed yet");
-      return true;
+      return "final";
     } catch (error) {
       // An epoch that began before the decision was sealed leaves the operation usable. After it, the decision is void.
-      if (error instanceof SupersededByEpochError && (await this.ledger.getDecisionOutcome(op_id)).status === "superseded") return false;
+      if (error instanceof SupersededByEpochError && await this.isVoid(op_id)) return "voided";
       throw error;
     }
+  }
+
+  /**
+   * Whether an epoch has voided the decision for good. Log A can still lose an epoch that B has not seen. The old decision would
+   * count again then, next to its successor: one card granted twice. So B has to see the epoch first.
+   */
+  private async isVoid(op_id: string): Promise<boolean> {
+    const outcome = await this.ledger.getDecisionOutcome(op_id);
+    if (outcome.status !== "superseded") return false;
+    if ((await this.ledger.findGrant(op_id)).witnessedEpoch >= outcome.epoch) return true;
+    await this.ledger.reconcilePendingDecisions(outcome.epoch);
+    throw new RecoveryFailClosedError("The epoch that voids this grant was not witnessed yet");
   }
 
   private remember(opId: string, digest: string): void {

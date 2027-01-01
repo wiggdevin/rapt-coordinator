@@ -301,7 +301,8 @@ export class TwoPhaseLedger {
     }
   }
 
-  private async checkGrant() {
+  /** Throws while an integrity failure fences the ledger, or if this instance cannot read its payloads. */
+  async checkGrant() {
     await this.fence?.check();
     if (this.payloadFailure) throw this.payloadFailure;
   }
@@ -618,13 +619,21 @@ export class TwoPhaseLedger {
     return structuredClone([...related, ...entries].find((e) => e.kind === "PROPOSE" && e.op_id === opId) ?? null);
   }
 
-  /** The proposal of a grant, if it has one, and the epoch at which the ledger stands now. A new ledger starts at 1. */
-  async findGrant(opId: string): Promise<{ proposal: LogAEntry | null; epoch: number }> {
+  /**
+   * The proposal of a grant, if it has one, and the epoch at which the ledger stands now. A new ledger starts at 1.
+   * Log A can lose what Witness B has not seen, so the witnessed height and its epoch come along.
+   */
+  async findGrant(opId: string): Promise<{ proposal: LogAEntry | null; epoch: number; witnessedSeq: number; witnessedEpoch: number }> {
     const prefix = await this.preflight(opId);
     this.advanceVerified(prefix);
-    const { entries, related = [] } = prefix;
+    const { entries, boundary, related = [] } = prefix;
     const proposal = [...related, ...entries].find(e => e.kind === "PROPOSE" && e.op_id === opId) ?? null;
-    return { proposal: structuredClone(proposal), epoch: (entries.at(-1)?.epoch ?? prefix.boundary?.epoch) || 1 };
+    const witnessedSeq = height(prefix.history);
+    const witnessed = atSeq(prefix, witnessedSeq) ?? boundary;
+    return {
+      proposal: structuredClone(proposal), epoch: entries.at(-1)?.epoch ?? boundary?.epoch ?? 1,
+      witnessedSeq, witnessedEpoch: witnessed?.epoch ?? 0,
+    };
   }
 
   private async payload(prop: LogAEntry, objects?: Map<string, StoredObject>): Promise<Record<string, unknown>> {

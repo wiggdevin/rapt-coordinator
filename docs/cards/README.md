@@ -10,7 +10,8 @@ RAPT_PRIVATE_DIR=/srv/rapt-private node dist/cards/worker.js
 ```
 
 `src/cards/worker.ts` makes the ledger and hands it to `runWorker` of rapt-private's built worker. That is the same worker with the same
-jobs as `npm run start:worker` over there, so run it **instead of** that one. Running both for a while does no harm.
+jobs as `npm run start:worker` over there, so run it **instead of** that one. Running both for a while does no harm, as long as each
+has its own address to listen on.
 
 | Setting | Meaning |
 |---|---|
@@ -27,8 +28,8 @@ new cards, and no refund or withdrawal.
 
 ## One grant
 
-1. `findGrant` reads the proposal, if there is one, and the epoch.
-2. `proposeGrant` writes it, or finds it and compares its contents. Other contents under the same name are refused.
+1. `findGrant` reads the proposal, if there is one, and the epoch. Other contents under the same name are refused.
+2. `proposeGrant` writes it, unless it is there and witnessed.
 3. `commitGrant` seals the decision and appends it. Only a witnessed one counts.
 
 Each step finds what an earlier attempt left behind. So a crash at any write, and two workers at once, give one grant.
@@ -36,8 +37,15 @@ Each step finds what an earlier attempt left behind. So a crash at any write, an
 - **Epochs.** A proposal is found again only under its own epoch, and is committed under the current one. A new proposal gets exactly the
   current epoch, because a higher one would raise the ledger's.
 - **Void grants.** If the epoch changes between the sealing and the append, that operation is void forever. Only then the grant goes on as
-  `<opId>.2`, then `.3`, up to ten. Every worker comes to the same name. An aborted grant is not tried again: somebody decided that.
+  `<opId>.2`, then `.3`, and so on. Every worker comes to the same name. Witness B must have seen the epoch first: Log A could lose it
+  otherwise, and the old decision would count next to the new one. One call gives up after losing ten decisions, and the next goes on.
+- **Aborted grants.** Somebody decided that, so there is no next name. The private worker still asks again, and is refused each time
+  without anything being written.
 - **Time.** The private worker waits ten seconds for a grant and comes back later. The call goes on meanwhile, and the next one for the same
-  grant joins it. Grants that are final are kept in memory (50,000), so a large order goes on where it was.
+  grant joins it. Every request to the stores is cut off after 15 seconds and tried a fixed number of times, so a call always ends.
+  Grants that are final are kept in memory (50,000), so a large order goes on where it was. They count only while the ledger is not
+  fenced, which is asked every time.
+- **Stopping.** A call may still be going on when the private worker reports that it has stopped. The process ends after it, and if it is
+  killed, the next one finishes the grant.
 - **Log.** A failed grant gives `{"ledger":"grant_failed","opId":…,"failure":…}` with the class of the error. What it said stays out. The
   ledger's own events (`payload-key`, `decision-proof` and so on) are logged by kind and sequence.

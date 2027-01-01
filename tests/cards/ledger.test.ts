@@ -2,7 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { CardLedger, type CardGrant } from "../../src/cards/ledger.js";
 import { createStoresFromEnv } from "../../src/config/index.js";
-import { TwoPhaseLedger } from "../../src/ledger/wal.js";
+import { SupersededByEpochError, TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { FakeS3, runtime, testEnv } from "../storage/fakes.js";
 
 const card = (n: number): CardGrant => ({
@@ -43,7 +43,7 @@ it("records a batch and its cards for good", async () => {
 
   fake.requests.length = 0;
   await cards.record(card(1));
-  expect(fake.requests).toHaveLength(0);
+  expect(fake.requests.map(({ key }) => key)).toEqual(["audit/fence.json"]); // nothing but whether the ledger may be trusted
   await start().cards.record(card(1)); // after a restart it asks the ledger
   expect(entries(fake)).toBe(6);
 });
@@ -164,10 +164,13 @@ it("refuses another card under a known name, an aborted grant, and anything else
   const other = { ...card(1), payload: { ...card(2).payload } } as CardGrant;
   await expect(cards.record(other)).rejects.toThrow("Conflicting");
 
+  await ledger.proposeGrant({ epoch: 1, op_id: card(5).opId, op_type: "REINSTATE_COPY", payload: card(5).payload });
+  await expect(cards.record(card(5))).rejects.toThrow("Conflicting");
+
   const { opId: op_id, opType: op_type, payload } = card(3);
   const { entry } = await ledger.proposeGrant({ epoch: 1, op_id, op_type, payload });
   await ledger.abortGrant({ epoch: 1, op_id, ref_seq: entry.seq });
-  await expect(cards.record(card(3))).rejects.toThrow("aborted");
+  await expect(cards.record(card(3))).rejects.toThrow("Decision reference mismatch");
 
   const before = entries(fake);
   failures.length = 0;
@@ -182,11 +185,107 @@ it("refuses another card under a known name, an aborted grant, and anything else
 
 it("gives up on a grant that is void every time, and survives a broken log", async () => {
   const { ledger } = setup().start();
-  const { SupersededByEpochError } = await import("../../src/ledger/wal.js");
   vi.spyOn(ledger, "proposeGrant").mockRejectedValue(new SupersededByEpochError(2));
   const outcome = vi.spyOn(ledger, "getDecisionOutcome").mockResolvedValue({ status: "superseded", epoch: 2 });
+  vi.spyOn(ledger, "findGrant").mockResolvedValue({ proposal: null, epoch: 2, witnessedSeq: 1, witnessedEpoch: 2 });
   const cards = new CardLedger(ledger, () => { throw new Error("log is full"); });
   await expect(cards.record(card(1))).rejects.toThrow("void");
   expect(outcome.mock.calls.map(([id]) => id).slice(0, 3)).toEqual(["card-copy-copy_1", "card-copy-copy_1.2", "card-copy-copy_1.3"]);
   expect(outcome).toHaveBeenCalledTimes(10);
+});
+
+/** A sealed decision that an epoch has overtaken. */
+async function voided(ledger: TwoPhaseLedger, grant: CardGrant, epoch: number, op_id: string) {
+  const { opType: op_type, payload } = grant;
+  const { entry } = await ledger.proposeGrant({ epoch, op_id, op_type, payload });
+  await ledger.writeAtomicDecision({ epoch, op_id, decision: "COMMIT", ref_seq: entry.seq });
+  await raise(ledger, epoch + 1);
+}
+
+it("goes on however many of its decisions were void before", async () => {
+  const { start, state } = setup();
+  const { ledger } = start();
+  const { opId, payload } = card(1);
+  for (let n = 1; n <= 12; n++) await voided(ledger, card(1), n, n === 1 ? opId : `${opId}.${n}`);
+  await start().cards.record(card(1));
+  expect([...(await state()).credentialMappings.values()]).toMatchObject([payload]);
+});
+
+it("does not go on under the next name before Witness B knows the epoch", async () => {
+  const { fake, start, state } = setup();
+  const { ledger } = start();
+  const { opId: op_id, opType: op_type, payload } = card(1);
+  const { entry } = await ledger.proposeGrant({ epoch: 1, op_id, op_type, payload });
+  await ledger.writeAtomicDecision({ epoch: 1, op_id, decision: "COMMIT", ref_seq: entry.seq });
+  fake.failWrites = true;
+  expect((await raise(ledger, 2)).witnessed).toBe(false);
+  const lost = [...fake.r2.keys()].filter((key) => key.startsWith("log/seq-")).sort().at(-1)!;
+  expect(fake.r2.get(lost)!.body).toContain("EPOCH_INCREMENT");
+  // While B takes nothing, Log A can still lose the epoch. Then the first decision counts after all, and only that one.
+  await expect(start().cards.record(card(1))).rejects.toThrow();
+  fake.r2.delete(lost);
+  fake.failWrites = false;
+  await start().cards.record(card(1));
+  expect([(await state()).credentialMappings.size, entries(fake)]).toEqual([1, 2]);
+  expect((await start().ledger.findGrant(`${op_id}.2`)).proposal).toBeNull();
+});
+
+it("has the epoch witnessed itself, and goes on the next time", async () => {
+  const { fake, start, state } = setup();
+  const { ledger } = start();
+  const { opId: op_id, opType: op_type, payload } = card(1);
+  const { entry } = await ledger.proposeGrant({ epoch: 1, op_id, op_type, payload });
+  await ledger.writeAtomicDecision({ epoch: 1, op_id, decision: "COMMIT", ref_seq: entry.seq });
+  fake.failWrites = true;
+  await raise(ledger, 2);
+  fake.failWrites = false;
+  const { cards } = start();
+  await expect(cards.record(card(1))).rejects.toThrow("not witnessed yet");
+  await cards.record(card(1));
+  const { credentialMappings, epoch } = await state();
+  expect([credentialMappings.size, epoch, entries(fake)]).toEqual([1, 2, 4]);
+});
+
+it("trusts nothing it remembers once the ledger is fenced", async () => {
+  const { fake, start } = setup();
+  const { cards, failures } = start();
+  await cards.record(card(1));
+  fake.versions.pop(); // B loses its first record
+  await expect(start().ledger.audit()).rejects.toThrow();
+  expect(fake.r2.has("audit/fence.json")).toBe(true);
+  await expect(cards.record(card(1))).rejects.toThrow("Full audit required");
+  expect(failures).toEqual([["card-copy-copy_1", "AuditFencedError"]]);
+});
+
+it("leaves a ledger at epoch zero where it is", async () => {
+  const { start, state } = setup();
+  const { ledger, cards } = start();
+  const { opId: op_id, opType: op_type, payload } = card(1);
+  const { entry } = await ledger.proposeGrant({ epoch: 0, op_id, op_type, payload });
+  await ledger.writeAtomicDecision({ epoch: 0, op_id, decision: "COMMIT", ref_seq: entry.seq });
+  await cards.record(card(2));
+  await cards.record(card(1));
+  const { epoch, credentialMappings } = await state();
+  expect([epoch, credentialMappings.size]).toEqual([0, 2]);
+});
+
+it("does not follow a void grant that was for another card", async () => {
+  const { start } = setup();
+  const { ledger, cards } = start();
+  await voided(ledger, { ...card(1), payload: card(2).payload } as CardGrant, 1, card(1).opId);
+  await expect(cards.record(card(1))).rejects.toThrow("Conflicting");
+  expect((await ledger.findGrant(`${card(1).opId}.2`)).proposal).toBeNull();
+});
+
+it("stores nothing for a grant it finds decided", async () => {
+  const { fake, start } = setup();
+  const { ledger } = start();
+  const { opId: op_id, opType: op_type, payload } = card(1);
+  const { entry } = await ledger.proposeGrant({ epoch: 1, op_id, op_type, payload });
+  await ledger.abortGrant({ epoch: 1, op_id, ref_seq: entry.seq });
+  await start().cards.record(card(2));
+  const before = [...fake.r2.keys()].sort();
+  for (let n = 0; n < 2; n++) await expect(start().cards.record(card(1))).rejects.toThrow();
+  await start().cards.record(card(2));
+  expect([...fake.r2.keys()].sort()).toEqual(before);
 });
