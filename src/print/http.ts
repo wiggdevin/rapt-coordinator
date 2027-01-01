@@ -34,7 +34,7 @@ export function failure(error: unknown, retryCount: number) {
   return { code: "internal", retry: true };
 }
 
-function retryDelay(value: string | null) {
+export function retryDelay(value: string | null) {
   if (!value) return undefined;
   const input = value.trim();
   if (/^\d+(?:\.\d+)?$/.test(input)) {
