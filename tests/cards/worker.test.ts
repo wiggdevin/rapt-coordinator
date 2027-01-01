@@ -46,7 +46,7 @@ it("starts the private service's worker with the ledger", async () => {
   vi.stubGlobal("connections", undefined);
   await main();
   expect(printed).toEqual([]);
-  expect((globalThis as { connections?: unknown }).connections).toEqual({ ledger: expect.any(CardLedger) });
+  expect((globalThis as { connections?: unknown }).connections).toEqual({ ledger: expect.any(CardLedger), deletions: expect.any(Function), withdrawals: expect.any(Function) });
   expect(process.exitCode).toBeUndefined();
   expect(issuer).toHaveBeenCalledTimes(1);
 
@@ -100,14 +100,18 @@ it("logs the ledger's events with their size", () => {
   expect(printed.map((line) => JSON.parse(line))).toEqual([{ at: expect.any(String), ledger: "checkpoint-segments", sequence: 7, size: 32 }]);
 });
 
-it("logs a failed grant by its id and the kind of error", async () => {
+it("logs a failed grant, deletion and withdrawal by id and the kind of error", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 })));
-  const { ledger } = cardLedgerFromEnv(env);
+  const { ledger, deletions, withdrawals } = cardLedgerFromEnv(env);
   const grant = {
     opId: "card-batch-b", opType: "BATCH_MINTED" as const, payload: { batch_id: "b", edition_id: "e", key_id: "0a1b2c3d", size: 1 },
   };
   await expect(ledger.record(grant)).rejects.toThrow();
+  await expect(deletions("order_1", 2)).rejects.toThrow();
+  await expect(withdrawals("copy_1", 1)).rejects.toThrow();
   expect(printed.map((line) => JSON.parse(line))).toEqual([
     { at: expect.any(String), ledger: "grant_failed", opId: "card-batch-b", failure: expect.stringMatching(/^[A-Za-z]+Error$/) },
+    { at: expect.any(String), ledger: "deletion_failed", opId: "delete-order-order_1-2", failure: expect.stringMatching(/^[A-Za-z]+Error$/) },
+    { at: expect.any(String), ledger: "withdrawal_failed", opId: "withdraw-copy-copy_1-1", failure: expect.stringMatching(/^[A-Za-z]+Error$/) },
   ]);
 });

@@ -807,6 +807,30 @@ it("isolates primed bytes from concurrent withdrawals while witness verification
   expect((await open().reconstruct()).withdrawnEditions.has("ed")).toBe(true);
 });
 
+it("does not read primed bytes for a single entry while witness verification is held", async () => {
+  const { logA, witnessB, cipher, fake, bundle, save } = await cachedCheckpoint();
+  const entry = JSON.parse(fake.r2.get(entryKey(4))!.body);
+  forgeCachedSuffix(bundle, 4);
+  save();
+  const held = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const history = witnessB.getHistory.bind(witnessB);
+  vi.spyOn(witnessB, "getHistory").mockImplementationOnce(async signal => {
+    held.resolve();
+    await resume.promise;
+    return history(signal);
+  });
+  const cold = new TwoPhaseLedger(logA, witnessB, { cipher });
+  const recovery = cold.reconstruct();
+  await held.promise;
+  const witnessed = cold.witnessEntry(entry);
+  void witnessed.catch(() => undefined);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  resume.resolve();
+  await Promise.allSettled([recovery, witnessed]);
+  expect(await witnessed).toMatchObject({ seq: 4 });
+});
+
 it("rejects a witness batch callback for the wrong record", async () => {
   const { logA, witnessB, cipher, fake } = fixture();
   const ledger = new TwoPhaseLedger(logA, witnessB, { cipher });
