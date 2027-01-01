@@ -347,6 +347,37 @@ it("looks for a segment that the listing left out before it calls it lost", asyn
   await expect(ledger.audit()).rejects.toThrow("Invalid signed checkpoint");
 });
 
+it("does not take a checkpoint for damage that another process issued between its looks at B and at Log A", async () => {
+  for (const work of ["audit", "issue", "start"]) {
+    const { ledger: other, open, fake } = await threeCheckpoints();
+    if (work === "start") fake.r2.delete("run/" + hint);
+    const { ledger, logA } = open();
+    const list = logA.listObjects!.bind(logA);
+    let rounds = 0;
+    vi.spyOn(logA, "listObjects").mockImplementation(async (prefix, after) => {
+      // B was read just before. It happens again during the second look.
+      if (prefix === "log/seq-" && rounds < 2) {
+        const id = `between-${++rounds}`;
+        await other.recordRestriction({ ...restrict, op_id: id + "-copy", payload: { copy_id: id } });
+        await other.writeBaselineCheckpoint(1, id);
+        if (work === "start") fake.r2.delete("run/" + hint);
+      }
+      return list(prefix, after);
+    });
+    if (work === "audit") expect((await ledger.audit()).withdrawnCopies.size).toBe(5);
+    else if (work === "issue") await ledger.writeBaselineCheckpoint(1, "four");
+    else expect((await ledger.reconstruct()).withdrawnCopies.size).toBe(5);
+    expect([rounds, fake.r2.has("run/audit/fence.json")]).toEqual([2, false]);
+  }
+});
+
+it("raises the fence if B really lacks what a checkpoint covers", async () => {
+  const { open, fake } = await threeCheckpoints();
+  fake.versions.splice(0, 3); // the newest: the third checkpoint and the last record it covers
+  await expect(open().ledger.audit()).rejects.toThrow("Invalid signed checkpoint");
+  expect(fake.r2.has("run/audit/fence.json")).toBe(true);
+});
+
 it("requires the checkpoints after an old locator to be complete", async () => {
   const { open, fake, segments, reads } = await threeCheckpoints();
   const entry = (seq: number) => JSON.parse(fake.r2.get("run/" + entryKey(seq))!.body);
@@ -369,6 +400,14 @@ it("lists segments only if there is another checkpoint to look for", async () =>
   const recovery = await reads(() => open().ledger.reconstruct());
   expect(recovery.some(key => chunks.includes(key))).toBe(false);
   expect(recovery).toHaveLength(1);
+  // A withdrawal does not look for it, and an audit that downloads it does not list it.
+  for (const work of ["withdraw", "audit"]) {
+    const one = open();
+    const listed = vi.spyOn(one.logA, "listObjects");
+    if (work === "audit") await one.ledger.audit();
+    else await one.ledger.recordRestriction({ ...restrict, op_id: "while-undecided", payload: { copy_id: "late" } });
+    expect(listed.mock.calls.map(([prefix]) => prefix), work).not.toContain("checkpoint-segments/");
+  }
 });
 
 it("falls back on an unavailable index but refuses a witness outage", async () => {

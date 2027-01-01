@@ -79,6 +79,11 @@ function invalid(): never {
   throw new LedgerIntegrityError("Invalid signed checkpoint");
 }
 
+/** A sound checkpoint that covers more than B was seen to hold. Either B lost records, or the checkpoint is newer than that look at B. */
+export class UncoveredCheckpointError extends LedgerIntegrityError {
+  constructor(readonly proposalSeq: number) { super("Invalid signed checkpoint"); }
+}
+
 export function serialize(cur: ReconstructedLedgerState): SerializedBaselineSnapshot {
   return {
     checkpoint_seq: cur.witnessedSeq,
@@ -190,8 +195,9 @@ export class Checkpoints {
     const { signature, ...fields } = parsed.data;
     const { op_id, epoch, chunks, head, checkpoint_seq } = fields;
     if (fields.ledgerId !== this.#keys.ledgerId || op_id !== proposal.op_id || epoch !== proposal.epoch ||
-        checkpoint_seq >= proposal.seq || checkpoint_seq > witnessedSeq ||
+        checkpoint_seq >= proposal.seq ||
         !verify(null, Buffer.from(canonicalJson(fields)), this.#keys.publicKey, Buffer.from(signature, "base64"))) invalid();
+    if (checkpoint_seq > witnessedSeq) throw new UncoveredCheckpointError(proposal.seq);
     this.checkSegments(checkpoint_seq, chunks.length);
     return parsed.data;
   }

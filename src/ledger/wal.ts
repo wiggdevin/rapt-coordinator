@@ -25,7 +25,7 @@ export type { CacheEvent, SerializedBaselineSnapshot };
 import { DecisionProof, DecisionSigningKeyError, type VerifiedDecision } from "./decision.js";
 import { VersionedWitnessStore } from "./witness.js";
 import { AuditFence, AuditFencedError } from "./audit-fence.js";
-import { capture, indexEntry, type OperationIndex, serialize, Checkpoints, type Checkpoint, type CheckpointKeys, type SignedManifest } from "./checkpoint.js";
+import { capture, indexEntry, type OperationIndex, serialize, Checkpoints, UncoveredCheckpointError, type Checkpoint, type CheckpointKeys, type SignedManifest } from "./checkpoint.js";
 export type { CheckpointKeys };
 import { mapReads } from "./parallel.js";
 import { RestrictPayloadSchemas, decode, atSeq, height, checkEpoch, checkIds, checkWitness, entryKey, GENESIS_HASH, LogReader, WitnessBudget, toWitness, type Prefix } from "./protocol.js";
@@ -1108,7 +1108,7 @@ export class TwoPhaseLedger {
         }
       }
       // Keep the last verified overlap available to concurrent withdrawals.
-      const result = await this.replay(false, undefined, false, depth === "audit").catch(async error => {
+      const result = await this.replayAll(depth === "audit").catch(async error => {
         if (error instanceof LedgerIntegrityError) await this.fence!.raise(error);
         throw error;
       });
@@ -1179,6 +1179,20 @@ export class TwoPhaseLedger {
       if (obj) decisions.set(key, obj);
     });
     return decisions;
+  }
+
+  /**
+   * B is read before Log A, so a checkpoint issued in between covers more than that look at B showed. It was proposed only after B held
+   * all of it. So a second look decides: the same checkpoint again is damage, and only a later one is worth another look.
+   */
+  private async replayAll(everyImage: boolean) {
+    for (let seen = 0; ;) {
+      try { return await this.replay(false, undefined, false, everyImage); }
+      catch (error) {
+        if (!(error instanceof UncoveredCheckpointError) || error.proposalSeq <= seen) throw error;
+        seen = error.proposalSeq;
+      }
+    }
   }
 
   private async replay(missingCache = false, window?: {
@@ -1311,12 +1325,14 @@ export class TwoPhaseLedger {
         }
       }
     }
-    // The others are not downloaded, but none of their segments may be gone.
-    await this.checkpoints?.requireSegments([...images.values()].map(({ manifest }) => manifest));
     for (const [opId, { manifest, proposal }] of images) {
       // Reconciliation witnesses a pending commit next. What B holds counts as verified, so its image has to be whole.
-      if (everyImage || pendingLogACommits.has(opId)) await this.checkpoints!.restore(manifest, proposal, witnessedSeq);
+      if (!everyImage && !pendingLogACommits.has(opId)) continue;
+      await this.checkpoints!.restore(manifest, proposal, witnessedSeq);
+      images.delete(opId);
     }
+    // The others are not downloaded, but none of their segments may be gone. A withdrawal depends on none of them and does not wait for it.
+    if (!restricting) await this.checkpoints?.requireSegments([...images.values()].map(({ manifest }) => manifest));
 
     let startIndex = 0;
     if (selected) {
