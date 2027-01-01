@@ -2,6 +2,7 @@
 
 rapt-private makes the cards of a paid order and switches them on. A card may only be switched on once the ledger knows it:
 committed in Log A and witnessed in B. `CardLedger` (`src/cards/ledger.ts`) does that, as the `CardLedgerPort` of rapt-private.
+The same worker records [deleted orders](#a-deleted-order).
 
 ## Starting the worker
 
@@ -20,8 +21,8 @@ has its own address to listen on.
 | `WAL_CHECKPOINT_PRIVATE_KEY_PEM` | Required here, because each grant is a signed decision |
 | Everything else | The settings of rapt-private's worker. `CARD_MASTER_KEY` is required |
 
-A wrong setting stops the start, and the message names it. Storage is not read before the first grant, so an outage of R2 or B2 holds up
-new cards, and no refund or withdrawal.
+A wrong setting stops the start, and the message names it. Storage is not read before the first use, so an outage of R2 or B2 holds up
+new cards and media deletions, and no refund or withdrawal.
 
 **Not for production yet.** Neither the time per card nor a checkpoint has been measured on real storage.
 
@@ -48,7 +49,7 @@ Each card adds two records to the log, and a new process reads everything since 
 - **A fenced ledger.** It issues nothing while `audit/fence.json` is there, and never takes a fence down. Only an explicit `audit()` does.
   It goes on by itself once the fence is gone.
 - **Pausing.** Stop this worker, and run rapt-private's own (`npm run start:worker`) instead. Refunds, mail and everything else
-  continue, and new cards wait.
+  continue. New cards and started media deletions wait.
 - **Log.** `{"checkpoint":"issued","sequence":…,"ms":…}`, `{"checkpoint":"failed","failure":…,"records":…}`, or
   `{"checkpoint":"busy","records":…}` while the lock is taken. `records` counts those that no checkpoint covers. Alert if it goes over
   2,000 in either of the last two, and if none of the three was logged although cards were made.
@@ -77,3 +78,14 @@ Each step finds what an earlier attempt left behind. So a crash at any write, an
 - **Log.** A failed grant gives `{"ledger":"grant_failed","opId":…,"failure":…}` with the class of the error. What it said stays out. The
   ledger's own events (`payload-key`, `decision-proof` and so on) are logged by kind, sequence and, where
   there is one, size.
+
+## A deleted order
+
+When the owner deletes the media of an order, rapt-private removes no file before the ledger has `DELETE_ORDER`. `deleteOrderIn`
+(`src/cards/deletions.ts`) records it, as the `AppendDeleteOrder` of rapt-private, under `delete-order-<order>-<generation>`.
+
+- **Both logs.** `recordRestriction` also returns when only Log A has the entry. Here that is an error, and the private worker asks again
+  a minute later. The same holds while the ledger is fenced.
+- **One entry.** A repeat finds the first one, also under a later epoch, and gives the same number and hash. So a crash after any write,
+  and two workers at once, lead to one entry.
+- **Log.** `{"ledger":"deletion_failed","opId":…,"failure":…}` with the class of the error. Until it succeeds, all files of the order stay.

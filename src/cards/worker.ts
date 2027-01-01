@@ -4,15 +4,17 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createStoresFromEnv, type StorageEnvironment } from "../config/index.js";
 import { RecoveryFailClosedError, TwoPhaseLedger } from "../ledger/wal.js";
 import { CheckpointIssuer } from "./checkpoints.js";
+import { deleteOrderIn, type AppendDeleteOrder } from "./deletions.js";
 import { CardLedger } from "./ledger.js";
 
 type Environment = StorageEnvironment & { RAPT_PRIVATE_DIR?: string };
-type RunWorker = (connections: { ledger: CardLedger }) => Promise<void>;
+type Connections = { ledger: CardLedger; deletions: AppendDeleteOrder };
+type RunWorker = (connections: Connections) => Promise<void>;
 
 const logLine = (line: object) => console.log(JSON.stringify({ at: new Date().toISOString(), ...line }));
 
-/** Reads the settings only. The first grant reads the ledger, so an outage of its storage stops cards and nothing else. */
-export function cardLedgerFromEnv(env: Environment = process.env): { ledger: CardLedger; checkpoints: CheckpointIssuer } {
+/** Reads the settings only. The first use reads the ledger, so an outage of its storage stops cards and nothing else. */
+export function cardLedgerFromEnv(env: Environment = process.env): Connections & { checkpoints: CheckpointIssuer } {
   const { logA, witnessB, cipher, checkpoints } = createStoresFromEnv(env);
   // Without it no grant could ever be decided.
   if (!checkpoints.privateKey) throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_PRIVATE_KEY_PEM");
@@ -20,7 +22,8 @@ export function cardLedgerFromEnv(env: Environment = process.env): { ledger: Car
     cipher, checkpoints, onCacheEvent: ({ kind, sequence, size }) => logLine({ ledger: kind, sequence, size }),
   });
   const cards = new CardLedger(ledger, (opId, failure) => logLine({ ledger: "grant_failed", opId, failure }));
-  return { ledger: cards, checkpoints: new CheckpointIssuer(ledger, logA, cards, logLine) };
+  const deletions = deleteOrderIn(ledger, (opId, failure) => logLine({ ledger: "deletion_failed", opId, failure }));
+  return { ledger: cards, deletions, checkpoints: new CheckpointIssuer(ledger, logA, cards, logLine) };
 }
 
 /** rapt-private's built worker. It is no dependency: the two are deployed side by side, and a setting says where. */
@@ -33,8 +36,8 @@ export async function loadWorker(dir = process.env.RAPT_PRIVATE_DIR): Promise<Ru
 
 export async function main(): Promise<void> {
   try {
-    const { ledger, checkpoints } = cardLedgerFromEnv();
-    await (await loadWorker())({ ledger });
+    const { checkpoints, ...connections } = cardLedgerFromEnv();
+    await (await loadWorker())(connections);
     // The private worker reports its own failure to start, and sets this.
     if (!process.exitCode) checkpoints.start();
   } catch (error) {
