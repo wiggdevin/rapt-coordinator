@@ -164,28 +164,32 @@ it("completes nothing of another process once its lock has ended", async () => {
   expect([log(fake).length, fake.versions.length]).toEqual(before);
 });
 
-it("tries again with the cards paused if B was never the same twice while it was read", async () => {
-  const { fake, start } = await due();
-  const other = start();
-  let left = 0;
-  const { issuer, events, ledger, cards } = start(async (request, next) => {
-    if (left > 0 && request.method === "GET" && new URL(request.url).searchParams.has("versions")) {
-      await other.ledger.recordRestriction({ epoch: 1, op_id: `more_${left}`, op_type: "WITHDRAW_COPY", payload: { copy_id: `more_${left--}` } });
-    }
-    return next();
+it.each(["looks whether one is due", "looks again with the lock", "issues one"])(
+  "tries again with the cards paused if B was never the same twice while it %s", async (step) => {
+    const { fake, start } = await due();
+    const other = start();
+    let left = 0;
+    const { issuer, events, ledger, cards } = start(async (request, next) => {
+      if (left > 0 && request.method === "GET" && new URL(request.url).searchParams.has("versions")) {
+        await other.ledger.recordRestriction({ epoch: 1, op_id: `more_${left}`, op_type: "WITHDRAW_COPY", payload: { copy_id: `more_${left--}` } });
+      }
+      return next();
+    });
+    const failures: unknown[] = [];
+    const busy = async <T>(call: Promise<T>): Promise<T> => call.catch((error: Error) => { failures.push(error.constructor.name); throw error; });
+    const look = ledger.checkpointPosition.bind(ledger);
+    const write = ledger.writeBaselineCheckpoint.bind(ledger);
+    const MORE = 9; // the first list and one after each of eight passes
+    const looks = vi.spyOn(ledger, "checkpointPosition");
+    if (step === "looks again with the lock") looks.mockImplementationOnce(look);
+    if (step === "issues one") vi.spyOn(ledger, "writeBaselineCheckpoint").mockImplementationOnce((...args) => (left = MORE, busy(write(...args))));
+    else looks.mockImplementationOnce(() => (left = MORE, busy(look())));
+    const quietly = vi.spyOn(cards, "quietly");
+    await issuer.check();
+    expect([failures, quietly.mock.calls.length, left]).toEqual([["WitnessBusyError"], 1, 0]);
+    expect(events).toMatchObject([{ checkpoint: "issued" }]);
+    expect(ofCheckpoints(fake, "COMMIT")).toBe(1);
   });
-  const write = ledger.writeBaselineCheckpoint.bind(ledger);
-  const failures: unknown[] = [];
-  vi.spyOn(ledger, "writeBaselineCheckpoint").mockImplementationOnce(async (...args) => {
-    left = 9; // the first list and one after each of eight passes
-    return write(...args).catch((error: Error) => { failures.push(error.constructor.name); throw error; });
-  });
-  const quietly = vi.spyOn(cards, "quietly");
-  await issuer.check();
-  expect([failures, quietly.mock.calls.length, left]).toEqual([["WitnessBusyError"], 1, 0]);
-  expect(events).toMatchObject([{ checkpoint: "issued" }]);
-  expect(ofCheckpoints(fake, "COMMIT")).toBe(1);
-});
 
 it("leaves it to one of two processes", async () => {
   const { fake, start } = await due();

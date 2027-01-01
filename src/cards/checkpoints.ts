@@ -58,7 +58,7 @@ export class CheckpointIssuer {
   }
 
   private async records(): Promise<number> {
-    const { witnessedSeq, coveredSeq } = await this.ledger.checkpointPosition();
+    const { witnessedSeq, coveredSeq } = await this.patiently(() => this.ledger.checkpointPosition());
     return witnessedSeq - Math.max(coveredSeq, this.covered);
   }
 
@@ -77,16 +77,19 @@ export class CheckpointIssuer {
     }
   }
 
-  /**
-   * The ledger refuses while any card is halfway recorded, which is most of the time when many are made, and B cannot be read while
-   * records keep coming. The first try has usually read the whole log, so the next ones are quick, and new cards of this process wait
-   * for them. Nothing else is tried again here. What a
-   * failed call leaves behind is aborted or completed by the next one, under a name of its own.
-   */
-  private async write(stillLocked: () => void) {
+  private write(stillLocked: () => void) {
     const opId = `checkpoint-${randomUUID()}`;
-    // An epoch of 0 never raises the ledger's. It uses its own.
-    const attempt = () => this.ledger.writeBaselineCheckpoint(0, opId, stillLocked);
+    // An epoch of 0 never raises the ledger's. It uses its own. What a failed call leaves behind is aborted or completed by the next
+    // one, under a name of its own.
+    return this.patiently(() => this.ledger.writeBaselineCheckpoint(0, opId, stillLocked));
+  }
+
+  /**
+   * The ledger refuses a checkpoint while any card is halfway recorded, which is most of the time when many are made, and B cannot be read
+   * while records keep coming. The first try has usually read the whole log, so the next ones are quick, and new cards of this process
+   * wait for them. Nothing else is tried again here.
+   */
+  private async patiently<T>(attempt: () => Promise<T>): Promise<T> {
     const halfway = (error: unknown) => {
       if (!(error instanceof UnwitnessedPrefixError || error instanceof WitnessBusyError)) throw error;
     };
