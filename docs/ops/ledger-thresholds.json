@@ -1,0 +1,15 @@
+{
+  "minimum": {
+    "cards": 40,
+    "records": 84
+  },
+  "maximum": {
+    "card_p50_ms": 5000,
+    "card_max_ms": 10000,
+    "withdrawal_ms": 10000,
+    "deletion_ms": 10000,
+    "start_ms": 30000,
+    "checkpoint_ms": 60000,
+    "start_after_checkpoint_ms": 10000
+  }
+}

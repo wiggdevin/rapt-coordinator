@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { B2WitnessStore, R2ObjectStore } from "../../../src/storage/index.js";
 import { readStorageConfig, requiredStorageVariables } from "../../../src/config/index.js";
 import { canonicalJson, PreconditionFailedError, sha256Hex } from "../../../src/ledger/wal.js";
-import { requireStaging } from "../staging-guard.js";
+import { cleanup, requireStaging } from "../staging-guard.js";
 import { S3Client } from "../../../src/storage/s3.js";
 
 const reason = process.env.RAPT_LIVE_STAGING !== "1"
@@ -21,16 +21,6 @@ function stagingRun() {
   };
   const { r2, b2 } = readStorageConfig(env);
   return { r2, b2, logA: new R2ObjectStore(r2.withLimits(2)), witnessB: new B2WitnessStore(b2.withLimits(2)) };
-}
-
-async function cleanup(client: S3Client, versions: boolean) {
-  const items = await client.list("", versions);
-  const results = await Promise.allSettled(items.map(({ key, versionId }) => {
-    if (versions && !versionId) throw new Error("Missing cleanup version");
-    return client.request("DELETE", key, { query: versionId ? { versionId } : {} });
-  }));
-  const remaining = await client.list("", versions);
-  if (remaining.length || results.some((r) => r.status === "rejected")) throw new Error("Staging cleanup failed");
 }
 
 describe.skipIf(!!reason)("opt-in staging storage", () => {

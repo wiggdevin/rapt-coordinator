@@ -5,6 +5,7 @@ import { providerEvidence } from "./provider-evidence.mjs";
 import manifest from "./drill-manifest.json" with { type: "json" };
 import skips from "./allowed-skips.json" with { type: "json" };
 import limits from "./load-thresholds.json" with { type: "json" };
+import ledgerLimits from "./ledger-thresholds.json" with { type: "json" };
 
 const { RUNNER_TEMP: temp, SUITE } = process.env;
 const folders = { live: "tests/storage/live/", chaos: "tests/chaos/", load: "tests/load/" };
@@ -146,18 +147,18 @@ function checkReport(suite, report, counts) {
   }
 }
 
-function checkLoad() {
-  const metrics = json(join(temp, "load-metrics.json"));
+function checkMetrics(name, limits, counted) {
+  const metrics = json(join(temp, name + ".json"));
   const keys = { ...limits.minimum, ...limits.maximum };
   if (Object.keys(metrics).length !== Object.keys(keys).length) throw new Error();
   for (const [key, bound] of Object.entries(keys)) {
     const value = metrics[key];
-    if (!Number.isFinite(value) || value < 0 || (key === "customers" && !Number.isSafeInteger(value))) {
+    if (!Number.isFinite(value) || value < 0 || (counted.includes(key) && !Number.isSafeInteger(value))) {
       throw new Error();
     }
-    if (Object.hasOwn(limits.minimum, key) ? value < bound : value > bound) fail("Load budget missed: " + key);
+    if (Object.hasOwn(limits.minimum, key) ? value < bound : value > bound) fail((name === "load-metrics" ? "Load" : "Ledger") + " budget missed: " + key);
   }
-  retain("load-metrics", metrics);
+  retain(name, metrics);
 }
 
 for (const suite of selected) {
@@ -173,9 +174,16 @@ for (const suite of selected) {
   }
   if (suite === "load") {
     try {
-      checkLoad();
+      checkMetrics("load-metrics", limits, ["customers"]);
     } catch {
       fail("Missing or invalid load metrics");
+    }
+  }
+  if (suite === "live") {
+    try {
+      checkMetrics("ledger-metrics", ledgerLimits, ["cards", "records"]);
+    } catch {
+      fail("Missing or invalid ledger metrics");
     }
   }
 }

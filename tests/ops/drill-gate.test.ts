@@ -11,10 +11,14 @@ const reporter = resolve("docs/ops/known-failures.mjs");
 const manifest: Record<string, { expected_passed: number }> = JSON.parse(readFileSync("docs/ops/drill-manifest.json", "utf8"));
 const drills = Object.keys(manifest).filter(file => file.startsWith("tests/chaos/"));
 const sha = "a".repeat(40);
+const ledger = JSON.parse(readFileSync("docs/ops/ledger-thresholds.json", "utf8"));
+const ledgerMetrics = (changed: object = {}) =>
+  writeFileSync(join(cwd, "ledger-metrics.json"), JSON.stringify({ ...ledger.minimum, ...ledger.maximum, ...changed }));
 let cwd: string;
 beforeEach(() => {
   cwd = mkdtempSync(resolve("node_modules/.gate-"));
   for (const folder of ["tests/chaos", "tests/load", "tests/storage/live", "evidence"]) mkdirSync(join(cwd, folder), { recursive: true });
+  ledgerMetrics();
 });
 afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
@@ -459,6 +463,25 @@ it.each(["allow-listed burst", "over budget", "test step failed", "missing metri
     if (scenario === "no assertions") expect(output).toContain("load-1k.test.ts test #1 failed");
   }, 15000,
 );
+
+it.each<[string, object | null, string]>([
+  ["at the limits", {}, ""],
+  ["missing", null, "Missing or invalid ledger metrics"],
+  ["a slow card", { card_max_ms: 10_001 }, "Ledger budget missed: card_max_ms"],
+  ["too few cards", { cards: 39 }, "Ledger budget missed: cards"],
+  ["half a record", { records: 84.5 }, "Missing or invalid ledger metrics"],
+  ["a negative time", { start_ms: -1 }, "Missing or invalid ledger metrics"],
+  ["a text", { start_ms: "private message" }, "Missing or invalid ledger metrics"],
+  ["an extra number", { extra: 0 }, "Missing or invalid ledger metrics"],
+])("requires the ledger's numbers from live storage — %s", async (_, changed, diagnostic) => {
+  writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
+  if (changed) ledgerMetrics(changed);
+  else rmSync(join(cwd, "ledger-metrics.json"));
+  expect(await report("live")).toBe(0);
+  expect(check("live", !diagnostic).stderr).toContain(diagnostic);
+  const kept = readdirSync(join(cwd, "results")).includes("ledger-metrics.json");
+  expect(kept).toBe(!diagnostic.startsWith("Missing"));
+}, 30000);
 
 it.each(["only expected failures", "empty expected failure", "extra expected failure"])(
   "never credits known defects — %s", async scenario => {
