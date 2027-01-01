@@ -3,6 +3,7 @@ import { isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createStoresFromEnv, type StorageEnvironment } from "../config/index.js";
 import { RecoveryFailClosedError, TwoPhaseLedger } from "../ledger/wal.js";
+import { CheckpointIssuer } from "./checkpoints.js";
 import { CardLedger } from "./ledger.js";
 
 type Environment = StorageEnvironment & { RAPT_PRIVATE_DIR?: string };
@@ -11,14 +12,17 @@ type RunWorker = (connections: { ledger: CardLedger }) => Promise<void>;
 const logLine = (line: object) => console.log(JSON.stringify({ at: new Date().toISOString(), ...line }));
 
 /** Reads the settings only. The first grant reads the ledger, so an outage of its storage stops cards and nothing else. */
-export function cardLedgerFromEnv(env: Environment = process.env): CardLedger {
+export function cardLedgerFromEnv(env: Environment = process.env): { ledger: CardLedger; checkpoints: CheckpointIssuer } {
   const { logA, witnessB, cipher, checkpoints } = createStoresFromEnv(env);
   // Without it no grant could ever be decided.
   if (!checkpoints.privateKey) throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_PRIVATE_KEY_PEM");
   const ledger = new TwoPhaseLedger(logA, witnessB, {
     cipher, checkpoints, onCacheEvent: ({ kind, sequence, size }) => logLine({ ledger: kind, sequence, size }),
   });
-  return new CardLedger(ledger, (opId, failure) => logLine({ ledger: "grant_failed", opId, failure }));
+  return {
+    ledger: new CardLedger(ledger, (opId, failure) => logLine({ ledger: "grant_failed", opId, failure })),
+    checkpoints: new CheckpointIssuer(ledger, logA, logLine),
+  };
 }
 
 /** rapt-private's built worker. It is no dependency: the two are deployed side by side, and a setting says where. */
@@ -31,8 +35,10 @@ export async function loadWorker(dir = process.env.RAPT_PRIVATE_DIR): Promise<Ru
 
 export async function main(): Promise<void> {
   try {
-    const ledger = cardLedgerFromEnv();
+    const { ledger, checkpoints } = cardLedgerFromEnv();
     await (await loadWorker())({ ledger });
+    // The private worker reports its own failure to start, and sets this.
+    if (!process.exitCode) checkpoints.start();
   } catch (error) {
     console.error(`The worker could not start${error instanceof RecoveryFailClosedError ? `: ${error.message}` : ""}`);
     process.exitCode = 1;

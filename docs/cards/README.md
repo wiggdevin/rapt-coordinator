@@ -23,8 +23,26 @@ has its own address to listen on.
 A wrong setting stops the start, and the message names it. Storage is not read before the first grant, so an outage of R2 or B2 holds up
 new cards, and no refund or withdrawal.
 
-**Not for production yet.** Nothing issues checkpoints by itself. Each card adds two entries to the log, and the
-[storage design](../storage/WITNESS-B-DESIGN.md) asks for a checkpoint every 500 entries from one issuer.
+**Not for production yet.** Neither the time per card nor a checkpoint has been measured on real storage.
+
+## Checkpoints
+
+Each card adds two records to the log, and a new process reads everything since the last checkpoint. So this worker also issues them
+(`src/cards/checkpoints.ts`), one every 500 records, as the [storage design](../storage/WITNESS-B-DESIGN.md) asks.
+
+- **When.** It looks every five minutes, for the first time five minutes after the start. That costs a few reads. After a failure it
+  waits twice as long, up to an hour.
+- **Cost.** Issuing one is a full audit. In a new process that reads the whole log, about two requests for each record. Cards go on
+  meanwhile. A card that is being recorded at the wrong moment makes it fail with `RecoveryFailClosedError`, and the next check tries again.
+- **One issuer.** `locks/checkpoint-issuer.json` keeps a second worker from doing the same work. It ends by itself after 30 minutes. It
+  protects nothing else: without it, two issuers would abort each other's undecided checkpoints, and the ledger would stay sound.
+- **Stopped anywhere.** The next process aborts an undecided checkpoint and completes a decided one.
+- **A fenced ledger.** It issues nothing while `audit/fence.json` is there. That matters, because the audit would take the fence down.
+  It goes on by itself once the fence is gone.
+- **Pausing.** Stop this worker, and run rapt-private's own (`npm run start:worker`) instead. Refunds, mail and everything else
+  continue, and new cards wait.
+- **Log.** `{"checkpoint":"issued","sequence":…,"ms":…}` or `{"checkpoint":"failed","failure":…,"records":…}`. `records` counts those since
+  the last checkpoint. Alert if it goes over 2,000.
 
 ## One grant
 

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { CheckpointIssuer } from "../../src/cards/checkpoints.js";
 import { CardLedger } from "../../src/cards/ledger.js";
 import { cardLedgerFromEnv, loadWorker, main } from "../../src/cards/worker.js";
 import { testEnv } from "../storage/fakes.js";
@@ -29,16 +30,29 @@ afterEach(() => {
   vi.unstubAllGlobals();
   process.exitCode = undefined;
 });
+/** A second private service, because Node loads a module only once. */
+function failing(): string {
+  const other = join(dir, "other");
+  mkdirSync(join(other, "dist/worker"), { recursive: true });
+  writeFileSync(join(other, "dist/worker/index.js"), "export async function runWorker() { process.exitCode = 1; }");
+  return other;
+}
 const deploy = (code: string) => writeFileSync(join(dir, "dist/worker/index.js"), code);
 
 it("starts the private service's worker with the ledger", async () => {
   for (const [name, value] of Object.entries({ ...env, RAPT_PRIVATE_DIR: dir })) vi.stubEnv(name, value);
+  const issuer = vi.spyOn(CheckpointIssuer.prototype, "start").mockImplementation(() => {});
   deploy("export async function runWorker(connections) { globalThis.connections = connections; }");
   vi.stubGlobal("connections", undefined);
   await main();
   expect(printed).toEqual([]);
   expect((globalThis as { connections?: unknown }).connections).toEqual({ ledger: expect.any(CardLedger) });
   expect(process.exitCode).toBeUndefined();
+  expect(issuer).toHaveBeenCalledTimes(1);
+
+  vi.stubEnv("RAPT_PRIVATE_DIR", failing());
+  await main();
+  expect(issuer).toHaveBeenCalledTimes(1); // the private worker did not start, and said so by the exit code
 });
 
 it("says what is missing and quotes nothing", async () => {
@@ -81,14 +95,14 @@ it("starts nothing when it is imported, even if the script that Node was given i
 });
 
 it("logs the ledger's events with their size", () => {
-  const ledger = cardLedgerFromEnv(env) as unknown as { ledger: { options: { onCacheEvent(event: object): void } } };
+  const ledger = cardLedgerFromEnv(env).ledger as unknown as { ledger: { options: { onCacheEvent(event: object): void } } };
   ledger.ledger.options.onCacheEvent({ kind: "checkpoint-segments", sequence: 7, size: 32 });
   expect(printed.map((line) => JSON.parse(line))).toEqual([{ at: expect.any(String), ledger: "checkpoint-segments", sequence: 7, size: 32 }]);
 });
 
 it("logs a failed grant by its id and the kind of error", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 })));
-  const ledger = cardLedgerFromEnv(env);
+  const { ledger } = cardLedgerFromEnv(env);
   const grant = {
     opId: "card-batch-b", opType: "BATCH_MINTED" as const, payload: { batch_id: "b", edition_id: "e", key_id: "0a1b2c3d", size: 1 },
   };

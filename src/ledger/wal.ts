@@ -657,6 +657,21 @@ export class TwoPhaseLedger {
     };
   }
 
+  /**
+   * How far the ledger is witnessed, and the last checkpoint that its locator names (0 for none). Refuses while the ledger is fenced.
+   * The locator proves nothing, so this is good for deciding when to issue the next one and for nothing else.
+   */
+  async checkpointPosition(): Promise<{ witnessedSeq: number; checkpointSeq: number }> {
+    const prefix = await this.preflight("");
+    this.advanceVerified(prefix);
+    const witnessedSeq = height(prefix.history);
+    const named = await this.checkpoints?.latest().catch((error: unknown) => {
+      if (error instanceof LedgerIntegrityError) return undefined;
+      throw error;
+    });
+    return { witnessedSeq, checkpointSeq: named && named.commit <= witnessedSeq ? named.commit : 0 };
+  }
+
   private async payload(prop: LogAEntry, objects?: Map<string, StoredObject>): Promise<Record<string, unknown>> {
     if (!prop.payload_blob_key || !prop.payload_sha256 || !prop.op_type) {
       throw new LedgerIntegrityError("Missing payload metadata");
