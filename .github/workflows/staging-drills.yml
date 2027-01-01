@@ -137,7 +137,7 @@ jobs:
         if: "!cancelled() && steps.guard.outcome == 'success' && (inputs.suite == 'live' || inputs.suite == 'all')"
         env: *storage
         run: |
-          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/live-failures.json"
+          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/live-failures.json" RAPT_LEDGER_METRICS_FILE="$RUNNER_TEMP/ledger-metrics.json"
           source docs/ops/live-settings.sh load
           npm run test:live -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/live.json" >/dev/null 2>&1
 

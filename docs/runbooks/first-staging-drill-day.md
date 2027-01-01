@@ -62,14 +62,15 @@ A green gate is an `all` run on `main` with every line true:
 - [ ] Each of `live`, `chaos` and `load` has `step: "success"`, `failed: 0` and
   `unhandled_errors: 0`. `skipped` is 2 for `load` (the burst tests) and 0 for
   the others.
-- [ ] `passed` is 2 for `live`. For `chaos` and `load` it is the sum of
+- [ ] `passed` is 3 for `live`. For `chaos` and `load` it is the sum of
   `expected_passed` in [drill-manifest.json](../ops/drill-manifest.json):
   343 and 11 respectively.
 - [ ] All ten chaos files (`drill-NN-<name>.json`, not `-provider.json`) have
   `unresolved_guarantees: 0`, and `provider_proofs` has ten `accepted` and no
   `issues`.
 - [ ] `load-metrics.json` is within
-  [load-thresholds.json](../ops/load-thresholds.json).
+  [load-thresholds.json](../ops/load-thresholds.json), and `ledger-metrics.json` within
+  [ledger-thresholds.json](../ops/ledger-thresholds.json).
 
 `launch_load_target_proven` stays `false`, because the load is simulated. A green
 single suite shows `deployment_gate: false`: it helps diagnosis and is not the

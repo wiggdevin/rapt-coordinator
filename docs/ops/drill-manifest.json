@@ -1,4 +1,10 @@
 {
+  "tests/storage/live/cards.test.ts": {
+    "expected_passed": 1
+  },
+  "tests/storage/live/staging.test.ts": {
+    "expected_passed": 2
+  },
   "tests/chaos/drill-01-vercel-settlement.test.ts": {
     "expected_passed": 85
   },

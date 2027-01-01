@@ -10,15 +10,16 @@ const required = new Set(readdirSync("tests/queue", { recursive: true })
   .filter(file => /\.(test|spec)\.[cm]?[jt]sx?$/.test(file))
   .map(file => "tests/queue/" + file));
 if (!required.size) throw new Error("No queue tests found");
-// The manifest can precede the harness. Require every registered file present in this release.
-for (const file of Object.keys(manifest)) if (existsSync(file)) required.add(file);
+// The manifest can precede the harness. Require every registered file present in this release. Live storage runs only in the staging drills.
+const live = file => file.startsWith("tests/storage/live/");
+for (const file of Object.keys(manifest)) if (existsSync(file) && !live(file)) required.add(file);
 
 const seen = new Set();
 for (const { name, status, assertionResults } of report.testResults) {
   const file = relative(process.cwd(), name);
   if (seen.has(file)) throw new Error("Duplicate test results for " + file);
   seen.add(file);
-  if (file.startsWith("tests/storage/live/")) continue;
+  if (live(file)) continue;
   // A skip applies once, to its exact test in its registered harness file.
   const allowed = new Set(Object.hasOwn(manifest, file) ? skips[file] : []);
   if (status !== "passed" || !Array.isArray(assertionResults) || !assertionResults.some(test => test.status === "passed") ||

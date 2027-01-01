@@ -82,7 +82,7 @@ the required behavior. These two suites still use simulated providers.
 ## Harness contract
 
 The Lead updates [drill-manifest.json](drill-manifest.json) in the same change
-as the harness. Each of the ten chaos files and both load files must appear
+as the harness. Each of the ten chaos files, both load files and both live storage files must appear
 once and match its `expected_passed` count exactly. Extra or missing passes
 fail the gate, as do extra, renamed or duplicate files. The current
 load counts are five in `load-1k.test.ts` and six in `findings.test.ts`.
@@ -123,6 +123,11 @@ to `RAPT_LOAD_METRICS_FILE` per [load-thresholds.json](load-thresholds.json).
 | `synthetic_orders_per_hour` | At least 42, extrapolated from the in-memory runtime |
 | `grant_p95_ms`, `restriction_p95_ms`, `print_submit_p95_ms`, `entitlement_check_p95_ms` | At most 5,000 ms each in memory |
 | `invariant_violations`, `duplicate_vendor_orders`, `lost_acknowledged_writes`, `withdrawal_resurrections` | Exactly zero each |
+
+The `live` suite also runs the card worker's ledger on R2 and B2: a batch, 40 cards one after the other, a withdrawal, a deletion, a fresh
+start, a checkpoint and a start after it ([scenario](../../tests/cards/costs.ts)). It writes ten whole numbers to `RAPT_LEDGER_METRICS_FILE`,
+and the gate fails without them or outside [ledger-thresholds.json](ledger-thresholds.json). Ten seconds is how long rapt-private's
+worker waits for a grant. The run has one worker and a short log, so it says nothing about two workers or a log of thousands of records.
 
 ## Provider proof
 
@@ -309,7 +314,7 @@ job is green and `summary.json` has `deployment_gate: true`, the expected
 `commit_sha`, `ref: "refs/heads/main"`,
 `suite_requested: "all"`, `success: true` and `known_failures.count` of zero.
 Check each suite's `mode`, step outcome and counts. Chaos and load remain simulated.
-Review the ten provider proofs, the ten chaos files and `load-metrics.json` alongside `scope`
+Review the ten provider proofs, the ten chaos files, `ledger-metrics.json` and `load-metrics.json` alongside `scope`
 and `launch_load_target_proven: false`. Save the run URL, commit and attempt.
 
 On failure, logs identify the file and one-based test index. The summary lists

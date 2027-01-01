@@ -59,7 +59,7 @@ function checkConfiguration(files = names, config = pkg, yaml = workflow) {
   });
   expect(yaml).not.toMatch(/node_options|npm_config_|BASH_ENV/i);
   // Deliberate workflow edits update this pin in the same PR for review together.
-  expect(createHash("sha256").update(yaml).digest("hex")).toBe("50b66bc6d1fc0020bae1817870e48d57fc807b1cce8ab584edc87e67c4b9b37b");
+  expect(createHash("sha256").update(yaml).digest("hex")).toBe("6d0c125ef3149063fdc9eb3e4649afb64b200def0126eb7e0217d829994b4655");
 }
 
 it("allows only the reviewed drill configuration", () => checkConfiguration());
@@ -169,6 +169,13 @@ it("masks and reuses disposable settings for preflight, live storage and screeni
       expect(run("scan", scanSettings, false)).toBe(key);
     }
   }
+});
+
+it("lets only the known numbers files through the scan", () => {
+  for (const name of ["load-metrics", "ledger-metrics"]) writeFileSync(join(cwd, "results", name + ".json"), '{"cards":40}');
+  run("scan", live, true);
+  writeFileSync(join(cwd, "results/other-metrics.json"), "{}");
+  run("scan", live, false);
 });
 
 it("requires a staging suffix with at least six hex digits for both buckets", () => {
@@ -289,7 +296,7 @@ it.each(["live", "chaos", "load"])("pins the package script and exact staging co
   const step = workflow.split("\n      - ").find(block => block.includes("id: " + suite))!;
   const settings = suite === "live" ? "          source docs/ops/live-settings.sh load\n" : "";
   expect(step.trimEnd().split("\n        run: |\n").slice(1)).toEqual([
-    `          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/${suite}-failures.json"
+    `          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/${suite}-failures.json"${suite === "live" ? ' RAPT_LEDGER_METRICS_FILE="$RUNNER_TEMP/ledger-metrics.json"' : ""}
 ${settings}          npm run test:${suite} -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/${suite}.json" >/dev/null 2>&1`,
   ]);
 });

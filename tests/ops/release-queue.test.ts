@@ -65,6 +65,9 @@ it.each(["passed", "empty", "pending", "todo", "failed", "file failure", "report
       name: path(file), status: "passed", assertionResults: [{ status, fullName }],
     });
     const testResults = files.filter(file => scenario !== "missing " + file).map(file => resultFor(file));
+    // In the checkout and in the manifest, and sits out here.
+    mkdirSync(join(cwd, "tests/storage/live"), { recursive: true });
+    writeFileSync(path("storage/live/staging"), "");
     testResults.push(resultFor("storage/live/staging", "pending"));
     const first = testResults[0]!;
     if (scenario === "empty") first.assertionResults = [];

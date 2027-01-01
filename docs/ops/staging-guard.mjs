@@ -110,7 +110,7 @@ function scan(mode = "results") {
   if (mode === "results" && !files.includes("summary.json")) process.exit(1);
   for (const file of files) {
     const path = join(dir, file);
-    if (!/^(summary|load-metrics|drill-\d\d-[\w-]+)\.json$/.test(file) || !lstatSync(path).isFile()) process.exit(1);
+    if (!/^(summary|load-metrics|ledger-metrics|drill-\d\d-[\w-]+)\.json$/.test(file) || !lstatSync(path).isFile()) process.exit(1);
     const body = readFileSync(path, "utf8");
     check(file);
     checkJson(body);
