@@ -83,21 +83,22 @@ const isCancelled = (order: { status?: unknown; shipments?: z.infer<typeof shipm
   !!order.shipments?.every(item => item.status === "Processing" || item.status === "Cancelled");
 
 /** `envelope` are the problems that came beside the order. */
-function readProgress({ order, envelope }: { order: unknown; envelope: z.infer<typeof issues> }): PrinterProgress {
+function readProgress({ order, envelope }: { order: z.infer<typeof identity>; envelope: z.infer<typeof issues> }): PrinterProgress {
   const read = parse(progress, order);
-  if (isCancelled(read)) return { stage: "cancelled", attention: null, parcels: [] };
+  // The order as it came: in `read`, details that make no sense have been replaced.
+  if (isCancelled(order)) return { stage: "cancelled", attention: null, parcels: [] };
   const { status } = read;
   const details = Object.entries(status.details ?? {});
   const stopped = (read.shipments ?? []).filter(item => item.cancelled || item.status === "Cancelled");
   const live = (read.shipments ?? []).filter(item => !stopped.includes(item));
   const parcels = new Map<string, PrinterProgress["parcels"][number]>();
   for (const { id, status: at, carrier, tracking } of live) {
-    const known = at === "Shipped" && text(id);
-    if (known && PARCEL_ID.test(known) && !parcels.has(known))
+    const known = at === "Shipped" && id && PARCEL_ID.test(id) && text(id);
+    if (known && !parcels.has(known))
       parcels.set(known, { id: known, carrier: text(carrier?.name), trackingNumber: text(tracking?.number), trackingUrl: text(tracking?.url) });
   }
   const complete = status.stage === "Complete";
-  const unsure = details.some(([, value]) => !STEPS.includes(String(value))) || stopped.some(item => item.status === "Shipped");
+  const unsure = details.some(([, value]) => typeof value !== "string" || !STEPS.includes(value)) || stopped.some(item => item.status === "Shipped");
   const failedStep = details.some(([, value]) => value === "Error");
   // Nobody asks again after this. So the printer has to say that everything left, and nothing in the same answer may say otherwise.
   const shipped = complete && parcels.size > 0 && parcels.size === live.length && !failedStep && !unsure &&
