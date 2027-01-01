@@ -136,7 +136,7 @@ Longer intervals increase suffix reads. An initial cold withdrawal took 24 reque
 | Delayed older baseline, failed checkpoint or suffix verification | Full verification, with cost depending on where recovery failed. Restrictions can use a direct chain read. A segment outage stops non-restricting operations immediately. |
 | Cold restriction with B down or fence raised | 10,029 or 10,021 to verify all of Log A and record unwitnessed. A silent range read exhausted the shared second and forced a full Log A read in 2,512 calls at 2,500 entries and 10,020 at 10,000 entries. |
 | Witness PUT out of retries or missing a version ID | 10,034 or 10,033 for full witness history to resolve an ambiguous write or reject a missing receipt. |
-| `witnessEntry()` | Warm, it reads from the last verified entry on: 4 to 11 requests, measured at 300 and 1,200 entries. Both histories are read on a cold start without a checkpoint, and for an older entry that the signed index does not name. |
+| `witnessEntry()` | Warm, it reads from the last verified entry on: 4 to 11 requests, measured at 300 and 1,200 entries. Both histories are read by a ledger without checkpoint keys, on a cold start without a checkpoint, and for an older entry that the signed index does not name. |
 | Historical retry using a legacy witness without `getRecord` | Both histories. The recovered retry fixture measured 20,035 / 20,037 / 20,038 / 20,038 for RESTRICT / PROPOSE / COMMIT / ABORT. |
 | Before the first usable checkpoint | A warm reconstruction inventories all pages, 28 requests with cached bodies. |
 

@@ -7,14 +7,14 @@ import { TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { FakeS3, runtime, testEnv } from "../storage/fakes.js";
 
 /** One Log A and one Witness B, and any number of workers that come and go. */
-function setup() {
+function setup(signed = true) {
   const fake = new FakeS3();
   fake.pageSize = 1000;
   const env = testEnv();
   const checkpoints = { ledgerId: "cards", ...generateKeyPairSync("ed25519") };
   function start(onRequest: (request: Request, next: () => Promise<Response>) => Promise<Response> = (_, next) => next()) {
     const { logA, witnessB, cipher } = createStoresFromEnv(env, { ...runtime, fetch: (request) => onRequest(request, () => fake.fetch(request)) });
-    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints });
+    const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, ...(signed && { checkpoints }) });
     const failures: string[][] = [];
     const onFailure = (...failure: string[]) => void failures.push(failure);
     return { ledger, failures, remove: deleteOrderIn(ledger, onFailure), withdraw: withdrawCopyIn(ledger, onFailure) };
@@ -131,6 +131,18 @@ it("answers within rapt-private's 10 seconds from a slow Witness B with a long h
     expect([withdrawnCopies.size, withdrawnCopies.has("new")]).toEqual([9, true]);
   }
 }, 90_000);
+
+it.each([["keys but no checkpoint", true], ["no checkpoint keys", false]])("does not witness from memory what Log A has lost, with %s", async (_, signed) => {
+  const { fake, start } = setup(signed);
+  const { ledger, withdraw } = start();
+  for (const copy of ["one", "two", "three"]) await withdraw(copy, 1);
+  const { entry } = await ledger.recordRestriction({ epoch: 1, op_id: "withdraw-copy-one-1", op_type: "WITHDRAW_COPY", payload: { copy_id: "one" } });
+  expect(entry.seq).toBe(1);
+  await ledger.witnessEntry(entry);
+  const [first] = [...fake.r2.keys()].filter((key) => key.startsWith("log/seq-")).sort();
+  fake.r2.delete(first!);
+  await expect(ledger.witnessEntry(entry)).rejects.toThrow();
+});
 
 it("answers nothing if the ledger is found broken during the last write", async () => {
   const { fake, start } = setup();

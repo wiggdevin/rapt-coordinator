@@ -544,9 +544,10 @@ export class TwoPhaseLedger {
 
   async witnessEntry(entry: LogAEntry): Promise<WitnessHead> {
     await this.checkGrant();
-    // From the last verified boundary on, if there is one. An entry before it that the signed index does not name needs both histories.
-    let prefix = await this.preflight(entry.op_id);
-    if (prefix.boundary && !atSeq(prefix, entry.seq)) prefix = await this.reader.read();
+    // From the last verified boundary on, and an older entry through the signed index. Anything else could come from memory after the
+    // log lost it, so it needs both histories.
+    let prefix = this.checkpoints && await this.preflight(entry.op_id);
+    if (!prefix?.boundary || !atSeq(prefix, entry.seq)) prefix = await this.reader.read();
     const stored = atSeq(prefix, entry.seq);
     if (!stored || canonicalJson(stored) !== canonicalJson(entry)) throw new RecoveryFailClosedError("Witness target mismatch");
     if (stored.kind === "PROPOSE") await this.payload(stored);
