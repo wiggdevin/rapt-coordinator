@@ -1,4 +1,4 @@
-import { LedgerIntegrityError, RecoveryFailClosedError, StorageResponseError } from "../ledger/wal.js";
+import { LedgerIntegrityError, RecoveryFailClosedError, WitnessBusyError, StorageResponseError } from "../ledger/wal.js";
 import { mapReads } from "../ledger/parallel.js";
 import { VersionedWitnessStore, type WitnessVersion } from "../ledger/witness.js";
 import { S3Client, type S3Options, type StorageRuntime } from "./s3.js";
@@ -74,7 +74,7 @@ export class B2WitnessStore extends VersionedWitnessStore {
       if (before.some((id) => !present.has(id))) throw new LedgerIntegrityError("Witness B version disappeared");
       items = confirmed;
     }
-    throw new RecoveryFailClosedError("Witness B inventory unstable");
+    throw new WitnessBusyError("Witness B inventory unstable");
   }
 
   protected async append(seq: number, body: string) {

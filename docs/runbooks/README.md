@@ -131,7 +131,8 @@ resets them at the provider. Record that as not proven and escalate.
    this repository serves playback or receives requests. If the service cannot
    block or keep them, escalate at once.
 2. Freeze ledger writers while you investigate suspected damage. Only a stopped
-   process counts as frozen. Freezing writers must not stop you keeping incoming
+   process counts as frozen. The card worker is one of them, and the checkpoint
+   job is part of it ([pausing it](../cards/README.md#checkpoints)). Freezing writers must not stop you keeping incoming
    requests.
 3. After the block, read before you act. Record what you saw.
 4. Do not edit or delete objects under `log/`, `decisions/`, `payloads/`,

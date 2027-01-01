@@ -5,7 +5,7 @@ import { ConditionalRequestConflictError, ReconcileBusyError, RecoveryFailClosed
 
 const generationSchema = z.number().int().safe().positive();
 const marker = z.object({ state: z.literal("released"), generation: generationSchema, nonce: z.string().regex(/\S/) }).strict();
-const reconcileLock = z.union([marker, z.object({
+const expiringLock = z.union([marker, z.object({
   holder_id: z.string().regex(/\S/), expires_at: z.string().datetime(),
   generation: generationSchema, nonce: z.string().regex(/\S/).optional(),
 }).strict()]);
@@ -60,33 +60,41 @@ export async function releaseLease(store: ConditionalObjectStore, key: string, g
   }
 }
 
-export async function acquireReconcileLock(store: ConditionalObjectStore, now: () => Date) {
-  const key = "locks/wal-reconcile.json";
+export const acquireReconcileLock = (store: ConditionalObjectStore, now: () => Date) =>
+  acquireLock(store, now, { key: "locks/wal-reconcile.json", ms: 300_000, what: "Reconciliation", lock: "reconciliation" });
+
+/** It saves work and protects nothing: two issuers leave a valid ledger, but each aborts what the other has not committed. */
+export const acquireCheckpointLock = (store: ConditionalObjectStore, now: () => Date) =>
+  acquireLock(store, now, { key: "locks/checkpoint-issuer.json", ms: 1_800_000, what: "Checkpoint issuance", lock: "checkpoint" });
+
+async function acquireLock(
+  store: ConditionalObjectStore, now: () => Date, { key, ms, what, lock }: { key: string; ms: number; what: string; lock: string },
+) {
   const current = await store.get(key);
   const time = now().getTime();
   let generation = 1;
   if (current) {
-    const parsed = reconcileLock.safeParse(readLeaseBody(current.body));
+    const parsed = expiringLock.safeParse(readLeaseBody(current.body));
     if (!parsed.success || parsed.data.generation === Number.MAX_SAFE_INTEGER) {
-      throw new RecoveryFailClosedError("Malformed reconciliation lock");
+      throw new RecoveryFailClosedError(`Malformed ${lock} lock`);
     }
     const prior = parsed.data;
-    if ("expires_at" in prior && Date.parse(prior.expires_at) > time) throw new ReconcileBusyError("Reconciliation in progress");
+    if ("expires_at" in prior && Date.parse(prior.expires_at) > time) throw new ReconcileBusyError(`${what} in progress`);
     generation = prior.generation + 1;
   }
-  const expires = time + 300_000;
+  const expires = time + ms;
   const lease = { generation, holder_id: randomUUID(), expires_at: new Date(expires).toISOString() };
   try {
     const { etag } = await writeLease(store, key, lease, current?.etag);
     return {
       check() {
-        if (now().getTime() >= expires) throw new ReconcileBusyError("Reconciliation lease expired");
+        if (now().getTime() >= expires) throw new ReconcileBusyError(`${what} lease expired`);
       },
       release: () => releaseLease(store, key, generation, etag),
     };
   } catch (error) {
     if (error instanceof PreconditionFailedError || error instanceof ConditionalRequestConflictError) {
-      throw new ReconcileBusyError("Reconciliation in progress");
+      throw new ReconcileBusyError(`${what} in progress`);
     }
     throw error;
   }

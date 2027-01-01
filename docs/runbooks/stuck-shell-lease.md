@@ -249,6 +249,10 @@ protected operation, after the
 [checks before you reconcile](witness-fork-or-gap.md#before-you-reconcile). None
 exists yet: keep frozen and escalate.
 
+`locks/checkpoint-issuer.json` is a third lock, for 30 minutes at most. It keeps
+two card workers from issuing the same checkpoint and has no part in publishing.
+Leave it alone: it ends by itself.
+
 ## Never safe
 
 - Deleting or editing the shell lease or the reconcile lock by hand.

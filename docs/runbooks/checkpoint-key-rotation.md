@@ -14,7 +14,9 @@ The one exception is setting up this pair ([the ledger keys](README.md#the-ledge
 the Lead makes it, saves it in the owner's password vault first and only then in
 the GitHub environment.
 
-**No workflow issues or checks a checkpoint yet,** and none changes a pair. Keep
+**The checkpoint job is part of the card worker** (`dist/cards/worker.js`, see
+[checkpoints](../cards/README.md#checkpoints)). To stop it, stop that worker. No
+workflow issues or checks a checkpoint, and none changes a pair. Keep
 things as they are and escalate to the owner. Apart from the Lead making and
 saving the pair, the steps below are what a protected workflow must do. Do not
 write a script to do them.
@@ -151,7 +153,7 @@ do not keep trying and do not remove the settings: escalate.
 - Change the key pair or ledger ID after a signed checkpoint, COMMIT or ABORT
   exists.
 - Save a key in GitHub that is not already in the owner's vault.
-- Run two issuers.
+- Run a second kind of issuer beside the card worker.
 - Start a process without all the settings it needs on a signed ledger.
 - Delete `checkpoint-segments/`, pending markers or `audit/fence.json`.
 - Put the private key in a file, chat, ticket, pull request, command line or log.

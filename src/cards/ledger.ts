@@ -30,6 +30,7 @@ export class CardLedger {
   /** Grants that are final, by operation, with a digest of what was granted. They count for as long as the ledger is not fenced. */
   private readonly final = new Map<string, string>();
   private readonly running = new Map<string, Promise<void>>();
+  private pause = Promise.resolve();
 
   /** `onFailure` gets the grant's id and the class of the error, and nothing it said. */
   constructor(
@@ -60,6 +61,23 @@ export class CardLedger {
   }
 
   /**
+   * Runs `work` while no grant of this process is halfway recorded: those under way end first, and new ones wait. After `ms` they
+   * go on in any case.
+   */
+  async quietly<T>(work: () => Promise<T>, ms = 60_000): Promise<T> {
+    let resume!: () => void;
+    const pause = this.pause = new Promise<void>((resolve) => { resume = resolve; });
+    const timer = setTimeout(resume, ms);
+    try {
+      await Promise.race([Promise.allSettled(this.running.values()), pause]);
+      return await work();
+    } finally {
+      clearTimeout(timer);
+      resume();
+    }
+  }
+
+  /**
    * The worker stops waiting after ten seconds and comes back. The first call goes on until then, and the next one joins it.
    * It always ends, because the stores cut off every request and give each one a fixed number of tries.
    */
@@ -67,7 +85,7 @@ export class CardLedger {
     const key = `${grant.opId} ${digest}`;
     let work = this.running.get(key);
     if (!work) {
-      work = this.grant(grant).then(() => this.remember(grant.opId, digest), (error: unknown) => {
+      work = this.pause.then(() => this.grant(grant)).then(() => this.remember(grant.opId, digest), (error: unknown) => {
         this.report(grant.opId, error);
         throw error;
       }).finally(() => this.running.delete(key));

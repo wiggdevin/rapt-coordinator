@@ -4,6 +4,7 @@ import { LogAEntrySchema, type LogAEntry } from "../contract/jan-v1-contract.js"
 import { parseBaseline, type SerializedBaselineSnapshot } from "./baseline.js";
 import { LedgerIntegrityError, RecoveryFailClosedError } from "./errors.js";
 import { mapReads } from "./parallel.js";
+import { decode, entryKey } from "./protocol.js";
 import { canonicalJson, sha256Hex, PreconditionFailedError, type ConditionalObjectStore, type PayloadCipher, type ReconstructedLedgerState } from "./wal.js";
 
 /** The trust root and ledger identity are provisioned outside both stores. */
@@ -151,6 +152,22 @@ export class Checkpoints {
     try { return hint.parse(JSON.parse(obj.body)); } catch { return invalid(); }
   }
 
+  /** The records that a locator names, if they are a checkpoint and its commit. Whether the log holds them is for the caller to check. */
+  async named(body?: string): Promise<{ proposal: LogAEntry; commit: LogAEntry } | undefined> {
+    body ??= (await this.log.get(hintKey))?.body;
+    if (body === undefined) return;
+    let parsed: z.infer<typeof hint>;
+    try { parsed = hint.parse(JSON.parse(body)); } catch { return; }
+    const [proposal, commit] = await mapReads([parsed.proposal, parsed.commit], async seq => {
+      const obj = await this.log.get(entryKey(seq));
+      try { return obj ? decode(obj.body) : undefined; } catch { return; }
+    });
+    if (proposal?.kind !== "PROPOSE" || proposal.op_type !== "BASELINE_CHECKPOINT" || proposal.seq !== parsed.proposal ||
+        commit?.kind !== "COMMIT" || commit.seq !== parsed.commit || commit.entry_hash !== parsed.hash ||
+        commit.ref_seq !== proposal.seq || commit.op_id !== proposal.op_id) return;
+    return { proposal, commit };
+  }
+
   async publish(proposal: number, commit: LogAEntry) {
     const body = canonicalJson({ proposal, commit: commit.seq, hash: commit.entry_hash });
     const old = await this.log.get(hintKey);
@@ -158,7 +175,8 @@ export class Checkpoints {
     else {
       let previous;
       try { previous = hint.parse(JSON.parse(old.body)); } catch { /* replace a broken hint */ }
-      if (!previous || previous.commit < commit.seq) await this.log.putIfMatch(hintKey, body, old.etag);
+      // One as late or later stays, unless it names something that is no checkpoint. Nothing else would ever replace that.
+      if (!previous || previous.commit < commit.seq || !await this.named(old.body)) await this.log.putIfMatch(hintKey, body, old.etag);
     }
   }
 
