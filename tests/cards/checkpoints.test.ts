@@ -243,7 +243,7 @@ it("does not believe a locator whose commit is not the one that was verified", a
 it("does not count a checkpoint that Witness B has not seen", async () => {
   const { fake, start } = await due();
   await start().issuer.check();
-  fake.versions.pop();
+  fake.versions.shift(); // the newest
   expect(await start().ledger.checkpointPosition()).toEqual({ witnessedSeq: 501, coveredSeq: 0 });
 });
 
