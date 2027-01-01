@@ -48,7 +48,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: wiggdevin/rapt-private
-          ref: cd1bcc14cc54eb7090b37e6b8588adac129e1e90
+          ref: 20da1cfbcff2ccd99fb28cf2d47c09c74cca3ef9
           path: rapt-private
           persist-credentials: false
       - name: Build the deletion fence for chaos tests
