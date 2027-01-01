@@ -301,7 +301,8 @@ export class TwoPhaseLedger {
     }
   }
 
-  private async checkGrant() {
+  /** Throws while an integrity failure fences the ledger, or if this instance cannot read its payloads. */
+  async checkGrant() {
     await this.fence?.check();
     if (this.payloadFailure) throw this.payloadFailure;
   }
@@ -618,6 +619,26 @@ export class TwoPhaseLedger {
     return structuredClone([...related, ...entries].find((e) => e.kind === "PROPOSE" && e.op_id === opId) ?? null);
   }
 
+  /**
+   * The proposal of a grant, if it has one, whether its decision is in Log A, and the epoch at which the ledger stands now.
+   * A new ledger starts at 1. Log A can lose what Witness B has not seen, so the witnessed height and its epoch come along.
+   * All of it is from one reading.
+   */
+  async findGrant(opId: string): Promise<{
+    proposal: LogAEntry | null; decided: boolean; epoch: number; witnessedSeq: number; witnessedEpoch: number;
+  }> {
+    const prefix = await this.preflight(opId);
+    this.advanceVerified(prefix);
+    const { entries, boundary, related = [] } = prefix;
+    const proposal = [...related, ...entries].find(e => e.kind === "PROPOSE" && e.op_id === opId) ?? null;
+    const witnessedSeq = height(prefix.history);
+    const witnessed = atSeq(prefix, witnessedSeq) ?? boundary;
+    return {
+      proposal: structuredClone(proposal), decided: !!this.finished(prefix, opId), epoch: entries.at(-1)?.epoch ?? boundary?.epoch ?? 1,
+      witnessedSeq, witnessedEpoch: witnessed?.epoch ?? 0,
+    };
+  }
+
   private async payload(prop: LogAEntry, objects?: Map<string, StoredObject>): Promise<Record<string, unknown>> {
     if (!prop.payload_blob_key || !prop.payload_sha256 || !prop.op_type) {
       throw new LedgerIntegrityError("Missing payload metadata");
@@ -796,6 +817,19 @@ export class TwoPhaseLedger {
     epoch: number; op_id: string; op_type: GrantingOpType; payload: Record<string, unknown>;
   }, initial: Prefix) {
     const plaintext = canonicalJson(params.payload);
+    // A retry keeps the stored payload. Every encryption differs, so storing it again would leave an object that nothing refers to.
+    const stored = [...(initial.related ?? []), ...initial.entries].find(e => e.kind === "PROPOSE" && e.op_id === params.op_id);
+    const blob = stored ? { payload_sha256: stored.payload_sha256, payload_blob_key: stored.payload_blob_key }
+      : await this.storePayload(plaintext, params);
+    const { entry, prefix } = await this.appendLogA({
+      epoch: params.epoch, kind: "PROPOSE", op_id: params.op_id, op_type: params.op_type, ...blob,
+    }, initial, plaintext);
+    const witnessHead = await this.cover(entry, prefix);
+    this.advanceVerified(prefix, entry.seq);
+    return { entry: structuredClone(entry), witnessHead };
+  }
+
+  private async storePayload(plaintext: string, params: { epoch: number; op_id: string; op_type: GrantingOpType }) {
     const body = this.options.cipher.encrypt(plaintext, params);
     checkSize(body);
     const payload_sha256 = sha256Hex(body);
@@ -807,13 +841,7 @@ export class TwoPhaseLedger {
       if (!(error instanceof PreconditionFailedError || error instanceof StorageUnavailableError)) throw error;
       if ((await this.logA.get(payload_blob_key))?.body !== body) throw error;
     }
-    const { entry, prefix } = await this.appendLogA({
-      epoch: params.epoch, kind: "PROPOSE", op_id: params.op_id, op_type: params.op_type,
-      payload_sha256, payload_blob_key,
-    }, initial, plaintext);
-    const witnessHead = await this.cover(entry, prefix);
-    this.advanceVerified(prefix, entry.seq);
-    return { entry: structuredClone(entry), witnessHead };
+    return { payload_sha256, payload_blob_key };
   }
 
   async commitGrant(params: { epoch: number; op_id: string; ref_seq: number }) {
