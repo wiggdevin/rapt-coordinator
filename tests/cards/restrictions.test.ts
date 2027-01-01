@@ -1,6 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { expect, it } from "vitest";
-import { deleteOrderIn } from "../../src/cards/deletions.js";
+import { CardLedger } from "../../src/cards/ledger.js";
+import { deleteOrderIn, withdrawCopyIn } from "../../src/cards/restrictions.js";
 import { createStoresFromEnv } from "../../src/config/index.js";
 import { TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { FakeS3, runtime, testEnv } from "../storage/fakes.js";
@@ -15,7 +16,8 @@ function setup() {
     const { logA, witnessB, cipher } = createStoresFromEnv(env, { ...runtime, fetch: (request) => onRequest(request, () => fake.fetch(request)) });
     const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints });
     const failures: string[][] = [];
-    return { ledger, failures, remove: deleteOrderIn(ledger, (...failure) => failures.push(failure)) };
+    const onFailure = (...failure: string[]) => void failures.push(failure);
+    return { ledger, failures, remove: deleteOrderIn(ledger, onFailure), withdraw: withdrawCopyIn(ledger, onFailure) };
   }
   return { fake, start, state: () => start().ledger.reconstruct() };
 }
@@ -107,4 +109,46 @@ it("refuses what is no order, and never quotes it", async () => {
   }
   expect(new Set(failures.flat())).toEqual(new Set(["unreadable", "TypeError"]));
   expect(fake.requests).toEqual([]);
+});
+
+it("withdraws the very copy that the grant names, and only a later reinstatement undoes that", async () => {
+  const { fake, start, state } = setup();
+  const { ledger, withdraw } = start();
+  const card = (n: number) => ({
+    opId: `card-${n}`, opType: "CREDENTIAL_MAPPED" as const,
+    payload: { credential_hash: String(n).repeat(64), copy_id: `copy_${n}`, order_id: "order_1", edition_id: "edition", batch_id: "batch" },
+  });
+  const cards = new CardLedger(ledger);
+  for (const n of [1, 2]) await cards.record(card(n));
+  const first = await withdraw("copy_1", 1);
+  expect(await start().withdraw("copy_1", 1)).toEqual(first);
+  await withdraw("copy_3", 1); // before its grant, which comes too late then
+  await cards.record(card(3));
+  const off = async () => {
+    const { withdrawnCopies, credentialMappings } = await state();
+    return [...credentialMappings.values()].map(({ copy_id }) => String(copy_id)).filter((id) => withdrawnCopies.has(id)).sort();
+  };
+  expect(await off()).toEqual(["copy_1", "copy_3"]);
+
+  const { entry } = await ledger.proposeGrant({ epoch: 1, op_id: "back", op_type: "REINSTATE_COPY", payload: { copy_id: "copy_1" } });
+  await ledger.commitGrant({ epoch: 1, op_id: "back", ref_seq: entry.seq });
+  expect(await off()).toEqual(["copy_3"]);
+  const before = entries(fake);
+  expect(await withdraw("copy_1", 1)).toEqual(first); // the old one, so it changes nothing
+  expect([entries(fake), await off()]).toEqual([before, ["copy_3"]]);
+  await withdraw("copy_1", 2);
+  expect(await off()).toEqual(["copy_1", "copy_3"]);
+});
+
+it("does not call a card withdrawn before Witness B has it", async () => {
+  const { fake, start, state } = setup();
+  const { withdraw, failures } = start();
+  await withdraw("copy_0", 1);
+  fake.failWrites = true;
+  await expect(withdraw("copy_1", 1)).rejects.toThrow("not witnessed yet");
+  await expect(withdraw("a secret", 1)).rejects.toThrow("Not a withdrawal of a card");
+  fake.failWrites = false;
+  expect(failures).toEqual([["withdraw-copy-copy_1-1", "RecoveryFailClosedError"], ["unreadable", "TypeError"]]);
+  expect(await start().withdraw("copy_1", 1)).toMatchObject({ ledgerSeq: 2 });
+  expect([...(await state()).withdrawnCopies].sort()).toEqual(["copy_0", "copy_1"]);
 });

@@ -4,11 +4,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createStoresFromEnv, type StorageEnvironment } from "../config/index.js";
 import { RecoveryFailClosedError, TwoPhaseLedger } from "../ledger/wal.js";
 import { CheckpointIssuer } from "./checkpoints.js";
-import { deleteOrderIn, type AppendDeleteOrder } from "./deletions.js";
 import { CardLedger } from "./ledger.js";
+import { deleteOrderIn, withdrawCopyIn, type AppendDeleteOrder, type AppendWithdrawCopy } from "./restrictions.js";
 
 type Environment = StorageEnvironment & { RAPT_PRIVATE_DIR?: string };
-type Connections = { ledger: CardLedger; deletions: AppendDeleteOrder };
+type Connections = { ledger: CardLedger; deletions: AppendDeleteOrder; withdrawals: AppendWithdrawCopy };
 type RunWorker = (connections: Connections) => Promise<void>;
 
 const logLine = (line: object) => console.log(JSON.stringify({ at: new Date().toISOString(), ...line }));
@@ -23,7 +23,8 @@ export function cardLedgerFromEnv(env: Environment = process.env): Connections &
   });
   const cards = new CardLedger(ledger, (opId, failure) => logLine({ ledger: "grant_failed", opId, failure }));
   const deletions = deleteOrderIn(ledger, (opId, failure) => logLine({ ledger: "deletion_failed", opId, failure }));
-  return { ledger: cards, deletions, checkpoints: new CheckpointIssuer(ledger, logA, cards, logLine) };
+  const withdrawals = withdrawCopyIn(ledger, (opId, failure) => logLine({ ledger: "withdrawal_failed", opId, failure }));
+  return { ledger: cards, deletions, withdrawals, checkpoints: new CheckpointIssuer(ledger, logA, cards, logLine) };
 }
 
 /** rapt-private's built worker. It is no dependency: the two are deployed side by side, and a setting says where. */

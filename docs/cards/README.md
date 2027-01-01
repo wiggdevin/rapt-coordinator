@@ -11,8 +11,8 @@ RAPT_PRIVATE_DIR=/srv/rapt-private node dist/cards/worker.js
 ```
 
 `src/cards/worker.ts` makes the ledger and hands it to `runWorker` of rapt-private's built worker. That is the same worker with the same
-jobs as `npm run start:worker` over there, so run it **instead of** that one. Running both for a while does no harm, as long as each
-has its own address to listen on.
+jobs as `npm run start:worker` over there, so run it **instead of** that one. Running both for a while does no harm, as long as both are
+of the same version and each has its own address to listen on.
 
 | Setting | Meaning |
 |---|---|
@@ -22,7 +22,7 @@ has its own address to listen on.
 | Everything else | The settings of rapt-private's worker. `CARD_MASTER_KEY` is required |
 
 A wrong setting stops the start, and the message names it. Storage is not read before the first use, so an outage of R2 or B2 holds up
-new cards and media deletions, and no refund or withdrawal.
+new cards, media deletions and the record of a withdrawal. Refunds go on, and a card goes off in the database at once.
 
 **Not for production yet.** Neither the time per card nor a checkpoint has been measured on real storage.
 
@@ -82,10 +82,25 @@ Each step finds what an earlier attempt left behind. So a crash at any write, an
 ## A deleted order
 
 When the owner deletes the media of an order, rapt-private removes no file before the ledger has `DELETE_ORDER`. `deleteOrderIn`
-(`src/cards/deletions.ts`) records it, as the `AppendDeleteOrder` of rapt-private, under `delete-order-<order>-<generation>`.
+(`src/cards/restrictions.ts`) records it, as the `AppendDeleteOrder` of rapt-private, under `delete-order-<order>-<generation>`.
 
 - **Both logs.** `recordRestriction` also returns when only Log A has the entry. Here that is an error, and the private worker asks again
   a minute later. The same holds while the ledger is fenced.
 - **One entry.** A repeat finds the first one, also under a later epoch, and gives the same number and hash. So a crash after any write,
   and two workers at once, lead to one entry.
+- **Before the first start with this version.** Every server and worker of rapt-private, also one started with `npm run start:worker`,
+  must run the version that is pinned here or a later one. An older server gives out print links that no deletion knows about, and an
+  older worker gives the buyer's provisional receipt up.
 - **Log.** `{"ledger":"deletion_failed","opId":…,"failure":…}` with the class of the error. Until it succeeds, all files of the order stay.
+
+## A withdrawn card
+
+A refund or a dispute switches cards off in the database of rapt-private at once. The ledger has to know too, or a database that is
+rebuilt from it would bring them back. `withdrawCopyIn` records `WITHDRAW_COPY` under `withdraw-copy-<copy>-<round>`, with both logs and
+one entry as above.
+
+- **Round.** 1, until a card is switched back on. `REINSTATE_COPY` ends the withdrawals before it, so the next one needs round 2. A repeat
+  of round 1 finds its old entry and does nothing. Nothing records a reinstatement yet.
+- **Order.** A grant that comes after the withdrawal does not bring the card back.
+- **Not yet used.** The worker that is pinned here ignores this connection. rapt-private's next version asks for it.
+- **Log.** `{"ledger":"withdrawal_failed","opId":…,"failure":…}`. The card is off already, and the worker asks again.
