@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { readStorageConfig, requiredStorageVariables } from "../../../src/config/index.js";
-import { S3Client } from "../../../src/storage/s3.js";
 import { measureCards } from "../../cards/costs.js";
 import { cleanup, requireStaging } from "../staging-guard.js";
 
@@ -20,7 +19,7 @@ it.skipIf(!!disabled)("records cards, a withdrawal, a deletion and a checkpoint 
     // The gate checks the numbers, and fails without them.
     if (process.env.RAPT_LEDGER_METRICS_FILE) writeFileSync(process.env.RAPT_LEDGER_METRICS_FILE, JSON.stringify(costs), { flag: "wx" });
   } finally {
-    const cleaned = await Promise.allSettled([cleanup(new S3Client(r2), false), cleanup(new S3Client(b2), true)]);
+    const cleaned = await Promise.allSettled([cleanup(r2, false), cleanup(b2, true)]);
     if (cleaned.some(({ status }) => status === "rejected")) throw new Error("Staging cleanup failed");
   }
 }, 900_000);

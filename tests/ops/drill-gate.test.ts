@@ -559,10 +559,12 @@ it.each([
 it.each(["complete", "missing drill 08 proof", "simulated print", "other provider run", "missing receipt",
   "other chaos run", "wrong chaos status", "passed", "failed", "not_run",
   "other chaos attempt", "other chaos commit", "missing race", "missing chaos proof", "simulated only", "other ref", "refs/heads/x/main", "refs/heads/main2", "missing load staging flag",
-  "missing customer day", "obsolete metric", "expected failure in findings"])(
+  "missing customer day", "missing card test", "missing ledger numbers", "slow ledger", "obsolete metric", "expected failure in findings"])(
   "checks all three suites in one attempt — %s", async scenario => {
     for (const file of drills) drill(file);
-    live();
+    live(scenario === "missing card test" ? "cards" : undefined);
+    if (scenario === "slow ledger") ledgerMetrics({ batch_ms: 10_001 });
+    if (scenario === "missing ledger numbers") rmSync(join(cwd, "ledger-metrics.json"));
     if (scenario !== "missing customer day") writeFileSync(join(cwd, "tests/load/load-1k.test.ts"), header + pass.repeat(5));
     const finding = scenario === "expected failure in findings" ? 'it.fails("x", () => expect(1).toBe(2));' : pass;
     writeFileSync(join(cwd, "tests/load/findings.test.ts"), header + pass.repeat(5) + finding);
@@ -641,6 +643,16 @@ it("pins each load threshold including its direction", () => {
       invariant_violations: 0, duplicate_vendor_orders: 0, lost_acknowledged_writes: 0,
       withdrawal_resurrections: 0, grant_p95_ms: 5000, restriction_p95_ms: 5000,
       print_submit_p95_ms: 5000, entitlement_check_p95_ms: 5000,
+    },
+  });
+});
+
+it("pins each ledger threshold including its direction", () => {
+  expect(ledger).toEqual({
+    minimum: { cards: 40, records: 84 },
+    maximum: {
+      batch_ms: 10000, card_p50_ms: 5000, card_max_ms: 10000, withdrawal_ms: 10000, deletion_ms: 10000,
+      start_ms: 30000, checkpoint_ms: 60000, start_after_checkpoint_ms: 10000,
     },
   });
 });

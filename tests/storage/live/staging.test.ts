@@ -42,7 +42,7 @@ describe.skipIf(!!reason)("opt-in staging storage", () => {
       await logA.deleteIfMatch(key, current.etag);
       expect(await logA.get(key)).toBeNull();
     } finally {
-      await cleanup(new S3Client(r2), false);
+      await cleanup(r2, false);
     }
   }, 120_000);
 
@@ -64,7 +64,7 @@ describe.skipIf(!!reason)("opt-in staging storage", () => {
       await client.request("PUT", key, { body: canonicalJson(record) });
       await expect(witnessB.getHead()).rejects.toThrow(/fork/);
     } finally {
-      await cleanup(client, true);
+      await cleanup(b2, true);
     }
   }, 120_000);
 });
