@@ -171,6 +171,13 @@ it("masks and reuses disposable settings for preflight, live storage and screeni
   }
 });
 
+it("lets only the known numbers files through the scan", () => {
+  for (const name of ["load-metrics", "ledger-metrics"]) writeFileSync(join(cwd, "results", name + ".json"), '{"cards":40}');
+  run("scan", live, true);
+  writeFileSync(join(cwd, "results/other-metrics.json"), "{}");
+  run("scan", live, false);
+});
+
 it("requires a staging suffix with at least six hex digits for both buckets", () => {
   for (const key of ["R2_BUCKET_WAL", "WITNESS_B_BUCKET"]) {
     for (const value of ["x-staging-prod", "prod-staging", "x-staging-123456-prod", "x-staging-12345",
