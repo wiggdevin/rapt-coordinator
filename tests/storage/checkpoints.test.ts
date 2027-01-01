@@ -411,15 +411,19 @@ async function anotherReadMeetsUncovered() {
   const { ledger, logA, witnessB } = made.open();
   const { r2, versions } = made.fake;
   const later = [...r2].filter(([key]) => key.startsWith("run/log/") && key > "run/" + entryKey(versions.length));
+  const old = r2.get("run/" + hint)!;
   made.loseInLogA();
   const meet = async () => {
     const own = [...r2].filter(([key]) => later.some(([name]) => name === key));
+    const locator = r2.get("run/" + hint);
     for (const [key, obj] of later) r2.set(key, obj);
+    r2.set("run/" + hint, old);
     const down = vi.spyOn(witnessB, "getHistory").mockRejectedValueOnce(new StorageUnavailableError());
     await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
     down.mockRestore();
     for (const [key] of later) r2.delete(key);
     for (const [key, obj] of own) r2.set(key, obj);
+    if (!locator) r2.delete("run/" + hint);
   };
   return { ...made, ledger, logA, witnessB, meet };
 }
