@@ -253,6 +253,7 @@ describe("following an order", () => {
     ["complete with a failed step beside one that cannot be read", theirs({ ...DONE, details: { inProduction: "Error", shipping: null } }, { shipments: [parcel()] }), "in_production", "vendor_issues", 1],
     ["complete with a step that cannot be read", theirs({ ...DONE, details: { inProduction: null, shipping: "Complete" } }, { shipments: [parcel()] }), "in_production", "unknown_status", 1],
     ["complete with a stopped parcel that left", theirs(DONE, { shipments: [parcel(), parcel("shp_2", "Shipped", { cancelled: true })] }), "in_production", "unknown_status", 1],
+    ["complete with a stopped parcel in an unknown state", theirs(DONE, { shipments: [parcel(), parcel("shp_2", "Delivered", { cancelled: true })] }), "in_production", "unknown_status", 1],
     ["with an unfetched file beside a problem that cannot be read", theirs({ issues: [...issue("items.assets.NotDownloaded"), 7] }), "accepted", "asset_download", 0],
     ["complete without details", theirs({ stage: "Complete", details: null }, { shipments: [parcel()] }), "shipped", null, 1],
     ["with an endless parcel id", theirs(DONE, { shipments: [parcel(), parcel("a".repeat(256))] }), "in_production", "unknown_status", 1],

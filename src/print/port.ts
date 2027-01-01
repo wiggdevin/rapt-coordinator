@@ -76,11 +76,13 @@ const PARCEL_ID = /^[^\p{Cc}]{1,255}$/u;
 
 const STEPS = ["NotStarted", "InProgress", "Complete", "Error"];
 
+const stayed = ({ status }: { status: string }) => status === "Processing" || status === "Cancelled";
+
 /** Final for the private service. So not while the same answer has a parcel that left, or one that cannot be read. */
 const isCancelled = (order: { status?: unknown; shipments?: z.infer<typeof shipments> }) =>
   z.object({ stage: z.literal("Cancelled"), details: z.object({ shipping: z.string() }).partial().nullish() })
     .refine(({ details }) => details?.shipping !== "Complete").safeParse(order.status).success &&
-  !!order.shipments?.every(item => item.status === "Processing" || item.status === "Cancelled");
+  !!order.shipments?.every(stayed);
 
 /** `envelope` are the problems that came beside the order. */
 function readProgress({ order, envelope }: { order: z.infer<typeof identity>; envelope: z.infer<typeof issues> }): PrinterProgress {
@@ -98,7 +100,7 @@ function readProgress({ order, envelope }: { order: z.infer<typeof identity>; en
       parcels.set(known, { id: known, carrier: text(carrier?.name), trackingNumber: text(tracking?.number), trackingUrl: text(tracking?.url) });
   }
   const complete = status.stage === "Complete";
-  const unsure = details.some(([, value]) => typeof value !== "string" || !STEPS.includes(value)) || stopped.some(item => item.status === "Shipped");
+  const unsure = details.some(([, value]) => typeof value !== "string" || !STEPS.includes(value)) || !stopped.every(stayed);
   const failedStep = details.some(([, value]) => value === "Error");
   // Nobody asks again after this. So the printer has to say that everything left, and nothing in the same answer may say otherwise.
   const shipped = complete && parcels.size > 0 && parcels.size === live.length && !failedStep && !unsure &&
