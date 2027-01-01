@@ -28,11 +28,11 @@ These are exact fake-store counts at both 2,500 and 10,000 entries with one vers
 
 | Instance and position of retried entry | RESTRICT | PROPOSE | COMMIT | ABORT |
 | --- | ---: | ---: | ---: | ---: |
-| Warm, either side of the checkpoint | 5 | 9 | 8 | 8 |
-| Recovered, before checkpoint | 7 | 11 | 10 | 10 |
-| Recovered, after checkpoint | 5 | 9 | 8 | 8 |
-| Cold, before checkpoint | 38 | 43 | 42 | 42 |
-| Cold, after checkpoint | 36 | 41 | 40 | 40 |
+| Warm, either side of the checkpoint | 5 | 7 | 8 | 8 |
+| Recovered, before checkpoint | 7 | 9 | 10 | 10 |
+| Recovered, after checkpoint | 5 | 7 | 8 | 8 |
+| Cold, before checkpoint | 38 | 41 | 42 | 42 |
+| Cold, after checkpoint | 36 | 39 | 40 | 40 |
 
 The retry cost is independent of the distance back to the entry. A first read of an uncached version adds a pinned GET and a confirming list. In this fixture cold recovery adds 31 requests for restrictions and 32 for grants. Restrictions skip pending decision discovery. Actual recovery costs vary with checkpoint segments, suffix length, pending operations and pagination. Extra versions at the target key also require verification.
 
@@ -94,7 +94,7 @@ The following measurements use local fakes at 10,000 entries. Counts depend on v
 | Witness PUT exhausts retries | Read all witness history to resolve an uncertain write | 10,034 |
 | Witness PUT returns no version ID | Read all witness history before rejecting the missing receipt | 10,033 |
 | Warm `witnessEntry()` | Verify the supplied entry against both histories | 20,042 |
-| Legacy custom witness without `getRecord` | A recovered retry outside the overlap needs both histories to verify the missing record | 20,035 RESTRICT / 20,039 PROPOSE / 20,038 COMMIT or ABORT |
+| Legacy custom witness without `getRecord` | A recovered retry outside the overlap needs both histories to verify the missing record | 20,035 RESTRICT / 20,037 PROPOSE / 20,038 COMMIT or ABORT |
 
 A signed image authenticates its covered prefix. Its signature predates the checkpoint COMMIT and cannot establish that Witness B covered that COMMIT or still agrees at the overlap. Without a previously verified boundary, a cold restriction must check the complete Log A chain when B is silent. This exceeds the 34-request target. A recovered writer can use its verified boundary and check the suffix. Both paths leave the restriction unwitnessed during the outage.
 

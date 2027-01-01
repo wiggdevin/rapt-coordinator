@@ -43,8 +43,8 @@ Each step finds what an earlier attempt left behind. So a crash at any write, an
   without anything being written.
 - **Time.** The private worker waits ten seconds for a grant and comes back later. The call goes on meanwhile, and the next one for the same
   grant joins it. Every request to the stores is cut off after 15 seconds and tried a fixed number of times, so a call always ends.
-  Grants that are final are kept in memory (50,000), so a large order goes on where it was. They count only while the ledger is not
-  fenced, which is asked every time.
+  Grants that are final are kept in memory (50,000), so a large order goes on where it was. No grant counts, kept or
+  new, unless the ledger is free of a fence when the call returns.
 - **Stopping.** A call may still be going on when the private worker reports that it has stopped. The process ends after it, and if it is
   killed, the next one finishes the grant.
 - **Log.** A failed grant gives `{"ledger":"grant_failed","opId":…,"failure":…}` with the class of the error. What it said stays out. The

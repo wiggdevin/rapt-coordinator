@@ -187,7 +187,7 @@ it("gives up on a grant that is void every time, and survives a broken log", asy
   const { ledger } = setup().start();
   vi.spyOn(ledger, "proposeGrant").mockRejectedValue(new SupersededByEpochError(2));
   const outcome = vi.spyOn(ledger, "getDecisionOutcome").mockResolvedValue({ status: "superseded", epoch: 2 });
-  vi.spyOn(ledger, "findGrant").mockResolvedValue({ proposal: null, epoch: 2, witnessedSeq: 1, witnessedEpoch: 2 });
+  vi.spyOn(ledger, "findGrant").mockResolvedValue({ proposal: null, decided: false, epoch: 2, witnessedSeq: 1, witnessedEpoch: 2 });
   const cards = new CardLedger(ledger, () => { throw new Error("log is full"); });
   await expect(cards.record(card(1))).rejects.toThrow("void");
   expect(outcome.mock.calls.map(([id]) => id).slice(0, 3)).toEqual(["card-copy-copy_1", "card-copy-copy_1.2", "card-copy-copy_1.3"]);
@@ -288,4 +288,70 @@ it("stores nothing for a grant it finds decided", async () => {
   for (let n = 0; n < 2; n++) await expect(start().cards.record(card(1))).rejects.toThrow();
   await start().cards.record(card(2));
   expect([...fake.r2.keys()].sort()).toEqual(before);
+});
+
+it("gives one grant when the epoch that voids it is lost and begins again", async () => {
+  const { fake, start, state } = setup();
+  const { ledger } = start();
+  const { opId: op_id, opType: op_type, payload } = card(1);
+  const { entry } = await ledger.proposeGrant({ epoch: 1, op_id, op_type, payload });
+  await ledger.writeAtomicDecision({ epoch: 1, op_id, decision: "COMMIT", ref_seq: entry.seq });
+  fake.failWrites = true;
+  await raise(ledger, 2);
+  const slow = start();
+  const outcome = slow.ledger.getDecisionOutcome.bind(slow.ledger);
+  vi.spyOn(slow.ledger, "getDecisionOutcome").mockImplementationOnce(async (id) => {
+    const result = await outcome(id);
+    expect(result).toEqual({ status: "superseded", epoch: 2 });
+    fake.r2.delete([...fake.r2.keys()].filter((key) => key.startsWith("log/seq-")).sort().at(-1)!);
+    fake.failWrites = false;
+    await start().cards.record(card(1)); // the old decision counts after all
+    await raise(start().ledger, 2);
+    return result;
+  });
+  await slow.cards.record(card(1)).catch(() => {});
+  await start().cards.record(card(1));
+  expect([(await state()).credentialMappings.size, entries(fake)]).toEqual([1, 3]);
+  expect((await start().ledger.findGrant(`${op_id}.2`)).proposal).toBeNull();
+});
+
+it("calls nothing final if the ledger was fenced while it waited", async () => {
+  const { fake, start } = setup();
+  await start().cards.record(batch);
+  let reached = () => {}; let release = () => {};
+  const cleaning = new Promise<void>((resolve) => { reached = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const { cards } = start(async (request, next) => {
+    if (request.method === "DELETE") { reached(); await released; }
+    return next();
+  });
+  const first = cards.record(card(1));
+  await cleaning; // committed and witnessed, and only the marker is left
+  fake.versions.pop(); // B loses its first record
+  await expect(start().ledger.audit()).rejects.toThrow();
+  const second = cards.record(card(1));
+  release();
+  for (const { status } of await Promise.allSettled([first, second])) expect(status).toBe("rejected");
+});
+
+it("does not follow a grant for another card that became void in between", async () => {
+  const { start } = setup();
+  const { ledger, cards } = start();
+  const propose = ledger.proposeGrant.bind(ledger);
+  vi.spyOn(ledger, "proposeGrant").mockImplementationOnce(async (params) => {
+    await voided(start().ledger, { ...card(1), payload: card(2).payload } as CardGrant, 1, card(1).opId);
+    return propose(params);
+  });
+  await expect(cards.record(card(1))).rejects.toThrow("Conflicting");
+  expect((await ledger.findGrant(`${card(1).opId}.2`)).proposal).toBeNull();
+});
+
+it("stores the payload once, however often Witness B refuses the proposal", async () => {
+  const { fake, start } = setup();
+  fake.failWrites = true;
+  for (let n = 0; n < 3; n++) await expect(start().cards.record(card(1))).rejects.toThrow();
+  expect([...fake.r2.keys()].filter((key) => key.startsWith("payloads/"))).toHaveLength(1);
+  fake.failWrites = false;
+  await start().cards.record(card(1));
+  expect([...fake.r2.keys()].filter((key) => key.startsWith("payloads/"))).toHaveLength(1);
 });
