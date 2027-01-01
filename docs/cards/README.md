@@ -27,7 +27,8 @@ of the same version and each has its own address to listen on.
 A wrong setting stops the start, and the message names it. Storage is not read before the first use, so an outage of R2 or B2 holds up
 new cards, media deletions and the record of a withdrawal. Refunds go on, and a card goes off in the database at once.
 
-**Not for production yet.** Two staging runs on 2027-01-01 measured one worker on real storage, from a GitHub runner and with 84 records:
+**Not for production yet.** Two staging runs on 2027-01-01 measured the ledger calls of one process on real storage, from a GitHub
+runner and with 84 records. The rest of the worker (Postgres, Stripe, mail) was not part of it:
 
 | Step | Run 53156027684 | Run 53157458259 | Limit of the drills |
 |---|---|---|---|
@@ -41,15 +42,17 @@ new cards, media deletions and the record of a withdrawal. Refunds go on, and a 
 | Start after it | 2.8 s | 3.0 s | 10 s |
 
 - **Why.** In a test on fake storage a card took 33 requests, one after the other. Eleven of them read the audit fence.
-- **Enough for now.** 42 orders an hour with one card each keep one worker busy for about a seventh of the time. An order of 100 cards
-  takes about eight minutes, and its buyer's confirmation waits for that.
+- **Too slow for the launch peak.** An order with one card needs about 12 s, so one worker records at most about 300 such orders an hour.
+  The target is [1,500 an hour](../ops/STAGING-DRILLS.md). An even 1,000 orders a day, 42 an hour, would fill about a seventh of its
+  time. An order of 100 cards takes about eight minutes, and its buyer's confirmation waits for that.
 - **Close.** The median is near its limit, so slower storage can fail a drill run with `Ledger budget missed: card_p50_ms`. That limit was an
   estimate. Ten seconds is how long the private worker waits. If a grant takes longer, it goes on, and the worker asks again.
 - **Not shown.** The times from where the worker will run, two workers at once, a log of thousands of records, a checkpoint after 500,
   and a separate key for the media bucket.
-- **Before production.** The worker needs a storage prefix and a ledger id that never change, and an encryption key and a signing key of its
-  own, kept safe outside the host. The drills make new ones for each run. Old encryption keys have to be kept after a change
-  (`WAL_AES_GCM_HISTORICAL_KEYS_JSON`): without them the log cannot be read.
+- **Before production.** Every process of one ledger shares its storage prefix, ledger id, encryption key and checkpoint signing key. The
+  drills make new ones for each run. Production needs lasting ones, kept safe outside the host as well. The prefix and the id never
+  change once the ledger has records. Old encryption keys have to be kept after a change (`WAL_AES_GCM_HISTORICAL_KEYS_JSON`):
+  without them the log cannot be read. The signing key follows [its runbook](../runbooks/checkpoint-key-rotation.md).
 
 ## Checkpoints
 
