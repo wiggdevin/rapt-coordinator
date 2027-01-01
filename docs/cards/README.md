@@ -19,8 +19,9 @@ of the same version and each has its own address to listen on.
 | `RAPT_PRIVATE_DIR` | Absolute path of a built rapt-private with its dependencies. Its worker must export `runWorker` |
 | Storage and `WAL_*` | As for every ledger process, see `src/config/index.ts` |
 | `WAL_CHECKPOINT_PRIVATE_KEY_PEM` | Required here, because each grant is a signed decision |
-| `R2_BUCKET_MEDIA` | Required here. The private worker needs the same account and R2 key as Log A, and with only three of its four storage settings it does not start. [Bind the bucket](https://github.com/wiggdevin/rapt-private/blob/main/docs/deletion/fence.md#which-bucket) once before |
-| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | One key for both buckets at the moment: it reads and writes in `R2_BUCKET_WAL`, and also deletes in `R2_BUCKET_MEDIA`. The [storage design](../storage/WITNESS-B-DESIGN.md) wants a log key that cannot delete, so before production rapt-private has to take its media key under a name of its own |
+| `R2_BUCKET_MEDIA` | Required here. The private worker finds the account of Log A, and with only some of its storage settings it does not start. [Bind the bucket](https://github.com/wiggdevin/rapt-private/blob/main/docs/deletion/fence.md#which-bucket) once before |
+| `MEDIA_R2_ACCESS_KEY_ID`, `MEDIA_R2_SECRET_ACCESS_KEY` | The key for `R2_BUCKET_MEDIA` alone. Set both in production, and give this key no access to `R2_BUCKET_WAL`. Without them the private worker takes the next one |
+| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | The key of Log A. It reads, writes and deletes in `R2_BUCKET_WAL`, because the ledger removes its own pending markers and the audit fence there. The [storage design](../storage/WITNESS-B-DESIGN.md) wants everything else in the log protected against deletion. This key alone does not do that |
 | Everything else | The settings of rapt-private's worker. `CARD_MASTER_KEY` is required |
 
 A wrong setting stops the start, and the message names it. Storage is not read before the first use, so an outage of R2 or B2 holds up
@@ -108,5 +109,6 @@ one entry as above.
 - **Round.** 1, until a card is switched back on. `REINSTATE_COPY` ends the withdrawals before it, so the next one needs round 2. A repeat
   of round 1 finds its old entry and does nothing. Nothing records a reinstatement yet.
 - **Order.** A grant that comes after the withdrawal does not bring the card back.
-- **Not yet used.** The worker that is pinned here ignores this connection. rapt-private's next version asks for it.
+- **When.** The private worker looks every five seconds for cards that are off and not yet recorded. Cards that were never on count too,
+  because their grant can be in the ledger already.
 - **Log.** `{"ledger":"withdrawal_failed","opId":…,"failure":…}`. The card is off already, and the worker asks again.
