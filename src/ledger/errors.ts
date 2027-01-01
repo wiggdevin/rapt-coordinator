@@ -5,6 +5,8 @@ export class RecoveryFailClosedError extends Error {
 export class LedgerIntegrityError extends RecoveryFailClosedError {}
 export class WitnessRegressionError extends LedgerIntegrityError {}
 export class WitnessForkError extends LedgerIntegrityError {}
+/** Another writer is between two of its records. Trying again soon is enough. */
+export class UnwitnessedPrefixError extends RecoveryFailClosedError {}
 export class WitnessReadError extends RecoveryFailClosedError {}
 
 export class StorageUnavailableError extends RecoveryFailClosedError {

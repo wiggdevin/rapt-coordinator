@@ -14,7 +14,7 @@ import {
 } from "../contract/jan-v1-contract.js";
 
 import {
-  LedgerIntegrityError, WitnessReadError, StorageAuthError, checkSize, RecoveryFailClosedError,
+  LedgerIntegrityError, UnwitnessedPrefixError, WitnessReadError, StorageAuthError, checkSize, RecoveryFailClosedError,
   StorageUnavailableError, PrimaryHookError, PayloadDecryptionError, StorageResponseError, UnsupportedConditionalError,
 } from "./errors.js";
 import type { PayloadCipher, PayloadContext } from "./cipher.js";
@@ -658,18 +658,26 @@ export class TwoPhaseLedger {
   }
 
   /**
-   * How far the ledger is witnessed, and the last checkpoint that its locator names (0 for none). Refuses while the ledger is fenced.
-   * The locator proves nothing, so this is good for deciding when to issue the next one and for nothing else.
+   * How far the ledger is witnessed, and how far the checkpoint that its locator names covers it (0 for none). Refuses while the
+   * ledger is fenced. The locator itself proves nothing, so both records it names have to be in the verified log.
    */
-  async checkpointPosition(): Promise<{ witnessedSeq: number; checkpointSeq: number }> {
+  async checkpointPosition(): Promise<{ witnessedSeq: number; coveredSeq: number }> {
     const prefix = await this.preflight("");
     this.advanceVerified(prefix);
     const witnessedSeq = height(prefix.history);
-    const named = await this.checkpoints?.latest().catch((error: unknown) => {
-      if (error instanceof LedgerIntegrityError) return undefined;
-      throw error;
-    });
-    return { witnessedSeq, checkpointSeq: named && named.commit <= witnessedSeq ? named.commit : 0 };
+    const named = await this.checkpoints?.named();
+    if (!named || named.commit.seq > witnessedSeq || !this.holds(prefix, named.proposal) || !this.holds(prefix, named.commit)) {
+      return { witnessedSeq, coveredSeq: 0 };
+    }
+    const payload = await this.payload(named.proposal);
+    return { witnessedSeq, coveredSeq: this.checkpoints!.verify(payload, named.proposal, witnessedSeq).checkpoint_seq };
+  }
+
+  /** Whether the verified log has exactly this proposal or decision. */
+  private holds(prefix: Prefix, entry: LogAEntry) {
+    const operations = this.active?.operations;
+    const known = (entry.kind === "PROPOSE" ? operations?.proposed : operations?.decided)?.get(entry.op_id);
+    return (known?.seq === entry.seq ? known.hash : atSeq(prefix, entry.seq)?.entry_hash) === entry.entry_hash;
   }
 
   private async payload(prop: LogAEntry, objects?: Map<string, StoredObject>): Promise<Record<string, unknown>> {
@@ -902,12 +910,15 @@ export class TwoPhaseLedger {
     return { entry: structuredClone(entry), witnessHead };
   }
 
-  /** Writes a full authenticated and encrypted Baseline Checkpoint anchored via witnessed two-phase COMMIT. */
-  async writeBaselineCheckpoint(epoch: number, opId: string): Promise<{ seq: number; snapshot: SerializedBaselineSnapshot }> {
-    return this.withReports(() => this.issueCheckpoint(epoch, opId), true);
+  /**
+   * Writes a full authenticated and encrypted Baseline Checkpoint anchored via witnessed two-phase COMMIT. `beforeWrite` may throw,
+   * and runs before another issuer's checkpoint is aborted and before each step of this one.
+   */
+  async writeBaselineCheckpoint(epoch: number, opId: string, beforeWrite?: () => void): Promise<{ seq: number; snapshot: SerializedBaselineSnapshot }> {
+    return this.withReports(() => this.issueCheckpoint(epoch, opId, beforeWrite), true);
   }
 
-  private async issueCheckpoint(epoch: number, opId: string) {
+  private async issueCheckpoint(epoch: number, opId: string, beforeWrite: () => void = () => {}) {
     // Checkpoint creation replays the whole log, never an extension of a cached hint. Like every grant, it refuses a fenced ledger.
     let audited = await this.readLedger("full");
     const completed = this.finished(audited, opId);
@@ -929,6 +940,7 @@ export class TwoPhaseLedger {
           await this.checkpoints.retire(entry.op_id);
           continue;
         }
+        beforeWrite();
         const result = await this.tryAbortGrant({ epoch: audited.state.epoch, op_id: entry.op_id, ref_seq: entry.seq });
         if (!result.sealed) {
           if (result.reason === "no_signing_key") throw new DecisionSigningKeyError("Decision signing key required");
@@ -939,8 +951,9 @@ export class TwoPhaseLedger {
     }
     const cur = audited.state;
     if (cur.witnessedSeq !== cur.logASeq || cur.orphanedDecisions.size) {
-      throw new RecoveryFailClosedError("Checkpoint requires witnessed prefix");
+      throw new UnwitnessedPrefixError("Checkpoint requires witnessed prefix");
     }
+    beforeWrite();
     let snapshot = serialize(cur);
     const params = { epoch: Math.max(epoch, cur.epoch), op_id: opId, op_type: "BASELINE_CHECKPOINT" as const };
     checkIds(params);
@@ -956,6 +969,7 @@ export class TwoPhaseLedger {
         ? await this.storeProposal({ ...params, payload: await this.checkpoints.prepare(snapshot, audited.entries, opId, params.epoch, audited.superseded) }, audited)
         : await this.proposeGrant({ ...params, payload: snapshot });
     }
+    beforeWrite();
     const committed = await this.commitGrant({
       epoch: Math.max(epoch, cur.epoch),
       op_id: opId,

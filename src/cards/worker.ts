@@ -19,10 +19,8 @@ export function cardLedgerFromEnv(env: Environment = process.env): { ledger: Car
   const ledger = new TwoPhaseLedger(logA, witnessB, {
     cipher, checkpoints, onCacheEvent: ({ kind, sequence, size }) => logLine({ ledger: kind, sequence, size }),
   });
-  return {
-    ledger: new CardLedger(ledger, (opId, failure) => logLine({ ledger: "grant_failed", opId, failure })),
-    checkpoints: new CheckpointIssuer(ledger, logA, logLine),
-  };
+  const cards = new CardLedger(ledger, (opId, failure) => logLine({ ledger: "grant_failed", opId, failure }));
+  return { ledger: cards, checkpoints: new CheckpointIssuer(ledger, logA, cards, logLine) };
 }
 
 /** rapt-private's built worker. It is no dependency: the two are deployed side by side, and a setting says where. */

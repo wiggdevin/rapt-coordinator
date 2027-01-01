@@ -30,20 +30,27 @@ new cards, and no refund or withdrawal.
 Each card adds two records to the log, and a new process reads everything since the last checkpoint. So this worker also issues them
 (`src/cards/checkpoints.ts`), one every 500 records, as the [storage design](../storage/WITNESS-B-DESIGN.md) asks.
 
-- **When.** It looks every five minutes, for the first time five minutes after the start. That costs a few reads. After a failure it
-  waits twice as long, up to an hour.
-- **Cost.** Issuing one is a full audit. In a new process that reads the whole log, about two requests for each record. Cards go on
-  meanwhile. The ledger refuses a checkpoint while a card is halfway recorded, so it tries five times, and from the second on with
-  the log in memory. Then it fails with `RecoveryFailClosedError`, and the next check goes on.
-- **One issuer.** `locks/checkpoint-issuer.json` keeps a second worker from doing the same work. It ends by itself after 30 minutes. It
-  protects nothing else: without it, two issuers would abort each other's undecided checkpoints, and the ledger would stay sound.
-- **Stopped anywhere.** The next process aborts an undecided checkpoint and completes a decided one.
-- **A fenced ledger.** It issues nothing while `audit/fence.json` is there. That matters, because the audit would take the fence down.
+- **When.** It looks every five minutes, for the first time five minutes after the start, whether or not there were cards. That costs
+  a few reads. If no card came first, the first look starts up the ledger: from the last checkpoint, or from the whole log if the locator
+  is missing or wrong. After a failure it waits twice as long, up to an hour.
+- **What counts.** The records that the newest checkpoint does not cover. The locator has to name a checkpoint that is in the verified
+  log. If it does not, one is issued early, and that repairs the locator.
+- **Cost.** Issuing one reads the whole log. In a new process that is about two requests for each record, and the log stays in memory.
+  Each further try lists both stores and downloads the newest checkpoint again.
+- **Cards meanwhile.** They go on during the first try. The ledger refuses a checkpoint while a card is halfway recorded. For up to four
+  more tries, new cards of this process wait, for a minute at most. Cards of another process do not wait, so two busy workers can hold
+  a checkpoint up. Then it fails with `UnwitnessedPrefixError`, and the next check goes on.
+- **One issuer.** `locks/checkpoint-issuer.json` keeps a second worker from doing the same work. It ends by itself after 30 minutes and is
+  not renewed. An issuer that was held up for longer stops before its next step. It can still have begun that step, so two issuers
+  can meet. Then one aborts what the other has not committed, and the ledger stays sound.
+- **Stopped anywhere.** The next one, in this process or another, aborts an undecided checkpoint and completes a decided one.
+- **A fenced ledger.** It issues nothing while `audit/fence.json` is there, and never takes a fence down. Only an explicit `audit()` does.
   It goes on by itself once the fence is gone.
 - **Pausing.** Stop this worker, and run rapt-private's own (`npm run start:worker`) instead. Refunds, mail and everything else
   continue, and new cards wait.
-- **Log.** `{"checkpoint":"issued","sequence":…,"ms":…}` or `{"checkpoint":"failed","failure":…,"records":…}`. `records` counts those since
-  the last checkpoint. Alert if it goes over 2,000.
+- **Log.** `{"checkpoint":"issued","sequence":…,"ms":…}`, `{"checkpoint":"failed","failure":…,"records":…}`, or
+  `{"checkpoint":"busy","records":…}` while the lock is taken. `records` counts those that no checkpoint covers. Alert if it goes over
+  2,000 in either of the last two, and if none of the three was logged although cards were made.
 
 ## One grant
 
