@@ -196,11 +196,14 @@ export class Checkpoints {
     return parsed.data;
   }
 
-  /** Every committed segment must still be there. Its contents are only checked by `restore`. */
+  /** Every segment must still be there. Its contents are only checked by `restore`. */
   async requireSegments(manifests: SignedManifest[]) {
     if (!manifests.length) return;
     const stored = new Set((await this.log.listObjects!(chunkKey(""))).map(({ key }) => key));
-    if (manifests.some(({ chunks }) => chunks.some(hash => !stored.has(chunkKey(hash))))) invalid();
+    for (const key of manifests.flatMap(({ chunks }) => chunks.map(chunkKey))) {
+      // A failed check fences the ledger, so one incomplete listing is not enough.
+      if (!stored.has(key) && !await this.log.get(key)) invalid();
+    }
   }
 
   async load(payload: unknown, proposal: LogAEntry, witnessedSeq: number): Promise<Checkpoint> {

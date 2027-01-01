@@ -30,7 +30,7 @@ is live and whether the lease is held
 | `Hash-chain fork at seq N`, `Corrupt entry_hash`, `Invalid Log A entry or digest`, `Epoch regression at seq N` | An entry was changed. |
 | `Missing replayable payload blob`, `Corrupt payload blob digest`, `Missing payload metadata`, `Invalid proposal payload` | A payload is missing or changed. |
 | `Invalid baseline checkpoint` | Without signed checkpoints: a checkpoint does not fit the witness, for example an empty or older Witness B. On a signed ledger: a reader built without the signed-checkpoint settings. Check those settings before you call it damage. |
-| `Invalid signed checkpoint` | On a signed ledger: an empty or older Witness B, a missing checkpoint segment, a changed one of the newest checkpoint, or a wrong ledger ID or public key. Stop publishing, check the settings and escalate. |
+| `Invalid signed checkpoint` | On a signed ledger: an empty or older Witness B, a missing or changed checkpoint segment, or a wrong ledger ID or public key. Stop publishing, check the settings and escalate. |
 | `Full audit required after ...` | On a signed ledger, stop every ledger writer, the checkpoint job included. Keep every withdrawal and deletion, and escalate. Never delete `audit/fence.json`. |
 | `Atomic decision mutex mismatch for ...` | A `decisions/` object is missing, changed or disagrees with the log, or the reader has wrong or missing checkpoint settings. Check the ledger ID and public key against their records. Write nothing and escalate. |
 | `Decision signing key required`, `Decision key mismatch` | The checkpoint signing key, which also signs decisions, is missing or does not match the public key. Check the settings. Write nothing and escalate. |

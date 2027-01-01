@@ -14,7 +14,7 @@ const ledger = new TwoPhaseLedger(logA, witnessB, { cipher, checkpoints });
 
 Start a fresh local namespace for this format. Direct construction without `checkpoints` still uses a process-local signing pair. Reserve that mode for disposable test ledgers. Older unsigned objects and proofs from a previous process cannot authorize repair. If a sequenced entry depends on one, replay fails closed. Use explicit checkpoint keys for persistent development ledgers.
 
-Run regular full audits. A verified integrity failure blocks grants and fast recovery across signed instances until a successful full audit. Class 1 restrictions can still be recorded in Log A. See the [storage design](docs/storage/WITNESS-B-DESIGN.md) for permissions, request budgets and recovery limits.
+Run regular full audits. A verified integrity failure blocks grants and fast recovery across signed instances until a successful `audit()`. Starting up and issuing a checkpoint refuse a fenced ledger. Class 1 restrictions can still be recorded in Log A. See the [storage design](docs/storage/WITNESS-B-DESIGN.md) for permissions, request budgets and recovery limits.
 
 When a shared fence write fails, the detecting instance keeps refusing grants and retries publication on the next check. A conditional write conflict triggers an immediate retry. Other instances can see the failure only once the marker is durable. Investigate failed publication immediately.
 
@@ -59,16 +59,16 @@ At 32 segments and above, issuance and verified manifest reads report `onCacheEv
 
 **Use one issuer and start with one checkpoint every 500 appended records.**
 
-A full audit checks the manifest of every checkpoint: who signed it, what it covers, and its head hash against Log A. It then downloads the segments of the **newest committed one** only, because the state comes from that image alone. One listing (a request per 1,000 segments) shows that no segment of the others is missing. Changed bytes in a superseded segment stay unnoticed until recovery starts from that checkpoint, which checks every digest. Issuance audits once before signing, again after reconciling orphaned decisions or an unwitnessed suffix, and again if it aborts abandoned checkpoint proposals. The bytes downloaded per audit grow with the size of the newest checkpoint and no longer with their number.
+A full read checks the manifest of every checkpoint: who signed it, what it covers, and its head hash against Log A. It downloads the segments of the **newest witnessed one**, because the state comes from that image alone, and of a commit that Witness B has not seen yet, because reconciliation witnesses it next. One listing (a request per 1,000 segments) shows that no segment of the others is missing. Only an explicit `audit()` downloads those as well. Until then, changed bytes in a superseded, aborted or undecided checkpoint stay unnoticed, unless recovery starts from it or its issuance is resumed. So run `audit()` regularly, and only `audit()` ends a fence. Issuance makes one full read before signing, another after reconciling orphaned decisions or an unwitnessed suffix, and another if it aborts abandoned checkpoint proposals. The bytes downloaded per issuance grow with the size of the newest checkpoint and no longer with their number. Those of an `audit()` grow with both.
 
-The local fake started with 8,000 withdrawals and 2,000 intent ABORTs, all with UUID identifiers. Between issuances, the writer added 40 withdrawals and 10 intent ABORTs. Each column measures a single issuance with a warm cache and one audit. The measurements cover body bytes only.
+The local fake started with 8,000 withdrawals and 2,000 intent ABORTs, all with UUID identifiers. Between issuances, the writer added 40 withdrawals and 10 intent ABORTs. Each column measures a single issuance with a warm cache and one full read. The measurements cover body bytes only.
 
 | Decimal MB per issuance | 2nd | 5th | 10th | 20th |
 | --- | ---: | ---: | ---: | ---: |
 | GET responses including listings | 6.6 | 6.7 | 6.9 | 7.2 |
 | GET responses including listings plus PUT uploads | 9.8 | 10.0 | 10.2 | 10.7 |
 
-The following daily projections count only segment downloads for issuance at 60,000 entries with 2,000 new records per day at 427 bytes per entry (the larger batch grant), which is seven segments or 26 MB. Independent audits add their own downloads.
+The following daily projections count only segment downloads for issuance at 60,000 entries with 2,000 new records per day at 427 bytes per entry (the larger batch grant), which is seven segments or 26 MB. An `audit()` downloads the segments of every checkpoint on top.
 
 | Records per checkpoint | Segment reads per day | Download per day |
 | ---: | ---: | ---: |
@@ -84,8 +84,8 @@ The following measurements use local fakes at 10,000 entries. Counts depend on v
 
 | Path | What is read and why | Measured requests |
 | --- | --- | ---: |
-| Explicit audit | Both histories, referenced data, the newest checkpoint's segments and a listing of the others | 22,035 in the audit fixture |
-| Warm checkpoint issuance | Full audit before signing, including the newest prior image | 57 to 58 with one prior segment |
+| Explicit audit | Both histories, referenced data, every checkpoint's segments and a listing of them | 22,035 in the audit fixture |
+| Warm checkpoint issuance | Full read before signing, including the newest prior image | 57 to 58 with one prior segment |
 | Cold start, or any `reconstruct()` or reconciliation, with a missing or invalid locator | Replay from genesis to discover the verified baseline | Cold 20,049 missing / 20,058 invalid. Recovered 20,038 for reconstruction |
 | New-instance restriction with an unreadable checkpoint segment | Read all of Log A after segment GET retries fail | 10,022 with one withdrawal after issuance |
 | Unavailable locator, delayed older baseline or failed checkpoint or suffix verification | Verify from genesis when acceleration fails. Restrictions can verify Log A and Witness B directly. | Depends on failure point |
