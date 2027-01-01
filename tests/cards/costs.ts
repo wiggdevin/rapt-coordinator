@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { CardLedger } from "../../src/cards/ledger.js";
 import { deleteOrderIn, withdrawCopyIn } from "../../src/cards/restrictions.js";
 import { createStoresFromEnv, type StorageEnvironment } from "../../src/config/index.js";
-import { sha256Hex, TwoPhaseLedger } from "../../src/ledger/wal.js";
+import { canonicalJson, sha256Hex, TwoPhaseLedger } from "../../src/ledger/wal.js";
 import type { StorageRuntime } from "../../src/storage/s3.js";
 
 /** The numbers-only file for the staging gate. Limits in docs/ops/ledger-thresholds.json. */
 export interface CardCosts {
   cards: number;
   records: number;
+  batch_ms: number;
   card_p50_ms: number;
   card_max_ms: number;
   withdrawal_ms: number;
@@ -37,13 +38,12 @@ export async function measureCards(env: StorageEnvironment, cards: number, runti
 
   const ledger = open();
   const worker = new CardLedger(ledger);
-  await worker.record({ opId: "batch-1", opType: "BATCH_MINTED", payload: { batch_id: "batch-1", edition_id: "edition-1", key_id: "key-1", size: cards } });
+  const batch = { batch_id: "batch-1", edition_id: "edition-1", key_id: "key-1", size: cards };
+  const card = (n: number) => ({ credential_hash: secret(n), copy_id: copy(n), order_id: "order-1", edition_id: "edition-1", batch_id: "batch-1" });
+  const batch_ms = await timed(() => worker.record({ opId: "batch-1", opType: "BATCH_MINTED", payload: batch }));
   const each: number[] = [];
   for (let n = 1; n <= cards; n++) {
-    each.push(await timed(() => worker.record({
-      opId: `card-${n}`, opType: "CREDENTIAL_MAPPED",
-      payload: { credential_hash: secret(n), copy_id: copy(n), order_id: "order-1", edition_id: "edition-1", batch_id: "batch-1" },
-    })));
+    each.push(await timed(() => worker.record({ opId: `card-${n}`, opType: "CREDENTIAL_MAPPED", payload: card(n) })));
   }
   const withdrawal_ms = await timed(() => withdrawCopyIn(ledger)(copy(1), 1));
   const deletion_ms = await timed(() => deleteOrderIn(ledger)("order-2", 1));
@@ -62,13 +62,14 @@ export async function measureCards(env: StorageEnvironment, cards: number, runti
   const last = open();
   await last.audit();
   const state = await last.reconstruct();
-  const granted = Array.from({ length: cards }, (_, i) => state.credentialMappings.has(secret(i + 1)));
-  if (granted.includes(false) || state.credentialMappings.size !== cards || !state.withdrawnCopies.has(copy(1)) || !state.deletedOrders.has("order-2")) {
+  const found = [Object.fromEntries(state.batches), Object.fromEntries(state.credentialMappings), [...state.withdrawnCopies], [...state.deletedOrders]];
+  const cardsBySecret = Object.fromEntries(Array.from({ length: cards }, (_, i) => [secret(i + 1), card(i + 1)]));
+  if (canonicalJson(found) !== canonicalJson([{ "batch-1": batch }, cardsBySecret, [copy(1)], ["order-2"]])) {
     throw new Error("The ledger does not have what was recorded");
   }
   each.sort((a, b) => a - b);
   return {
-    cards, records: first.witnessedSeq, card_p50_ms: each[Math.floor((cards - 1) / 2)]!, card_max_ms: each.at(-1)!,
+    cards, records: first.witnessedSeq, batch_ms, card_p50_ms: each[Math.floor((cards - 1) / 2)]!, card_max_ms: each.at(-1)!,
     withdrawal_ms, deletion_ms, start_ms: first.ms, checkpoint_ms, start_after_checkpoint_ms: second.ms,
   };
 }

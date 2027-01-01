@@ -275,6 +275,11 @@ function check(suite: string, success: boolean, step = "success", ref = "refs/he
 
 const header = 'import { describe, it, expect } from "vitest";\n';
 const pass = 'it("private message", () => expect(1).toBe(1));\n';
+function live(omit?: string, extra = "") {
+  for (const [file, count] of [["staging", 2], ["cards", 1]] as const) {
+    if (file !== omit) writeFileSync(join(cwd, `tests/storage/live/${file}.test.ts`), header + pass.repeat(count) + extra);
+  }
+}
 function drill(file: string, body = pass.repeat(manifest[file]!.expected_passed)) {
   const name = file.slice("tests/chaos/".length, -".test.ts".length);
   writeFileSync(join(cwd, file), header + body);
@@ -470,17 +475,29 @@ it.each<[string, object | null, string]>([
   ["a slow card", { card_max_ms: 10_001 }, "Ledger budget missed: card_max_ms"],
   ["too few cards", { cards: 39 }, "Ledger budget missed: cards"],
   ["half a record", { records: 84.5 }, "Missing or invalid ledger metrics"],
+  ["a slow batch", { batch_ms: 10_001 }, "Ledger budget missed: batch_ms"],
+  ["a time never measured", { withdrawal_ms: 0 }, "Missing or invalid ledger metrics"],
   ["a negative time", { start_ms: -1 }, "Missing or invalid ledger metrics"],
   ["a text", { start_ms: "private message" }, "Missing or invalid ledger metrics"],
   ["an extra number", { extra: 0 }, "Missing or invalid ledger metrics"],
 ])("requires the ledger's numbers from live storage — %s", async (_, changed, diagnostic) => {
-  writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
+  live();
   if (changed) ledgerMetrics(changed);
   else rmSync(join(cwd, "ledger-metrics.json"));
   expect(await report("live")).toBe(0);
   expect(check("live", !diagnostic).stderr).toContain(diagnostic);
   const kept = readdirSync(join(cwd, "results")).includes("ledger-metrics.json");
   expect(kept).toBe(!diagnostic.startsWith("Missing"));
+}, 30000);
+
+it.each([
+  ["no storage tests", "staging", "", "Missing tests/storage/live/staging.test.ts"],
+  ["no card test", "cards", "", "Missing tests/storage/live/cards.test.ts"],
+  ["a test too many", undefined, pass, "tests/storage/live/cards.test.ts expected 1 passes, got 2"],
+])("requires every live storage test — %s", async (_, omit, extra, diagnostic) => {
+  live(omit, extra);
+  expect(await report("live")).toBe(0);
+  expect(check("live", false).stderr).toContain(diagnostic);
 }, 30000);
 
 it.each(["only expected failures", "empty expected failure", "extra expected failure"])(
@@ -545,7 +562,7 @@ it.each(["complete", "missing drill 08 proof", "simulated print", "other provide
   "missing customer day", "obsolete metric", "expected failure in findings"])(
   "checks all three suites in one attempt — %s", async scenario => {
     for (const file of drills) drill(file);
-    writeFileSync(join(cwd, "tests/storage/live/sample.test.ts"), header + pass);
+    live();
     if (scenario !== "missing customer day") writeFileSync(join(cwd, "tests/load/load-1k.test.ts"), header + pass.repeat(5));
     const finding = scenario === "expected failure in findings" ? 'it.fails("x", () => expect(1).toBe(2));' : pass;
     writeFileSync(join(cwd, "tests/load/findings.test.ts"), header + pass.repeat(5) + finding);
@@ -597,8 +614,10 @@ it.each(["complete", "missing drill 08 proof", "simulated print", "other provide
   }, 30000,
 );
 
-it("pins the exact pass count for every chaos and load file", () => {
+it("pins the exact pass count for every live, chaos and load file", () => {
   expect(manifest).toEqual({
+    "tests/storage/live/cards.test.ts": { expected_passed: 1 },
+    "tests/storage/live/staging.test.ts": { expected_passed: 2 },
     "tests/chaos/drill-01-vercel-settlement.test.ts": { expected_passed: 85 },
     "tests/chaos/drill-02-wal-takeover-crash.test.ts": { expected_passed: 41 },
     "tests/chaos/drill-03-concurrent-withdraw.test.ts": { expected_passed: 39 },

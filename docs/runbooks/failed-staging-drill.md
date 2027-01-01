@@ -54,10 +54,10 @@ check these names by hand.
 | `<path> test #N retried` | A test needed a retry. |
 | `<path> test #N unexpected skip/todo` | A skip that is not on the allow list. |
 | `<path> test #N marked as expected failure` | A test marked `it.fails`. Always red. Full names are in `summary.json` under `known_failures.names`. |
-| `<path> expected N passes, got M` | `chaos` and `load`: the passes differ from `drill-manifest.json`, more or fewer. Skips, retried tests and `it.fails` tests do not count. |
+| `<path> expected N passes, got M` | The passes differ from `drill-manifest.json`, more or fewer. Skips, retried tests and `it.fails` tests do not count. |
 | `<path> unresolved_guarantees must be numeric zero` | The drill's evidence does not hold the number 0. After a fix, update the drill harness as well. |
 | `Missing <path>` | A file in the manifest is not in the report. |
-| `<path> unexpected or duplicate drill` | A `chaos` or `load` test file that the manifest does not list. |
+| `<path> unexpected or duplicate drill` | A test file that the manifest does not list. |
 | `<path> missing or invalid evidence` | `drill-NN-<name>.json` is absent, or its `drill` field does not match. |
 | `<suite>: no tests found (or all skipped)` | Nothing ran. |
 | `<suite>: unsuccessful or inconsistent report` | Follows any failed test. With no other line, the report's counts do not add up. |

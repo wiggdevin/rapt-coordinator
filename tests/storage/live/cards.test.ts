@@ -18,7 +18,7 @@ it.skipIf(!!disabled)("records cards, a withdrawal, a deletion and a checkpoint 
     const costs = await measureCards(env, minimum.cards);
     expect(costs.cards).toBe(minimum.cards);
     // The gate checks the numbers, and fails without them.
-    if (process.env.RAPT_LEDGER_METRICS_FILE) writeFileSync(process.env.RAPT_LEDGER_METRICS_FILE, JSON.stringify(costs));
+    if (process.env.RAPT_LEDGER_METRICS_FILE) writeFileSync(process.env.RAPT_LEDGER_METRICS_FILE, JSON.stringify(costs), { flag: "wx" });
   } finally {
     const cleaned = await Promise.allSettled([cleanup(new S3Client(r2), false), cleanup(new S3Client(b2), true)]);
     if (cleaned.some(({ status }) => status === "rejected")) throw new Error("Staging cleanup failed");

@@ -110,7 +110,6 @@ function checkReport(suite, report, counts) {
       }
     }
     if (failures.size || retried.size) throw new Error();
-    if (suite === "live") continue;
     if (!expected.delete(path)) {
       fail(path + " unexpected or duplicate drill");
       continue;
@@ -147,13 +146,13 @@ function checkReport(suite, report, counts) {
   }
 }
 
-function checkMetrics(name, limits, counted) {
+function checkMetrics(name, limits, counted, least = 0) {
   const metrics = json(join(temp, name + ".json"));
   const keys = { ...limits.minimum, ...limits.maximum };
   if (Object.keys(metrics).length !== Object.keys(keys).length) throw new Error();
   for (const [key, bound] of Object.entries(keys)) {
     const value = metrics[key];
-    if (!Number.isFinite(value) || value < 0 || (counted.includes(key) && !Number.isSafeInteger(value))) {
+    if (!Number.isFinite(value) || value < least || (counted.includes(key) && !Number.isSafeInteger(value))) {
       throw new Error();
     }
     if (Object.hasOwn(limits.minimum, key) ? value < bound : value > bound) fail((name === "load-metrics" ? "Load" : "Ledger") + " budget missed: " + key);
@@ -181,7 +180,8 @@ for (const suite of selected) {
   }
   if (suite === "live") {
     try {
-      checkMetrics("ledger-metrics", ledgerLimits, ["cards", "records"]);
+      // Whole milliseconds, rounded up: a zero was never measured.
+      checkMetrics("ledger-metrics", ledgerLimits, Object.keys({ ...ledgerLimits.minimum, ...ledgerLimits.maximum }), 1);
     } catch {
       fail("Missing or invalid ledger metrics");
     }

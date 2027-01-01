@@ -109,6 +109,6 @@ one entry as above.
 - **Round.** 1, until a card is switched back on. `REINSTATE_COPY` ends the withdrawals before it, so the next one needs round 2. A repeat
   of round 1 finds its old entry and does nothing. Nothing records a reinstatement yet.
 - **Order.** A grant that comes after the withdrawal does not bring the card back.
-- **When.** The private worker looks every five seconds for cards that are off and not yet recorded. Cards that were never on count too,
-  because their grant can be in the ledger already.
+- **When.** The private worker looks every five seconds, and up to a minute apart after failures, for cards that are off and not yet
+  recorded. A restricted card, or a card of an order on hold, counts even if it was never on: its grant can be in the ledger already.
 - **Log.** `{"ledger":"withdrawal_failed","opId":…,"failure":…}`. The card is off already, and the worker asks again.
