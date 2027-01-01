@@ -319,6 +319,7 @@ export class TwoPhaseLedger {
     const fenced = await this.fence?.read();
     if (!budget && this.payloadFailure) throw this.payloadFailure;
     if (fenced && !budget) throw new AuditFencedError(fenced);
+    if (!budget && this.checkpoints?.uncovered.size) return this.readLedger("full");
     let offline = !!fenced || budget?.expired;
     if (this.checkpoints && !this.active && !this.audited && !offline) {
       const attempt = { sequence: 0 };
@@ -1082,7 +1083,7 @@ export class TwoPhaseLedger {
       const observed = await this.fence!.read();
       if (depth !== "audit" && observed) throw new AuditFencedError(observed);
       let missingLocator = false;
-      if (depth === "window" && reconciliation !== "full") {
+      if (depth === "window" && reconciliation !== "full" && !this.checkpoints.uncovered.size) {
         const attempt = { sequence: 0 };
         let readSequence = 0;
         try {
@@ -1183,31 +1184,31 @@ export class TwoPhaseLedger {
 
   /**
    * B is read before Log A, so a checkpoint issued in between covers more than that look at B showed. It was proposed only after B held
-   * all of it. So the next look has to find everything that it covers, in both stores. Otherwise a record is lost.
+   * all of it. So the next full read has to find everything that it covers, in both stores. Otherwise a record is lost. This also holds
+   * if a window met the checkpoint, and if a full read was interrupted since.
    */
   private async replayAll(everyImage: boolean) {
-    let covered: UncoveredCheckpointError | undefined;
     for (let looks = 0; looks < 5; looks++) {
-      try { return await this.replay(false, undefined, false, everyImage, covered); }
-      catch (error) {
-        if (!(error instanceof UncoveredCheckpointError)) throw error;
-        covered = error;
-      }
+      try { return await this.replay(false, undefined, false, everyImage); }
+      catch (error) { if (!(error instanceof UncoveredCheckpointError)) throw error; }
     }
     throw new WitnessReadError("New checkpoints kept coming during the read");
   }
 
   private async replay(missingCache = false, window?: {
     prefix: Prefix; base: Checkpoint; proposal?: LogAEntry; payload?: Record<string, unknown>;
-  }, restricting = false, everyImage = false, covered?: UncoveredCheckpointError) {
+  }, restricting = false, everyImage = false) {
     const { cache } = this.reader;
+    // Taken before B is read. A checkpoint that another read meets meanwhile may cover more than this one sees.
+    const uncovered = window ? [] : [...this.checkpoints?.uncovered ?? []];
     const { entries, history, boundary } = window?.prefix ?? await this.reader.read();
     const offset = boundary?.seq ?? 0;
     if (!cache.verifyAnchor(entries, history)) throw new RecoveryFailClosedError("Invalid cache anchor");
     const logASeq = offset + entries.length;
     const witnessedSeq = height(history);
-    if (covered && (witnessedSeq < covered.seq || entries[covered.seq - 1]?.entry_hash !== covered.head)) {
-      throw new LedgerIntegrityError(covered.message);
+    for (const covered of uncovered) {
+      if (witnessedSeq < covered.seq || entries[covered.seq - 1]?.entry_hash !== covered.head) throw new LedgerIntegrityError(covered.message);
+      this.checkpoints!.uncovered.delete(covered);
     }
     const decisionMap = new Map<string, VerifiedDecision>();
     const decisions = window ? await this.scopedDecisions(entries, window.base, restricting)

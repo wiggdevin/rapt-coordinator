@@ -394,6 +394,64 @@ it("remembers what a checkpoint covered if both stores lose it before the second
   }
 });
 
+/** An old locator makes a cold reader start at the first checkpoint, so its window meets the third one while B lacks what that covers. */
+async function windowMeetsUncovered() {
+  const made = await threeCheckpoints();
+  const { fake } = made;
+  const entry = (seq: number) => JSON.parse(fake.r2.get("run/" + entryKey(seq))!.body);
+  fake.r2.set("run/" + hint, { body: canonicalJson({ proposal: 2, commit: 3, hash: entry(3).entry_hash }), etag: '"old"' });
+  const kept = fake.versions.splice(0, 3);
+  const loseInLogA = () => { for (let seq = fake.versions.length + 1; fake.r2.delete("run/" + entryKey(seq)); seq++); };
+  return { ...made, kept, loseInLogA };
+}
+
+it("remembers what a checkpoint covered if only the window saw it", async () => {
+  for (const work of ["read", "propose"]) {
+    const { open, fake, loseInLogA } = await windowMeetsUncovered();
+    const { ledger, witnessB } = open();
+    const history = witnessB.getHistory.bind(witnessB);
+    vi.spyOn(witnessB, "getHistory").mockImplementationOnce(async (...args) => { loseInLogA(); return history(...args); });
+    await expect(work === "read" ? ledger.reconstruct() : ledger.proposeGrant({ ...grant, op_id: "after" }), work).rejects.toThrow("Invalid signed checkpoint");
+    expect(fake.r2.has("run/audit/fence.json"), work).toBe(true);
+  }
+});
+
+it("still remembers it after the full read was interrupted or a withdrawal went on", async () => {
+  for (const between of ["interrupted", "withdrawal"]) for (const then of ["read", "propose"]) {
+    const { open, fake, loseInLogA } = await windowMeetsUncovered();
+    const { ledger, witnessB } = open();
+    if (between === "interrupted") {
+      vi.spyOn(witnessB, "getHistory").mockRejectedValueOnce(new StorageUnavailableError());
+      await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+      loseInLogA();
+    } else {
+      await ledger.recordRestriction({ ...restrict, op_id: "went-on", payload: { copy_id: "went-on" } });
+      // Everything after B's remaining records is gone, also the withdrawal.
+      fake.versions.splice(0, fake.versions.length - 6);
+      loseInLogA();
+    }
+    expect(fake.r2.has("run/audit/fence.json"), between).toBe(false);
+    await expect(then === "read" ? ledger.reconstruct() : ledger.proposeGrant({ ...grant, op_id: "after" }), between + then)
+      .rejects.toThrow(between === "interrupted" ? "Invalid signed checkpoint" : "Witness B regressed");
+    expect(fake.r2.has("run/audit/fence.json"), between).toBe(true);
+    // An audit by the process that knows of it does not end the fence either.
+    await expect(ledger.audit(), between).rejects.toThrow();
+    expect(fake.r2.has("run/audit/fence.json"), between).toBe(true);
+  }
+});
+
+it("goes on once both stores have what the checkpoint covered", async () => {
+  const { open, fake, kept } = await windowMeetsUncovered();
+  const { ledger, witnessB } = open();
+  const history = witnessB.getHistory.bind(witnessB);
+  const full = vi.spyOn(witnessB, "getHistory").mockImplementationOnce(async (...args) => { fake.versions.unshift(...kept); return history(...args); });
+  expect((await ledger.reconstruct()).logASeq).toBe(9);
+  expect([full.mock.calls.length, fake.r2.has("run/audit/fence.json")]).toEqual([1, false]);
+  // The next one starts at a checkpoint again.
+  await ledger.reconstruct();
+  expect(full).toHaveBeenCalledTimes(1);
+});
+
 it("gives up without a fence if every look meets a newer checkpoint", async () => {
   const { ledger: other, open, fake } = await threeCheckpoints();
   const { ledger, logA } = open();

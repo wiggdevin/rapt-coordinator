@@ -115,6 +115,8 @@ export function capture(snapshot: SerializedBaselineSnapshot, entries: LogAEntry
 
 export class Checkpoints {
   readonly #keys: CheckpointKeys;
+  /** What `verify` met and no full read has found in both stores since. */
+  readonly uncovered = new Set<UncoveredCheckpointError>();
   // Two base64 encodings (binary slice, then AES envelope) still fit below 4 MiB.
   protected readonly segmentBytes: number = 2 * 1024 * 1024;
 
@@ -197,7 +199,11 @@ export class Checkpoints {
     if (fields.ledgerId !== this.#keys.ledgerId || op_id !== proposal.op_id || epoch !== proposal.epoch ||
         checkpoint_seq >= proposal.seq ||
         !verify(null, Buffer.from(canonicalJson(fields)), this.#keys.publicKey, Buffer.from(signature, "base64"))) invalid();
-    if (checkpoint_seq > witnessedSeq) throw new UncoveredCheckpointError(checkpoint_seq, head);
+    if (checkpoint_seq > witnessedSeq) {
+      const error = new UncoveredCheckpointError(checkpoint_seq, head);
+      this.uncovered.add(error);
+      throw error;
+    }
     this.checkSegments(checkpoint_seq, chunks.length);
     return parsed.data;
   }
