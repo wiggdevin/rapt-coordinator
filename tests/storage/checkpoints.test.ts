@@ -480,6 +480,58 @@ it("witnesses no grant while such a checkpoint is open, and lets a withdrawal wa
   }
 });
 
+it("lets a withdrawal go on if such a checkpoint is met while it looks for a fence", async () => {
+  const { ledger, logA, witnessB, fake, meet } = await anotherReadMeetsUncovered();
+  const batch = vi.spyOn(witnessB, "commitBatch").mockRejectedValue(new StorageUnavailableError());
+  const head = vi.spyOn(witnessB, "commitHead").mockRejectedValue(new StorageUnavailableError());
+  await expect(ledger.proposeGrant({ ...grant, op_id: "after" })).rejects.toBeInstanceOf(StorageUnavailableError);
+  batch.mockRestore();
+  head.mockRestore();
+  const waiting = entryKey((await ledger.findProposalForOp("after"))!.seq + 1);
+  const get = logA.get.bind(logA);
+  let met = 0;
+  vi.spyOn(logA, "get").mockImplementation(async key => {
+    // The withdrawal is in Log A, and next comes the guard of the grant before it.
+    if (key === "audit/fence.json" && fake.r2.has("run/" + waiting) && !met++) await meet();
+    return get(key);
+  });
+  const versions = fake.versions.length;
+  expect(await ledger.recordRestriction({ ...restrict, op_id: "waits" })).toMatchObject({ witnessed: false });
+  expect([met > 0, fake.versions.length, fake.r2.has("run/audit/fence.json")]).toEqual([true, versions, false]);
+});
+
+it("witnesses withdrawals together while such a checkpoint is open", async () => {
+  const { ledger, witnessB, fake, meet } = await anotherReadMeetsUncovered();
+  const head = vi.spyOn(witnessB, "commitHead").mockRejectedValue(new StorageUnavailableError());
+  expect(await ledger.recordRestriction({ ...restrict, op_id: "first" })).toMatchObject({ witnessed: false });
+  head.mockRestore();
+  await meet();
+  const versions = fake.versions.length;
+  expect(await ledger.recordRestriction({ ...restrict, op_id: "second", payload: { copy_id: "second" } })).toMatchObject({ witnessed: true });
+  expect([fake.versions.length, fake.r2.has("run/audit/fence.json")]).toEqual([versions + 2, false]);
+});
+
+it("does not forget a checkpoint that was met again while a full read found the first one covered", async () => {
+  const { open, fake, kept } = await windowMeetsUncovered();
+  const { ledger, witnessB } = open();
+  const history = witnessB.getHistory.bind(witnessB);
+  const interrupted = () => vi.spyOn(witnessB, "getHistory").mockRejectedValueOnce(new StorageUnavailableError());
+  interrupted();
+  await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
+  let looks = 0;
+  vi.spyOn(witnessB, "getHistory").mockImplementation(async (...args) => {
+    if (++looks > 1) return history(...args);
+    fake.versions.unshift(...kept);
+    const whole = await history(...args);
+    fake.versions.splice(0, kept.length);
+    interrupted();
+    await expect(ledger.proposeGrant({ ...grant, op_id: "after" })).rejects.toBeInstanceOf(StorageUnavailableError);
+    return whole;
+  });
+  await expect(ledger.audit()).rejects.toThrow();
+  expect(fake.r2.has("run/audit/fence.json")).toBe(true);
+});
+
 it("remembers what a checkpoint covered if only the window saw it", async () => {
   for (const work of ["read", "propose"]) {
     const { open, fake, loseInLogA } = await windowMeetsUncovered();
@@ -500,6 +552,8 @@ it("still remembers it after the full read was interrupted or a withdrawal went 
       await expect(ledger.reconstruct()).rejects.toBeInstanceOf(StorageUnavailableError);
       loseInLogA();
     } else {
+      // Or it would bring the covered withdrawal back to B, and with that nothing the checkpoint covered is missing.
+      vi.spyOn(witnessB, "commitHead").mockRejectedValueOnce(new StorageUnavailableError());
       const wentOn = await ledger.recordRestriction({ ...restrict, op_id: "went-on", payload: { copy_id: "went-on" } });
       expect([wentOn.witnessed, fake.versions.length]).toEqual([false, 6]);
       loseInLogA();

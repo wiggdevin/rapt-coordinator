@@ -303,12 +303,15 @@ export class TwoPhaseLedger {
 
   /**
    * Throws while an integrity failure fences the ledger, or if this instance cannot read its payloads. Another read may have met a
-   * checkpoint that covers more than B showed, so this also waits until a full read has found all of that.
+   * checkpoint that covers more than B showed, so this also waits until a full read has found all of that. A withdrawal that comes
+   * past a pending grant is `restricting`: it never waits for that read, and leaves the grant for later.
    */
-  async checkGrant() {
+  async checkGrant(restricting = false) {
     await this.fence?.check();
     if (this.payloadFailure) throw this.payloadFailure;
-    if (this.checkpoints?.uncovered.size) await this.readLedger("full");
+    if (!this.checkpoints?.uncovered.size) return;
+    if (restricting) throw new StorageUnavailableError("A full read has to come first");
+    await this.readLedger("full");
   }
 
   /** No reading counts while it is open whether a record is lost. A withdrawal does not ask. */
@@ -479,10 +482,7 @@ export class TwoPhaseLedger {
 
   /** For a withdrawal, `restricting` never waits for a full read. What is not witnessed now, the next reconciliation does. */
   private async cover(entry: LogAEntry, prefix: Prefix, restricting = false): Promise<WitnessHead> {
-    const checkGrant = async () => {
-      if (restricting && this.checkpoints?.uncovered.size) throw new StorageUnavailableError("A full read has to come first");
-      await this.checkGrant();
-    };
+    const check = async (next: LogAEntry) => next.kind === "RESTRICT" ? this.fence?.check() : this.checkGrant(restricting);
     const { history, entries } = prefix;
     const offset = prefix.boundary?.seq ?? 0;
     checkWitness(atSeq(prefix, entry.seq), toWitness(entry));
@@ -521,15 +521,14 @@ export class TwoPhaseLedger {
       await this.witnessB.commitBatch(pending.map(toWitness), history, head => {
         checkWitness(pending[verified++], head);
         this.reader.witnessed(head);
-      }, fence && checkGrant);
+      }, fence && (() => check(pending[verified]!)));
       if (verified !== pending.length) throw new RecoveryFailClosedError("Incomplete witness batch");
       this.reader.witnessed(toWitness(entry));
       return toWitness(entry);
     }
     for (const next of pending) {
       try {
-        if (next.kind === "RESTRICT") await this.fence?.check();
-        else await checkGrant();
+        await check(next);
         const result = await this.witnessB.commitHead(toWitness(next), next.seq === height(history) + 1 ? history : undefined);
         checkWitness(next, result);
         this.reader.witnessed(result);
@@ -1231,7 +1230,8 @@ export class TwoPhaseLedger {
     const witnessedSeq = height(history);
     for (const [key, covered] of uncovered) {
       if (witnessedSeq < covered.seq || entries[covered.seq - 1]?.entry_hash !== covered.head) throw new LedgerIntegrityError(covered.message);
-      this.checkpoints!.uncovered.delete(key);
+      // Met again since this read began: that one needs a read of its own.
+      if (this.checkpoints!.uncovered.get(key) === covered) this.checkpoints!.uncovered.delete(key);
     }
     const decisionMap = new Map<string, VerifiedDecision>();
     const decisions = window ? await this.scopedDecisions(entries, window.base, restricting)
