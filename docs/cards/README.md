@@ -33,7 +33,8 @@ Each card adds two records to the log, and a new process reads everything since 
 - **When.** It looks every five minutes, for the first time five minutes after the start. That costs a few reads. After a failure it
   waits twice as long, up to an hour.
 - **Cost.** Issuing one is a full audit. In a new process that reads the whole log, about two requests for each record. Cards go on
-  meanwhile. A card that is being recorded at the wrong moment makes it fail with `RecoveryFailClosedError`, and the next check tries again.
+  meanwhile. The ledger refuses a checkpoint while a card is halfway recorded, so it tries five times, and from the second on with
+  the log in memory. Then it fails with `RecoveryFailClosedError`, and the next check goes on.
 - **One issuer.** `locks/checkpoint-issuer.json` keeps a second worker from doing the same work. It ends by itself after 30 minutes. It
   protects nothing else: without it, two issuers would abort each other's undecided checkpoints, and the ledger would stay sound.
 - **Stopped anywhere.** The next process aborts an undecided checkpoint and completes a decided one.

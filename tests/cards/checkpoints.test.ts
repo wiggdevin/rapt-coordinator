@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { CheckpointIssuer } from "../../src/cards/checkpoints.js";
 import { CardLedger, type CardGrant } from "../../src/cards/ledger.js";
 import { createStoresFromEnv } from "../../src/config/index.js";
-import { StorageUnavailableError } from "../../src/ledger/errors.js";
+import { RecoveryFailClosedError, StorageUnavailableError } from "../../src/ledger/errors.js";
 import { acquireCheckpointLock } from "../../src/ledger/lease.js";
 import { TwoPhaseLedger } from "../../src/ledger/wal.js";
 import { FakeS3, runtime, testEnv } from "../storage/fakes.js";
@@ -231,6 +231,24 @@ it("lets cards through while it works, and covers or keeps each of them", async 
   const fromCheckpoint = await start().ledger.reconstruct();
   expect(fromCheckpoint.batches).toEqual(state.batches);
 }, 30_000);
+
+it("tries again at once if a card was halfway recorded, and not for anything else", async () => {
+  const { fake, start } = await due();
+  const { issuer, events, ledger } = start();
+  const write = vi.spyOn(ledger, "writeBaselineCheckpoint");
+  const halfway = new RecoveryFailClosedError("Checkpoint requires witnessed prefix");
+  for (let n = 0; n < 4; n++) write.mockRejectedValueOnce(halfway);
+  await issuer.check();
+  expect([write.mock.calls.length, ofCheckpoints(fake, "COMMIT"), events.length]).toEqual([5, 1, 1]);
+  const busy = start();
+  const always = vi.spyOn(busy.ledger, "writeBaselineCheckpoint").mockRejectedValue(halfway);
+  vi.spyOn(busy.ledger, "checkpointPosition").mockResolvedValue({ witnessedSeq: 2000, checkpointSeq: 0 });
+  await busy.issuer.check();
+  expect([always.mock.calls.length, busy.events]).toEqual([5, [{ checkpoint: "failed", failure: "RecoveryFailClosedError", records: 2000 }]]);
+  always.mockClear().mockRejectedValue(new StorageUnavailableError("gone"));
+  await busy.issuer.check();
+  expect(always).toHaveBeenCalledTimes(1);
+});
 
 it("survives an epoch that begins while it works", async () => {
   const { fake, start } = await due();
