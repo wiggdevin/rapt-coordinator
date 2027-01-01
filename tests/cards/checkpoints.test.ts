@@ -146,6 +146,47 @@ it("stops before it writes anything once its lock has ended", async () => {
   expect(log(fake)).toHaveLength(before);
 });
 
+it("completes nothing of another process once its lock has ended", async () => {
+  const { fake, clock, start } = await due();
+  const other = start((request, next) =>
+    request.method === "PUT" && request.url.includes("/witness/") ? Promise.resolve(new Response(null, { status: 503 })) : next());
+  await other.cards.record(batch(1)).catch(() => {}); // in Log A and not in B
+  const before = [log(fake).length, fake.versions.length];
+  expect(before[0]).toBeGreaterThan(before[1]!);
+  const { issuer, events, ledger } = start();
+  const write = ledger.writeBaselineCheckpoint.bind(ledger);
+  vi.spyOn(ledger, "writeBaselineCheckpoint").mockImplementation(async (...args) => {
+    clock.now += 31 * 60_000;
+    return write(...args);
+  });
+  await issuer.check();
+  expect(events).toMatchObject([{ checkpoint: "busy" }]);
+  expect([log(fake).length, fake.versions.length]).toEqual(before);
+});
+
+it("tries again with the cards paused if B was never the same twice while it was read", async () => {
+  const { fake, start } = await due();
+  const other = start();
+  let left = 0;
+  const { issuer, events, ledger, cards } = start(async (request, next) => {
+    if (left > 0 && request.method === "GET" && new URL(request.url).searchParams.has("versions")) {
+      await other.ledger.recordRestriction({ epoch: 1, op_id: `more_${left}`, op_type: "WITHDRAW_COPY", payload: { copy_id: `more_${left--}` } });
+    }
+    return next();
+  });
+  const write = ledger.writeBaselineCheckpoint.bind(ledger);
+  const failures: unknown[] = [];
+  vi.spyOn(ledger, "writeBaselineCheckpoint").mockImplementationOnce(async (...args) => {
+    left = 9; // the first list and one after each of eight passes
+    return write(...args).catch((error: Error) => { failures.push(error.constructor.name); throw error; });
+  });
+  const quietly = vi.spyOn(cards, "quietly");
+  await issuer.check();
+  expect([failures, quietly.mock.calls.length, left]).toEqual([["WitnessBusyError"], 1, 0]);
+  expect(events).toMatchObject([{ checkpoint: "issued" }]);
+  expect(ofCheckpoints(fake, "COMMIT")).toBe(1);
+});
+
 it("leaves it to one of two processes", async () => {
   const { fake, start } = await due();
   const two = [start(), start()];
@@ -199,6 +240,7 @@ it("believes only a locator that names a checkpoint in the log, and repairs any 
     JSON.stringify({ proposal: 500, commit: 502, hash: entry(502).entry_hash }),
     JSON.stringify({ proposal: 503, commit: 504, hash: entry(504).entry_hash }),
     JSON.stringify({ proposal: 501, commit: 504, hash: entry(504).entry_hash }),
+    JSON.stringify({ proposal: 505, commit: 506, hash: "0".repeat(64) }), // where the next checkpoint will be
   ];
   const now = { r2: new Map(fake.r2), versions: [...fake.versions] };
   for (const body of wrong) {

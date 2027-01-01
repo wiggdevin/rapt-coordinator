@@ -175,8 +175,8 @@ export class Checkpoints {
     else {
       let previous;
       try { previous = hint.parse(JSON.parse(old.body)); } catch { /* replace a broken hint */ }
-      // A later one stays, unless it names something that is no checkpoint. Nothing else would ever replace that.
-      if (!previous || previous.commit < commit.seq || (previous.commit > commit.seq && !await this.named(old.body))) await this.log.putIfMatch(hintKey, body, old.etag);
+      // One as late or later stays, unless it names something that is no checkpoint. Nothing else would ever replace that.
+      if (!previous || previous.commit < commit.seq || !await this.named(old.body)) await this.log.putIfMatch(hintKey, body, old.etag);
     }
   }
 

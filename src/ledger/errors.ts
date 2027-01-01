@@ -7,6 +7,8 @@ export class WitnessRegressionError extends LedgerIntegrityError {}
 export class WitnessForkError extends LedgerIntegrityError {}
 /** Another writer is between two of its records. Trying again soon is enough. */
 export class UnwitnessedPrefixError extends RecoveryFailClosedError {}
+/** Records were added to Witness B all the time while it was read. Nothing is wrong with it. */
+export class WitnessBusyError extends RecoveryFailClosedError {}
 export class WitnessReadError extends RecoveryFailClosedError {}
 
 export class StorageUnavailableError extends RecoveryFailClosedError {

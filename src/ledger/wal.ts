@@ -912,7 +912,8 @@ export class TwoPhaseLedger {
 
   /**
    * Writes a full authenticated and encrypted Baseline Checkpoint anchored via witnessed two-phase COMMIT. `beforeWrite` may throw,
-   * and runs before another issuer's checkpoint is aborted and before each step of this one.
+   * and runs before reconciliation, before another issuer's checkpoint is aborted and before each step of this one up to its commit.
+   * The locator follows in any case: it never moves back, and a committed checkpoint without it would be issued again.
    */
   async writeBaselineCheckpoint(epoch: number, opId: string, beforeWrite?: () => void): Promise<{ seq: number; snapshot: SerializedBaselineSnapshot }> {
     return this.withReports(() => this.issueCheckpoint(epoch, opId, beforeWrite), true);
@@ -927,6 +928,7 @@ export class TwoPhaseLedger {
       throw new PreconditionFailedError("Checkpoint epoch ahead of ledger");
     }
     if (audited.state.witnessedSeq !== audited.state.logASeq || audited.state.orphanedDecisions.size) {
+      beforeWrite();
       await this.reconcilePendingDecisions(audited.state.epoch);
       audited = await this.readLedger("full");
     }

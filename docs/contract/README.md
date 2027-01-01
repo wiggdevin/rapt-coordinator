@@ -293,7 +293,7 @@ Runtime
 - `RevokedTokenError`, `SHELL_LEASE_KEY`, `SerializedShellCoordinator`
 - `SettlementFreezeError`, `StorageAuthError`, `StorageResponseError`
 - `StorageSizeError`, `StorageUnavailableError`, `SupersededByEpochError`, `TwoPhaseLedger`
-- `UnsupportedConditionalError`, `UnwitnessedPrefixError`, `VERCEL_STALE_JOB_MS`, `WitnessForkError`
+- `UnsupportedConditionalError`, `UnwitnessedPrefixError`, `VERCEL_STALE_JOB_MS`, `WitnessBusyError`, `WitnessForkError`
 - `WitnessReadError`, `WitnessRegressionError`
 - `canonicalJson`, `checkSize`, `compareSemver`
 - `decisionKey`, `defaultProdigiSku`, `prepareProdigi`

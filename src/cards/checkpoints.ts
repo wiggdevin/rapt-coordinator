@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { ReconcileBusyError, UnwitnessedPrefixError } from "../ledger/errors.js";
+import { ReconcileBusyError, UnwitnessedPrefixError, WitnessBusyError } from "../ledger/errors.js";
 import { acquireCheckpointLock } from "../ledger/lease.js";
 import type { ConditionalObjectStore, TwoPhaseLedger } from "../ledger/wal.js";
 import type { CardLedger } from "./ledger.js";
@@ -78,8 +78,9 @@ export class CheckpointIssuer {
   }
 
   /**
-   * The ledger refuses while any card is halfway recorded, which is most of the time when many are made. The first try has read the
-   * whole log, so the next ones are quick, and new cards of this process wait for them. Nothing else is tried again here. What a
+   * The ledger refuses while any card is halfway recorded, which is most of the time when many are made, and B cannot be read while
+   * records keep coming. The first try has usually read the whole log, so the next ones are quick, and new cards of this process wait
+   * for them. Nothing else is tried again here. What a
    * failed call leaves behind is aborted or completed by the next one, under a name of its own.
    */
   private async write(stillLocked: () => void) {
@@ -87,7 +88,7 @@ export class CheckpointIssuer {
     // An epoch of 0 never raises the ledger's. It uses its own.
     const attempt = () => this.ledger.writeBaselineCheckpoint(0, opId, stillLocked);
     const halfway = (error: unknown) => {
-      if (!(error instanceof UnwitnessedPrefixError)) throw error;
+      if (!(error instanceof UnwitnessedPrefixError || error instanceof WitnessBusyError)) throw error;
     };
     try { return await attempt(); } catch (error) { halfway(error); }
     return this.cards.quietly(async () => {

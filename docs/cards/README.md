@@ -37,9 +37,10 @@ Each card adds two records to the log, and a new process reads everything since 
   log. If it does not, one is issued early, and that repairs the locator.
 - **Cost.** Issuing one reads the whole log. In a new process that is about two requests for each record, and the log stays in memory.
   Each further try lists both stores and downloads the newest checkpoint again.
-- **Cards meanwhile.** They go on during the first try. The ledger refuses a checkpoint while a card is halfway recorded. For up to four
-  more tries, new cards of this process wait, for a minute at most. Cards of another process do not wait, so two busy workers can hold
-  a checkpoint up. Then it fails with `UnwitnessedPrefixError`, and the next check goes on.
+- **Cards meanwhile.** They go on during the first try. The ledger refuses a checkpoint while a card is halfway recorded, and
+  Witness B cannot be read while records keep coming. For up to four more tries, new cards of this process wait, for a minute at most.
+  Cards of another process do not wait, so two busy workers can hold a checkpoint up. Then it fails with `UnwitnessedPrefixError` or
+  `WitnessBusyError`, and the next check goes on.
 - **One issuer.** `locks/checkpoint-issuer.json` keeps a second worker from doing the same work. It ends by itself after 30 minutes and is
   not renewed. An issuer that was held up for longer stops before its next step. It can still have begun that step, so two issuers
   can meet. Then one aborts what the other has not committed, and the ledger stays sound.
