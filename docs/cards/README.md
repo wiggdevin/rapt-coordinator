@@ -27,7 +27,33 @@ of the same version and each has its own address to listen on.
 A wrong setting stops the start, and the message names it. Storage is not read before the first use, so an outage of R2 or B2 holds up
 new cards, media deletions and the record of a withdrawal. Refunds go on, and a card goes off in the database at once.
 
-**Not for production yet.** Neither the time per card nor a checkpoint has been measured on real storage.
+**Not for production yet.** Two staging runs on 2027-01-01 measured the ledger calls of one process on real storage, from a GitHub
+runner and with 84 records. The rest of the worker (Postgres, Stripe, mail) was not part of it:
+
+| Step | Run 53156027684 | Run 53157458259 | Limit of the drills |
+|---|---|---|---|
+| Batch of an order | 7.0 s | 6.9 s | 10 s |
+| One card, median of 40 | 4.9 s | 4.8 s | 5 s |
+| One card, slowest of 40 | 6.0 s | 5.7 s | 10 s |
+| Withdrawn card | 1.7 s | 1.4 s | 10 s |
+| Deleted order | 1.3 s | 1.2 s | 10 s |
+| Start without a checkpoint | 5.2 s | 6.0 s | 30 s |
+| Checkpoint | 7.9 s | 8.4 s | 60 s |
+| Start after it | 2.8 s | 3.0 s | 10 s |
+
+- **Why.** In a test on fake storage a card took 33 requests, one after the other. Eleven of them read the audit fence.
+- **Too slow for the launch peak.** An order with one card needs 10 to 12 s, so one worker records roughly 300 such orders an hour.
+  The target is [1,500 an hour](../ops/STAGING-DRILLS.md). An even 1,000 orders a day, 42 an hour, would fill about a seventh of its
+  time. An order of 100 cards takes about eight minutes, and its buyer's confirmation waits for that.
+- **Close.** The median is near its limit, so slower storage can fail a drill run with `Ledger budget missed: card_p50_ms`. That limit was an
+  estimate. Ten seconds is how long the private worker waits. If a grant takes longer, it goes on, and the worker asks again.
+- **Not shown.** The times from where the worker will run, two workers at once, a log of thousands of records, a checkpoint after 500,
+  and a separate key for the media bucket.
+- **Before production.** Every process of one ledger shares its storage prefix, ledger id, encryption key and public checkpoint
+  key. The signing key goes only to processes that sign, such as this worker, never to a reader. The drills make new ones for each
+  run. Production needs lasting ones, and the private keys also kept safe outside the host. The prefix and the id never
+  change once the ledger has records. Old encryption keys have to be kept after a change (`WAL_AES_GCM_HISTORICAL_KEYS_JSON`):
+  without them the log cannot be read. The signing key follows [its runbook](../runbooks/checkpoint-key-rotation.md).
 
 ## Checkpoints
 
