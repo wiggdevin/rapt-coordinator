@@ -48,4 +48,5 @@ Each step finds what an earlier attempt left behind. So a crash at any write, an
 - **Stopping.** A call may still be going on when the private worker reports that it has stopped. The process ends after it, and if it is
   killed, the next one finishes the grant.
 - **Log.** A failed grant gives `{"ledger":"grant_failed","opId":…,"failure":…}` with the class of the error. What it said stays out. The
-  ledger's own events (`payload-key`, `decision-proof` and so on) are logged by kind and sequence.
+  ledger's own events (`payload-key`, `decision-proof` and so on) are logged by kind, sequence and, where
+  there is one, size.

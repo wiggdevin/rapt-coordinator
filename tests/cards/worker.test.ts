@@ -47,6 +47,7 @@ it("says what is missing and quotes nothing", async () => {
   await main();
   vi.stubEnv("RAPT_PRIVATE_DIR", "private");
   await main();
+  await expect(loadWorker(`${dir}\0`)).rejects.toThrow("Missing or invalid RAPT_PRIVATE_DIR");
   vi.stubEnv("WAL_CHECKPOINT_PRIVATE_KEY_PEM", undefined);
   await main();
   vi.stubEnv("R2_ACCESS_KEY_ID", "");
@@ -63,6 +64,26 @@ it("says what is missing and quotes nothing", async () => {
 it("does not take a worker from before the ledger", async () => {
   deploy("export const createHealthServer = 1;");
   await expect(loadWorker(dir)).rejects.toThrow("no worker that takes a ledger");
+});
+
+it("starts nothing when it is imported, even if the script that Node was given is gone", async () => {
+  const argv = process.argv;
+  for (const script of [undefined, join(dir, "gone.js")]) {
+    vi.resetModules();
+    process.argv = [argv[0]!, ...(script ? [script] : [])];
+    try {
+      await expect(import("../../src/cards/worker.js")).resolves.toHaveProperty("main");
+    } finally {
+      process.argv = argv;
+    }
+  }
+  expect(printed).toEqual([]);
+});
+
+it("logs the ledger's events with their size", () => {
+  const ledger = cardLedgerFromEnv(env) as unknown as { ledger: { options: { onCacheEvent(event: object): void } } };
+  ledger.ledger.options.onCacheEvent({ kind: "checkpoint-segments", sequence: 7, size: 32 });
+  expect(printed.map((line) => JSON.parse(line))).toEqual([{ at: expect.any(String), ledger: "checkpoint-segments", sequence: 7, size: 32 }]);
 });
 
 it("logs a failed grant by its id and the kind of error", async () => {

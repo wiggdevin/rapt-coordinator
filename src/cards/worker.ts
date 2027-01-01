@@ -16,14 +16,14 @@ export function cardLedgerFromEnv(env: Environment = process.env): CardLedger {
   // Without it no grant could ever be decided.
   if (!checkpoints.privateKey) throw new RecoveryFailClosedError("Missing WAL_CHECKPOINT_PRIVATE_KEY_PEM");
   const ledger = new TwoPhaseLedger(logA, witnessB, {
-    cipher, checkpoints, onCacheEvent: ({ kind, sequence }) => logLine({ ledger: kind, sequence }),
+    cipher, checkpoints, onCacheEvent: ({ kind, sequence, size }) => logLine({ ledger: kind, sequence, size }),
   });
   return new CardLedger(ledger, (opId, failure) => logLine({ ledger: "grant_failed", opId, failure }));
 }
 
 /** rapt-private's built worker. It is no dependency: the two are deployed side by side, and a setting says where. */
 export async function loadWorker(dir = process.env.RAPT_PRIVATE_DIR): Promise<RunWorker> {
-  if (!dir || !isAbsolute(dir)) throw new RecoveryFailClosedError("Missing or invalid RAPT_PRIVATE_DIR");
+  if (!dir || !isAbsolute(dir) || /\p{Cc}/u.test(dir)) throw new RecoveryFailClosedError("Missing or invalid RAPT_PRIVATE_DIR");
   const worker = await import(pathToFileURL(join(dir, "dist/worker/index.js")).href).catch(() => null) as { runWorker?: unknown } | null;
   if (typeof worker?.runWorker !== "function") throw new RecoveryFailClosedError("RAPT_PRIVATE_DIR has no worker that takes a ledger");
   return worker.runWorker as RunWorker;
@@ -39,5 +39,13 @@ export async function main(): Promise<void> {
   }
 }
 
-const entry = process.argv[1];
-if (entry && realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))) void main();
+/** Whether Node was started with this file, so that importing it starts nothing. */
+function isEntry(): boolean {
+  try {
+    return realpathSync(process.argv[1] ?? "") === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntry()) void main();
