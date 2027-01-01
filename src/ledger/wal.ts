@@ -543,15 +543,18 @@ export class TwoPhaseLedger {
   }
 
   async witnessEntry(entry: LogAEntry): Promise<WitnessHead> {
-    await this.waitForPrime();
     await this.checkGrant();
-    const prefix = await this.reader.read();
-    const stored = prefix.entries[entry.seq - 1];
+    // From the last verified boundary on, if there is one. An entry before it that the signed index does not name needs both histories.
+    let prefix = await this.preflight(entry.op_id);
+    if (prefix.boundary && !atSeq(prefix, entry.seq)) prefix = await this.reader.read();
+    const stored = atSeq(prefix, entry.seq);
     if (!stored || canonicalJson(stored) !== canonicalJson(entry)) throw new RecoveryFailClosedError("Witness target mismatch");
     if (stored.kind === "PROPOSE") await this.payload(stored);
     if (stored.kind === "COMMIT" || stored.kind === "ABORT") this.checkDecision(stored,
       await this.storedDecision(stored.op_id), stored.ref_seq ? atSeq(prefix, stored.ref_seq)?.entry_hash : undefined);
-    return this.cover(stored, prefix);
+    const head = await this.cover(stored, prefix);
+    this.advanceVerified(prefix, stored.seq);
+    return head;
   }
 
   private async confirm({ entry, prefix }: { entry: LogAEntry; prefix: Prefix }) {

@@ -102,6 +102,36 @@ it("gets the entry into a Witness B that is slower than a restriction waits for"
   expect([entries(fake), (await state()).witnessedSeq, failures]).toEqual([1, 1, []]);
 }, 30_000);
 
+it("answers within rapt-private's 10 seconds from a slow Witness B with a long history, also when asked again", async () => {
+  for (const checkpoint of [false, true]) {
+    const { fake, start, state } = setup();
+    let wait = 0;
+    let listings = 0;
+    const { ledger, withdraw } = start(async (request, next) => {
+      const { hostname, searchParams } = new URL(request.url);
+      if (hostname === witnessHost && searchParams.has("versions")) {
+        listings++;
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+      return next();
+    });
+    for (let i = 0; i < 8; i++) await withdraw(`old_${i}`, 1);
+    if (checkpoint) await ledger.writeBaselineCheckpoint(1, "base");
+    fake.pageSize = 1;
+    [wait, listings] = [1_100, 0];
+    for (const copy of ["new", "new", "old_0"]) { // old_0 is the first entry of all
+      const from = performance.now();
+      await withdraw(copy, 1);
+      expect(performance.now() - from, `${copy}, ${checkpoint ? "with" : "without"} a checkpoint`).toBeLessThan(9_000);
+    }
+    expect(listings).toBeLessThan(20);
+    wait = 0;
+    fake.pageSize = 1000;
+    const { withdrawnCopies } = await state();
+    expect([withdrawnCopies.size, withdrawnCopies.has("new")]).toEqual([9, true]);
+  }
+}, 90_000);
+
 it("answers nothing if the ledger is found broken during the last write", async () => {
   const { fake, start } = setup();
   await start().remove("order_0", 2);

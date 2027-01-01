@@ -87,10 +87,10 @@ When the owner deletes the media of an order, rapt-private removes no file befor
 (`src/cards/restrictions.ts`) records it, as the `AppendDeleteOrder` of rapt-private, under `delete-order-<order>-<generation>`.
 
 - **Both logs.** `recordRestriction` gives Witness B about a second and then returns with the entry in Log A only. `deleteOrderIn` goes on
-  with `witnessEntry`, which reads both logs and waits as long as a grant does. If B still does not have the entry, or the ledger is
+  with `witnessEntry`, which reads both logs from the last verified entry on and waits as long as a grant does. If B still does not have the entry, or the ledger is
   fenced when the call ends, that is an error, and the private worker asks again a minute later.
-- **What the answer does not say.** That Log A still has the entry. It had it when it was witnessed. If it loses it, a moment or a year
-  later, the next reading finds that B knows more than A, and the ledger refuses to go on.
+- **What the answer does not say.** That Log A still has the entry. It was checked there before B was asked to take it. If A loses it, a
+  moment or a year later, the next reading finds that B knows more than A, and the ledger refuses to go on.
 - **One entry.** A repeat finds the first one, also under a later epoch, and gives the same number and hash. So a crash after any write,
   and two workers at once, lead to one entry.
 - **Before the first start with this version.** Every server and worker of rapt-private, also one started with `npm run start:worker`,
