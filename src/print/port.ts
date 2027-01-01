@@ -55,7 +55,7 @@ const shipment = z.object({
   carrier: z.object({ name: z.string().nullish() }).nullish().catch(null),
   tracking: z.object({ number: z.string().nullish().catch(null), url: z.string().nullish().catch(null) }).nullish().catch(null),
 }).catch({ ...unread, id: null, carrier: null, tracking: null });
-const issues = z.array(z.object({ errorCode: z.string() })).nullish();
+const issues = z.array(z.object({ errorCode: z.string() }).catch({ errorCode: "unclear" })).nullish();
 /** Lenient part by part, so that one that changed hides nothing of the others. `unclear` marks what could not be read. */
 const problems = issues.catch([{ errorCode: "unclear" }]);
 const shipments = z.array(shipment).nullish().catch([{ ...unread, id: null, carrier: null, tracking: null }]);
@@ -65,21 +65,22 @@ const identity = z.object({ id: vendorId, merchantReference: z.string().nullish(
 const progress = z.object({
   issues: problems,
   status: z.object({
-    stage: z.string(), details: z.record(z.string()).nullish().catch({ unclear: "unclear" }),
+    stage: z.string(), details: z.record(z.unknown()).nullish().catch({ unclear: "unclear" }),
     issues: problems,
   }),
   shipments,
 });
 
 const text = (value: string | null | undefined) => value?.trim() || null;
-const MAX_PARCEL_ID = 255;
+const PARCEL_ID = /^[^\p{Cc}]{1,255}$/u;
 
-/** Parcels that the printer has not stopped. */
-const going = (parcels: z.infer<typeof shipments>) => (parcels ?? []).filter(item => item.status !== "Cancelled" && !item.cancelled);
+const STEPS = ["NotStarted", "InProgress", "Complete", "Error"];
 
 /** Final for the private service. So not while the same answer has a parcel that left, or one that cannot be read. */
 const isCancelled = (order: { status?: unknown; shipments?: z.infer<typeof shipments> }) =>
-  z.object({ stage: z.literal("Cancelled") }).safeParse(order.status).success && going(order.shipments).every(item => item.status === "Processing");
+  z.object({ stage: z.literal("Cancelled"), details: z.object({ shipping: z.string() }).partial().nullish() })
+    .refine(({ details }) => details?.shipping !== "Complete").safeParse(order.status).success &&
+  !!order.shipments?.every(item => item.status === "Processing" || item.status === "Cancelled");
 
 /** `envelope` are the problems that came beside the order. */
 function readProgress({ order, envelope }: { order: unknown; envelope: z.infer<typeof issues> }): PrinterProgress {
@@ -87,17 +88,19 @@ function readProgress({ order, envelope }: { order: unknown; envelope: z.infer<t
   if (isCancelled(read)) return { stage: "cancelled", attention: null, parcels: [] };
   const { status } = read;
   const details = Object.entries(status.details ?? {});
-  const live = going(read.shipments);
+  const stopped = (read.shipments ?? []).filter(item => item.cancelled || item.status === "Cancelled");
+  const live = (read.shipments ?? []).filter(item => !stopped.includes(item));
   const parcels = new Map<string, PrinterProgress["parcels"][number]>();
   for (const { id, status: at, carrier, tracking } of live) {
     const known = at === "Shipped" && text(id);
-    if (known && known.length <= MAX_PARCEL_ID && !parcels.has(known))
+    if (known && PARCEL_ID.test(known) && !parcels.has(known))
       parcels.set(known, { id: known, carrier: text(carrier?.name), trackingNumber: text(tracking?.number), trackingUrl: text(tracking?.url) });
   }
   const complete = status.stage === "Complete";
+  const unsure = details.some(([, value]) => !STEPS.includes(String(value))) || stopped.some(item => item.status === "Shipped");
   const failedStep = details.some(([, value]) => value === "Error");
   // Nobody asks again after this. So the printer has to say that everything left, and nothing in the same answer may say otherwise.
-  const shipped = complete && parcels.size > 0 && parcels.size === live.length && !failedStep &&
+  const shipped = complete && parcels.size > 0 && parcels.size === live.length && !failedStep && !unsure &&
     details.every(([step, value]) => step !== "shipping" || value === "Complete");
   const begun = complete || parcels.size > 0 || details.some(([step, value]) =>
     (step === "inProduction" || step === "shipping") && (value === "InProgress" || value === "Complete"));
@@ -105,8 +108,7 @@ function readProgress({ order, envelope }: { order: unknown; envelope: z.infer<t
   const codes = [envelope, read.issues, status.issues].flatMap(list => list ?? []).map(issue => issue.errorCode);
   const notFetched = (code: string) => /(?:^|\.)NotDownloaded$/.test(code);
   const unclear = codes.includes("unclear") || (complete ? !shipped : status.stage !== "InProgress") ||
-    live.filter(item => item.status !== "Processing").length !== parcels.size ||
-    details.some(([, value]) => !["NotStarted", "InProgress", "Complete", "Error"].includes(value));
+    live.filter(item => item.status !== "Processing").length !== parcels.size || unsure;
   // The printer's own text stays here: the private service keeps what it gets, also once the address is gone.
   const attention = codes.some(code => code !== "unclear" && !notFetched(code)) || failedStep
     ? "vendor_issues" : codes.some(notFetched) ? "asset_download" : unclear ? "unknown_status" : null;
@@ -118,7 +120,7 @@ export class ProdigiPrinter {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly products: ReadonlyMap<string, string>;
-  /** One for all calls of this process. A second process and a restart do not know of it, and learn it from their own 429. */
+  /** For all calls of this object, so make one in a process. Another process and a restart learn it from their own 429. */
   private pausedUntil = 0;
 
   constructor(private readonly config: ProdigiPrinterConfig) {

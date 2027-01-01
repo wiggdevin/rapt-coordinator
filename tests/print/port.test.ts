@@ -149,12 +149,12 @@ describe("sending an order", () => {
   it("does not call an order cancelled while a parcel of it left", async () => {
     const { printer, fetchImpl } = setup();
     const both = (shipments: unknown) => theirs({ stage: "Cancelled" }, { shipments });
-    for (const shipments of [[parcel()], "none", [7]]) {
+    for (const shipments of [[parcel()], "none", null, [7], [parcel("b", "Shipped", { cancelled: true })]]) {
       answers(fetchImpl, { order: both(shipments) }, { orders: [both(shipments)], hasMore: false });
       expect((await printer.submit(order)).canceled).toBe(false);
       expect((await printer.lookup("print_1"))?.canceled).toBe(false);
     }
-    answers(fetchImpl, { order: both([parcel("a", "Processing"), parcel("b", "Shipped", { cancelled: true }), parcel("c", "Cancelled")]) });
+    answers(fetchImpl, { order: both([parcel("a", "Processing"), parcel("b", "Processing", { cancelled: true }), parcel("c", "Cancelled")]) });
     expect((await printer.submit(order)).canceled).toBe(true);
   });
 
@@ -238,7 +238,7 @@ describe("following an order", () => {
     ["being printed", theirs({ details: { ...details, inProduction: "InProgress" } }), "in_production", null, 0],
     ["partly gone", theirs({ details: { ...details, shipping: "InProgress" } }, { shipments: [parcel(), parcel("shp_2", "Processing")] }), "in_production", null, 1],
     ["gone", theirs(DONE, { shipments: [parcel()] }), "shipped", null, 1],
-    ["gone but for a cancelled parcel", theirs(DONE, { shipments: [parcel(), parcel("shp_2", "Cancelled"), parcel("shp_3", "Shipped", { cancelled: true })] }), "shipped", null, 1],
+    ["gone but for a cancelled parcel", theirs(DONE, { shipments: [parcel(), parcel("shp_2", "Cancelled"), parcel("shp_3", "Processing", { cancelled: true })] }), "shipped", null, 1],
     ["complete without a parcel", theirs(DONE), "in_production", "unknown_status", 0],
     ["complete with one still here", theirs(DONE, { shipments: [parcel(), parcel("shp_2", "Processing")] }), "in_production", "unknown_status", 1],
     ["complete with a nameless parcel", theirs(DONE, { shipments: [parcel(), parcel(null)] }), "in_production", "unknown_status", 1],
@@ -250,8 +250,14 @@ describe("following an order", () => {
     ["complete with one parcel twice", theirs(DONE, { shipments: [parcel(), parcel("shp_1", "Shipped", { tracking: null })] }), "in_production", "unknown_status", 1],
     ["complete with a failed step", theirs({ ...DONE, details: { ...DONE.details, inProduction: "Error" } }, { shipments: [parcel()] }), "in_production", "vendor_issues", 1],
     ["complete but still shipping", theirs({ ...DONE, details: { ...DONE.details, shipping: "InProgress" } }, { shipments: [parcel()] }), "in_production", "unknown_status", 1],
+    ["complete with a failed step beside one that cannot be read", theirs({ ...DONE, details: { inProduction: "Error", shipping: null } }, { shipments: [parcel()] }), "in_production", "vendor_issues", 1],
+    ["complete with a step that cannot be read", theirs({ ...DONE, details: { inProduction: null, shipping: "Complete" } }, { shipments: [parcel()] }), "in_production", "unknown_status", 1],
+    ["complete with a stopped parcel that left", theirs(DONE, { shipments: [parcel(), parcel("shp_2", "Shipped", { cancelled: true })] }), "in_production", "unknown_status", 1],
+    ["with an unfetched file beside a problem that cannot be read", theirs({ issues: [...issue("items.assets.NotDownloaded"), 7] }), "accepted", "asset_download", 0],
     ["complete without details", theirs({ stage: "Complete", details: null }, { shipments: [parcel()] }), "shipped", null, 1],
     ["with an endless parcel id", theirs(DONE, { shipments: [parcel(), parcel("a".repeat(256))] }), "in_production", "unknown_status", 1],
+    ["with a parcel id that cannot be stored", theirs(DONE, { shipments: [parcel(), parcel("a\u0000b")] }), "in_production", "unknown_status", 1],
+    ["stopped though all was sent", theirs({ stage: "Cancelled", details: DONE.details }), "in_production", "unknown_status", 0],
     ["at an unknown stage", theirs({ stage: "Paused" }), "accepted", "unknown_status", 0],
     ["at an unknown step", theirs({ details: { ...details, shipping: "Paused" } }), "accepted", "unknown_status", 0],
     ["with an unfetched file", theirs({ issues: issue("items.assets.NotDownloaded") }), "accepted", "asset_download", 0],
