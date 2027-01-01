@@ -1,0 +1,78 @@
+import { generateKeyPairSync } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { CardLedger } from "../../src/cards/ledger.js";
+import { cardLedgerFromEnv, loadWorker, main } from "../../src/cards/worker.js";
+import { testEnv } from "../storage/fakes.js";
+
+const pair = generateKeyPairSync("ed25519");
+const env = {
+  ...testEnv(), WAL_CHECKPOINT_PUBLIC_KEY_PEM: pair.publicKey.export({ type: "spki", format: "pem" }).toString(),
+  WAL_CHECKPOINT_PRIVATE_KEY_PEM: pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+};
+let dir: string;
+let printed: string[];
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "private-"));
+  mkdirSync(join(dir, "dist/worker"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
+  printed = [];
+  for (const way of ["log", "error"] as const) vi.spyOn(console, way).mockImplementation((line) => void printed.push(line));
+});
+afterEach(() => {
+  rmSync(dir, { recursive: true });
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  process.exitCode = undefined;
+});
+const deploy = (code: string) => writeFileSync(join(dir, "dist/worker/index.js"), code);
+
+it("starts the private service's worker with the ledger", async () => {
+  for (const [name, value] of Object.entries({ ...env, RAPT_PRIVATE_DIR: dir })) vi.stubEnv(name, value);
+  deploy("export async function runWorker(connections) { globalThis.connections = connections; }");
+  vi.stubGlobal("connections", undefined);
+  await main();
+  expect(printed).toEqual([]);
+  expect((globalThis as { connections?: unknown }).connections).toEqual({ ledger: expect.any(CardLedger) });
+  expect(process.exitCode).toBeUndefined();
+});
+
+it("says what is missing and quotes nothing", async () => {
+  for (const [name, value] of Object.entries({ ...env, RAPT_PRIVATE_DIR: dir })) vi.stubEnv(name, value);
+  deploy("throw new Error('secret')");
+  await main();
+  vi.stubEnv("RAPT_PRIVATE_DIR", "private");
+  await main();
+  vi.stubEnv("WAL_CHECKPOINT_PRIVATE_KEY_PEM", undefined);
+  await main();
+  vi.stubEnv("R2_ACCESS_KEY_ID", "");
+  await main();
+  expect(printed).toEqual([
+    "The worker could not start: RAPT_PRIVATE_DIR has no worker that takes a ledger",
+    "The worker could not start: Missing or invalid RAPT_PRIVATE_DIR",
+    "The worker could not start: Missing WAL_CHECKPOINT_PRIVATE_KEY_PEM",
+    "The worker could not start: Missing R2_ACCESS_KEY_ID",
+  ]);
+  expect(process.exitCode).toBe(1);
+});
+
+it("does not take a worker from before the ledger", async () => {
+  deploy("export const createHealthServer = 1;");
+  await expect(loadWorker(dir)).rejects.toThrow("no worker that takes a ledger");
+});
+
+it("logs a failed grant by its id and the kind of error", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("<Error><Code>AccessDenied</Code></Error>", { status: 403 })));
+  const ledger = cardLedgerFromEnv(env);
+  const grant = {
+    opId: "card-batch-b", opType: "BATCH_MINTED" as const, payload: { batch_id: "b", edition_id: "e", key_id: "0a1b2c3d", size: 1 },
+  };
+  await expect(ledger.record(grant)).rejects.toThrow();
+  expect(printed.map((line) => JSON.parse(line))).toEqual([
+    { at: expect.any(String), ledger: "grant_failed", opId: "card-batch-b", failure: expect.stringMatching(/^[A-Za-z]+Error$/) },
+  ]);
+});

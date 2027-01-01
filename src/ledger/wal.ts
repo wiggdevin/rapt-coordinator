@@ -618,6 +618,15 @@ export class TwoPhaseLedger {
     return structuredClone([...related, ...entries].find((e) => e.kind === "PROPOSE" && e.op_id === opId) ?? null);
   }
 
+  /** The proposal of a grant, if it has one, and the epoch at which the ledger stands now. A new ledger starts at 1. */
+  async findGrant(opId: string): Promise<{ proposal: LogAEntry | null; epoch: number }> {
+    const prefix = await this.preflight(opId);
+    this.advanceVerified(prefix);
+    const { entries, related = [] } = prefix;
+    const proposal = [...related, ...entries].find(e => e.kind === "PROPOSE" && e.op_id === opId) ?? null;
+    return { proposal: structuredClone(proposal), epoch: (entries.at(-1)?.epoch ?? prefix.boundary?.epoch) || 1 };
+  }
+
   private async payload(prop: LogAEntry, objects?: Map<string, StoredObject>): Promise<Record<string, unknown>> {
     if (!prop.payload_blob_key || !prop.payload_sha256 || !prop.op_type) {
       throw new LedgerIntegrityError("Missing payload metadata");
