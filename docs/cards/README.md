@@ -42,15 +42,16 @@ runner and with 84 records. The rest of the worker (Postgres, Stripe, mail) was 
 | Start after it | 2.8 s | 3.0 s | 10 s |
 
 - **Why.** In a test on fake storage a card took 33 requests, one after the other. Eleven of them read the audit fence.
-- **Too slow for the launch peak.** An order with one card needs about 12 s, so one worker records at most about 300 such orders an hour.
+- **Too slow for the launch peak.** An order with one card needs 10 to 12 s, so one worker records roughly 300 such orders an hour.
   The target is [1,500 an hour](../ops/STAGING-DRILLS.md). An even 1,000 orders a day, 42 an hour, would fill about a seventh of its
   time. An order of 100 cards takes about eight minutes, and its buyer's confirmation waits for that.
 - **Close.** The median is near its limit, so slower storage can fail a drill run with `Ledger budget missed: card_p50_ms`. That limit was an
   estimate. Ten seconds is how long the private worker waits. If a grant takes longer, it goes on, and the worker asks again.
 - **Not shown.** The times from where the worker will run, two workers at once, a log of thousands of records, a checkpoint after 500,
   and a separate key for the media bucket.
-- **Before production.** Every process of one ledger shares its storage prefix, ledger id, encryption key and checkpoint signing key. The
-  drills make new ones for each run. Production needs lasting ones, kept safe outside the host as well. The prefix and the id never
+- **Before production.** Every process of one ledger shares its storage prefix, ledger id, encryption key and public checkpoint
+  key. The signing key goes only to processes that sign, such as this worker, never to a reader. The drills make new ones for each
+  run. Production needs lasting ones, and the private keys also kept safe outside the host. The prefix and the id never
   change once the ledger has records. Old encryption keys have to be kept after a change (`WAL_AES_GCM_HISTORICAL_KEYS_JSON`):
   without them the log cannot be read. The signing key follows [its runbook](../runbooks/checkpoint-key-rotation.md).
 
