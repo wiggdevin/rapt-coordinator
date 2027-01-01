@@ -1,7 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createSecureServer } from "node:http2";
 import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { gzipSync } from "node:zlib";
 import { expect, it, vi } from "vitest";
@@ -129,17 +132,20 @@ it("cancels a non-identity read before consuming it", async () => {
 });
 
 it("uses HTTP/1.1 when the TLS server offers both HTTP versions", async () => {
-  const { status, stdout } = spawnSync("openssl", [
-    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
-    "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
-    // macOS LibreSSL treats "-" as a filename. Linux cannot reopen a socket-backed stdout.
-    "-keyout", process.platform === "darwin" ? "/dev/stdout" : "-",
-  ], { encoding: "utf8" });
-  if (status !== 0) throw new Error("Could not generate the loopback certificate");
-  const split = stdout.indexOf("-----BEGIN CERTIFICATE-----");
-  if (split <= 0) throw new Error("Missing loopback certificate");
-  const key = stdout.slice(0, split);
-  const cert = stdout.slice(split);
+  const dir = mkdtempSync(join(tmpdir(), "loopback-tls-"));
+  let key: string, cert: string;
+  try {
+    // Files, as OpenSSL, LibreSSL and sandboxes disagree on how to write a key to stdout.
+    const { status } = spawnSync("openssl", [
+      "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+      "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", join(dir, "key"), "-out", join(dir, "cert"),
+    ]);
+    if (status !== 0) throw new Error("Could not generate the loopback certificate");
+    key = readFileSync(join(dir, "key"), "utf8");
+    cert = readFileSync(join(dir, "cert"), "utf8");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   const versions: string[] = [];
   const server = createSecureServer({ key, cert, allowHTTP1: true }, (request, response) => {
     versions.push(request.httpVersion);
