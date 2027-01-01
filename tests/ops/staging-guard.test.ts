@@ -289,7 +289,7 @@ it.each(["live", "chaos", "load"])("pins the package script and exact staging co
   const step = workflow.split("\n      - ").find(block => block.includes("id: " + suite))!;
   const settings = suite === "live" ? "          source docs/ops/live-settings.sh load\n" : "";
   expect(step.trimEnd().split("\n        run: |\n").slice(1)).toEqual([
-    `          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/${suite}-failures.json"
+    `          export RAPT_LIVE_STAGING=1 RAPT_FAILURES_FILE="$RUNNER_TEMP/${suite}-failures.json"${suite === "live" ? ' RAPT_LEDGER_METRICS_FILE="$RUNNER_TEMP/ledger-metrics.json"' : ""}
 ${settings}          npm run test:${suite} -- --expect.requireAssertions --reporter=json --reporter=./docs/ops/known-failures.mjs --outputFile.json="$RUNNER_TEMP/${suite}.json" >/dev/null 2>&1`,
   ]);
 });
