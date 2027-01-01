@@ -64,6 +64,8 @@ check these names by hand.
 | `<suite>: missing or invalid report` | No report, a crash, or a test file in an unexpected place. |
 | `Load budget missed: <key>` | A number in `load-thresholds.json` was not met. |
 | `Missing or invalid load metrics` | The ten numbers were not written correctly. |
+| `Ledger budget missed: <key>` | `live`: a number in `ledger-thresholds.json` was not met. Staging storage was slow, or the ledger asks it for more than before. |
+| `Missing or invalid ledger metrics` | `live`: `tests/storage/live/cards.test.ts` did not finish, or a number is not a whole number above 0. |
 | `Incomplete provider evidence. See summary.json` | `all` only. `provider_proofs.issues` in `summary.json` lists why. An `all` run prints it while any drill has no accepted proof. Keep the gate failed. |
 
 A line ending `allowed skip` is not a failure.
@@ -145,7 +147,7 @@ Only an `all` run on `main` can pass the gate. Check every line:
 - Each of the ten chaos files (not `-provider.json`) has
   `unresolved_guarantees` as the number 0.
 - `provider_proofs` in `summary.json` has ten `accepted` and no `issues`.
-- You read `load-metrics.json`. The summary still says
+- You read `ledger-metrics.json` and `load-metrics.json`. The summary still says
   `launch_load_target_proven: false`: the load is simulated and is not proof of
   launch capacity.
 - You recorded the run URL, commit, attempt and suite.
