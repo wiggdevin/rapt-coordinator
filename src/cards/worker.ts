@@ -13,7 +13,7 @@ type RunWorker = (connections: Connections) => Promise<void>;
 
 const logLine = (line: object) => console.log(JSON.stringify({ at: new Date().toISOString(), ...line }));
 
-/** Reads the settings only. The first use reads the ledger, so an outage of its storage stops cards and nothing else. */
+/** Reads the settings only. The first use reads the ledger, so an outage of its storage stops only what needs the ledger. */
 export function cardLedgerFromEnv(env: Environment = process.env): Connections & { checkpoints: CheckpointIssuer } {
   const { logA, witnessB, cipher, checkpoints } = createStoresFromEnv(env);
   // Without it no grant could ever be decided.

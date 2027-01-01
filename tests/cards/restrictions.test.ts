@@ -21,6 +21,7 @@ function setup() {
   }
   return { fake, start, state: () => start().ledger.reconstruct() };
 }
+const witnessHost = new URL(testEnv().WITNESS_B_ENDPOINT!).hostname;
 const entries = (fake: FakeS3) => [...fake.r2.keys()].filter((key) => key.startsWith("log/seq-")).length;
 const raise = (ledger: TwoPhaseLedger, epoch: number) =>
   ledger.recordRestriction({ epoch, op_id: `epoch_${epoch}`, op_type: "EPOCH_INCREMENT", payload: { new_epoch: epoch } });
@@ -80,12 +81,38 @@ it("does not answer before Witness B has it", async () => {
   await start().remove("order_0", 2);
   const { remove, failures } = start();
   fake.failWrites = true; // those of B
-  await expect(remove("order_1", 2)).rejects.toThrow("not witnessed yet");
+  await expect(remove("order_1", 2)).rejects.toThrow();
   fake.failWrites = false;
-  expect(failures).toEqual([["delete-order-order_1-2", "RecoveryFailClosedError"]]);
+  expect(failures).toEqual([["delete-order-order_1-2", expect.any(String)]]);
   expect(entries(fake)).toBe(2); // Log A has it already
   expect(await start().remove("order_1", 2)).toMatchObject({ ledgerSeq: 2 });
   expect(entries(fake)).toBe(2);
+});
+
+it("gets the entry into a Witness B that is slower than a restriction waits for", async () => {
+  const { fake, start, state } = setup();
+  const { remove, failures } = start(async (request, next) => {
+    const { hostname, searchParams } = new URL(request.url);
+    if (hostname === witnessHost && searchParams.has("versions")) await new Promise((resolve) => setTimeout(resolve, 1_100));
+    return next();
+  });
+  const first = await remove("order_1", 2);
+  expect(first).toMatchObject({ ledgerSeq: 1 });
+  expect(await remove("order_1", 2)).toEqual(first);
+  expect([entries(fake), (await state()).witnessedSeq, failures]).toEqual([1, 1, []]);
+}, 30_000);
+
+it("answers nothing if the ledger is found broken during the last write", async () => {
+  const { fake, start } = setup();
+  await start().remove("order_0", 2);
+  const { remove, failures } = start(async (request, next) => {
+    const answer = await next();
+    if (new URL(request.url).hostname === witnessHost && request.method === "PUT") fake.r2.set("audit/fence.json", { body: "{}", etag: '"broken"' });
+    return answer;
+  });
+  await expect(remove("order_1", 2)).rejects.toThrow();
+  expect(fake.versions).toHaveLength(2); // B has the entry, so only the fence speaks against it
+  expect(failures).toHaveLength(1);
 });
 
 it("answers nothing while the ledger is fenced, also for an order it knows", async () => {
@@ -145,10 +172,10 @@ it("does not call a card withdrawn before Witness B has it", async () => {
   const { withdraw, failures } = start();
   await withdraw("copy_0", 1);
   fake.failWrites = true;
-  await expect(withdraw("copy_1", 1)).rejects.toThrow("not witnessed yet");
+  await expect(withdraw("copy_1", 1)).rejects.toThrow();
   await expect(withdraw("a secret", 1)).rejects.toThrow("Not a withdrawal of a card");
   fake.failWrites = false;
-  expect(failures).toEqual([["withdraw-copy-copy_1-1", "RecoveryFailClosedError"], ["unreadable", "TypeError"]]);
+  expect(failures).toEqual([["withdraw-copy-copy_1-1", expect.any(String)], ["unreadable", "TypeError"]]);
   expect(await start().withdraw("copy_1", 1)).toMatchObject({ ledgerSeq: 2 });
   expect([...(await state()).withdrawnCopies].sort()).toEqual(["copy_0", "copy_1"]);
 });

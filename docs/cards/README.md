@@ -19,6 +19,8 @@ of the same version and each has its own address to listen on.
 | `RAPT_PRIVATE_DIR` | Absolute path of a built rapt-private with its dependencies. Its worker must export `runWorker` |
 | Storage and `WAL_*` | As for every ledger process, see `src/config/index.ts` |
 | `WAL_CHECKPOINT_PRIVATE_KEY_PEM` | Required here, because each grant is a signed decision |
+| `R2_BUCKET_MEDIA` | Required here. The private worker needs the same account and R2 key as Log A, and with only three of its four storage settings it does not start. [Bind the bucket](https://github.com/wiggdevin/rapt-private/blob/main/docs/deletion/fence.md#which-bucket) once before |
+| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | One key for both buckets at the moment: it reads and writes in `R2_BUCKET_WAL`, and also deletes in `R2_BUCKET_MEDIA`. The [storage design](../storage/WITNESS-B-DESIGN.md) wants a log key that cannot delete, so before production rapt-private has to take its media key under a name of its own |
 | Everything else | The settings of rapt-private's worker. `CARD_MASTER_KEY` is required |
 
 A wrong setting stops the start, and the message names it. Storage is not read before the first use, so an outage of R2 or B2 holds up
@@ -84,8 +86,11 @@ Each step finds what an earlier attempt left behind. So a crash at any write, an
 When the owner deletes the media of an order, rapt-private removes no file before the ledger has `DELETE_ORDER`. `deleteOrderIn`
 (`src/cards/restrictions.ts`) records it, as the `AppendDeleteOrder` of rapt-private, under `delete-order-<order>-<generation>`.
 
-- **Both logs.** `recordRestriction` also returns when only Log A has the entry. Here that is an error, and the private worker asks again
-  a minute later. The same holds while the ledger is fenced.
+- **Both logs.** `recordRestriction` gives Witness B about a second and then returns with the entry in Log A only. `deleteOrderIn` goes on
+  with `witnessEntry`, which reads both logs and waits as long as a grant does. If B still does not have the entry, or the ledger is
+  fenced when the call ends, that is an error, and the private worker asks again a minute later.
+- **What the answer does not say.** That Log A still has the entry. It had it when it was witnessed. If it loses it, a moment or a year
+  later, the next reading finds that B knows more than A, and the ledger refuses to go on.
 - **One entry.** A repeat finds the first one, also under a later epoch, and gives the same number and hash. So a crash after any write,
   and two workers at once, lead to one entry.
 - **Before the first start with this version.** Every server and worker of rapt-private, also one started with `npm run start:worker`,
