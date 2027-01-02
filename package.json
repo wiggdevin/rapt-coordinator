@@ -12,7 +12,6 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "release:cli": "node dist/cli/release.js",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:live": "vitest run tests/storage/live/ --passWithNoTests",
