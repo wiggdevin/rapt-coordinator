@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS coordinator-builder
+WORKDIR /app
+
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci --ignore-scripts
+
+COPY src ./src
+RUN npm run build && npm pkg delete devDependencies && npm prune --omit=dev --ignore-scripts
+
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS private-builder
+ENV RAPT_PRIVATE_REF=f38a6b38f32a51be121ac69b5c9d0a5ddc04897e
+ENV RAPT_PRIVATE_TARBALL_SHA256=10c3f76b915012f597bb65c22f6e8de97428f0c4620a4fa84fbc0c82112c50fb
+WORKDIR /srv/rapt-private
+
+RUN node -e '\
+  const crypto = require("node:crypto");\
+  const fs = require("node:fs");\
+  const ref = process.env.RAPT_PRIVATE_REF;\
+  const expectedSha = process.env.RAPT_PRIVATE_TARBALL_SHA256;\
+  if (!/^[0-9a-f]{40}$/.test(ref) || !/^[0-9a-f]{64}$/.test(expectedSha)) throw new Error("Invalid pinned source metadata");\
+  fetch(`https://github.com/wiggdevin/rapt-private/archive/${ref}.tar.gz`)\
+    .then(async (res) => {\
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);\
+      const buf = Buffer.from(await res.arrayBuffer());\
+      const actual = crypto.createHash("sha256").update(buf).digest("hex");\
+      if (actual !== expectedSha) throw new Error(`Tarball digest mismatch: ${actual}`);\
+      fs.writeFileSync("/tmp/rapt-private.tgz", buf);\
+    })\
+    .catch((err) => { console.error(err); process.exit(1); });\
+' \
+  && tar -xzf /tmp/rapt-private.tgz --strip-components=1 -C /srv/rapt-private \
+  && rm -f /tmp/rapt-private.tgz \
+  && npm ci --ignore-scripts \
+  && npm run build \
+  && npm pkg delete devDependencies \
+  && npm prune --omit=dev --ignore-scripts
+
+FROM node:22-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS runtime
+WORKDIR /app
+
+ENV NODE_ENV=production
+ENV RAPT_PRIVATE_DIR=/srv/rapt-private
+ENV WORKER_HOST=0.0.0.0
+ENV WORKER_PORT=3001
+
+# Runtime artifacts stay root-owned and read-only for the non-root node process.
+COPY --from=coordinator-builder /app/package.json ./
+COPY --from=coordinator-builder /app/node_modules ./node_modules
+COPY --from=coordinator-builder /app/dist ./dist
+COPY --from=private-builder /srv/rapt-private/package.json /srv/rapt-private/package.json
+COPY --from=private-builder /srv/rapt-private/node_modules /srv/rapt-private/node_modules
+COPY --from=private-builder /srv/rapt-private/dist /srv/rapt-private/dist
+
+USER node
+EXPOSE 3001
+
+CMD ["node", "dist/cards/worker.js"]
